@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(WinteriaVst3Probe LANGUAGES CXX)
+project(WinteriaVst3Probe VERSION 0.1.0 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Build with a Windows x64 toolchain.")
