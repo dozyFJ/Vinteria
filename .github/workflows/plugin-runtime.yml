@@ -1,0 +1,23 @@
+name: ARM64 plugin runtime probe
+
+on:
+  push:
+    branches: [winteria]
+    paths:
+      - 'tools/plugin-runtime/**'
+      - '.github/workflows/plugin-runtime.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  translate:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils-x86-64-linux-gnu ninja-build
+      - run: bash tools/plugin-runtime/check-box64.sh
