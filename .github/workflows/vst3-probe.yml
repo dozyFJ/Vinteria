@@ -1,0 +1,52 @@
+name: Windows VST3 probe
+
+on:
+  push:
+    branches: [winteria]
+    paths:
+      - 'tools/vst3-probe/**'
+      - '.github/workflows/vst3-probe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build Windows x64 probe
+        run: |
+          cmake -S tools/vst3-probe -B build/probe -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build/probe --config Release --parallel 3
+      - name: Build Steinberg mda instruments
+        run: |
+          git clone --depth 1 --branch v3.8.0_build_66 --recurse-submodules --shallow-submodules https://github.com/steinbergmedia/vst3sdk.git build/vst3sdk
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake -S build/vst3sdk -B build/mda -A x64 -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF -DSMTG_CREATE_PLUGIN_LINK=OFF -DSMTG_RUN_VST_VALIDATOR=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build/mda --config Release --target mda-vst3 --parallel 3
+      - name: Render MIDI note and prepare phone test files
+        run: |
+          $exe = Resolve-Path build/probe/winteria-vst3-probe_artefacts/Release/winteria-vst3-probe.exe
+          $bundle = Get-ChildItem build/mda -Directory -Recurse -Filter mda-vst3.vst3 | Select-Object -First 1
+          if (!$bundle) { throw 'mda-vst3 bundle not found' }
+          New-Item -ItemType Directory probe-test
+          & $exe $bundle.FullName "$PWD/probe-test/piano-windows.wav"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item $exe probe-test
+          Copy-Item $bundle.FullName probe-test -Recurse
+          Copy-Item tools/vst3-probe/README.md probe-test
+          Copy-Item build/vst3sdk/LICENSE.txt probe-test/Steinberg-LICENSE.txt
+          Copy-Item build/probe/_deps/juce-src/LICENSE.md probe-test/JUCE-LICENSE.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winteria-vst3-probe-win-x64
+          path: probe-test/
+          if-no-files-found: error
