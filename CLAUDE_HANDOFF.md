@@ -907,3 +907,13 @@ Piano Roll, ideas from FL Studio's PC Piano Roll:
 - Tests: Punch bypass, harmonics, mono low end, template render; the mixer pan test runs with Punch off.
 - Not done: samples are still mono (`SampleData::mono`), stereo loops are folded; desktop UI has no Punch switch yet.
 - Handset listening check pending.
+
+### Android 1.0.172 — landscape uses the portrait layout
+
+- Landscape Studio now uses the portrait layout (transport dock, right sidebar, menu overlay, sheets) just wider.
+  One helper `portrait_layout(screen)` in `src/ui/mobile.rs` replaces every `width < height` check.
+- The old landscape layout is kept as "Classic": Settings → Landscape layout → Portrait style / Classic
+  (saved in `mobile-landscape.txt`; default Portrait style).
+- Studio menu item "Switch to landscape" now toggles and reads "Switch to portrait" while in landscape.
+- Checked: `cargo check`, desktop build, Home screen in landscape under Xvfb. Not checked: Studio screens in landscape
+  (Playlist, Piano, Mixer, Steps) on a real phone or in the emulator.

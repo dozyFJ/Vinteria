@@ -96,6 +96,38 @@ impl MobileTheme {
     }
 }
 
+/// Landscape layout of the phone UI. `false` (default): landscape uses the same layout as portrait, just wider.
+/// `true`: the old "Classic" landscape layout (left tool sidebar, bottom dock, controls drawer).
+fn classic_landscape() -> &'static std::sync::atomic::AtomicBool {
+    static CLASSIC: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    CLASSIC.get_or_init(|| {
+        #[cfg(target_arch = "wasm32")]
+        let saved: Option<String> = web_sys::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .and_then(|storage| storage.get_item("winteria:classic-landscape").ok().flatten());
+        #[cfg(not(target_arch = "wasm32"))]
+        let saved = std::fs::read_to_string("mobile-landscape.txt").ok();
+        std::sync::atomic::AtomicBool::new(saved.as_deref().map(str::trim) == Some("classic"))
+    })
+}
+
+fn set_classic_landscape(classic: bool) {
+    classic_landscape().store(classic, Ordering::Relaxed);
+    let text = if classic { "classic" } else { "portrait" };
+    #[cfg(target_arch = "wasm32")]
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.set_item("winteria:classic-landscape", text);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = std::fs::write("mobile-landscape.txt", text);
+}
+
+/// True when the portrait layout must be used: the screen is taller than wide, or it is landscape and the
+/// "Portrait style" landscape layout (the default) is selected.
+fn portrait_layout(screen: Rect) -> bool {
+    screen.width() < screen.height() || !classic_landscape().load(Ordering::Relaxed)
+}
+
 /// Track / clip colours of the phone UI, one palette per theme (the PC keeps theme::lane_col). Shadows the glob import.
 fn lane_col(i: usize) -> Color32 {
     const WINTERIA: [u32; 10] = [0xB9B3FE, 0xFF9ABE, 0x73CAF3, 0xD0A9FF, 0x61D6B6, 0xF5AA81, 0xA6BBFE, 0xE99DF5, 0x7ED67E, 0xE3B75E];
@@ -937,7 +969,7 @@ impl VinteriaApp {
         mobile_background(ctx);
         step("header");
         let screen = ctx.screen_rect();
-        let portrait = screen.width() < screen.height();
+        let portrait = portrait_layout(screen);
         let full_view = self.m_tab == 1
             && ctx.data(|d| d.get_temp::<bool>(egui::Id::new("m_studio_full_view"))).unwrap_or(false);
         if self.m_tab == 1 {
@@ -2096,6 +2128,8 @@ impl VinteriaApp {
         mobile_scroll(egui::ScrollArea::vertical()).max_height(ui.available_height().max(1.0))
             .auto_shrink([false, true]).show(ui, |ui| {
                 let rec = if self.record { "Disarm recording" } else { "Arm recording" };
+                let studio_landscape = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("m_studio_landscape"))).unwrap_or(false);
+                let rotate_label = if studio_landscape { "Switch to portrait" } else { "Switch to landscape" };
                 let items = [
                     (Icon::Rewind, "Return to start", 0),
                     (Icon::Record, rec, 1),
@@ -2104,7 +2138,7 @@ impl VinteriaApp {
                     #[cfg(not(target_arch = "wasm32"))]
                     (Icon::Wave, "Render mix to audio", 8),
                     (Icon::FullView, "Full view", 4),
-                    (Icon::Orientation, "Switch to landscape", 5),
+                    (Icon::Orientation, rotate_label, 5),
                     (Icon::Settings, "Settings", 7),
                     (Icon::Exit, "Leave project", 6),
                 ];
@@ -2124,7 +2158,7 @@ impl VinteriaApp {
                             #[cfg(not(target_arch = "wasm32"))]
                             8 => self.m_render_playlist_mix(ctx),
                             4 => ctx.data_mut(|d| d.insert_temp(egui::Id::new("m_studio_full_view"), true)),
-                            5 => ctx.data_mut(|d| d.insert_temp(egui::Id::new("m_studio_landscape"), true)),
+                            5 => ctx.data_mut(|d| d.insert_temp(egui::Id::new("m_studio_landscape"), !studio_landscape)),
                             7 => {
                                 if self.m_save_pending_project(ctx) {
                                     self.m_tab = 2;
@@ -3226,7 +3260,7 @@ impl VinteriaApp {
         let mut record_id = egui::Id::new(("m_piano_record", pi));
         let mut record_step = ui.data(|d| d.get_temp::<usize>(record_id));
         let screen = ui.ctx().screen_rect();
-        let portrait = screen.width() < screen.height();
+        let portrait = portrait_layout(screen);
         let ruler_width = if portrait { 50.0 } else { 58.0 };
         let toolbar_width = 96.0;
         let pattern = self.project.patterns.get(pi);
@@ -4523,7 +4557,7 @@ impl VinteriaApp {
                         }
                     });
             };
-            let closed = if clip.audio && ctx.screen_rect().width() < ctx.screen_rect().height() {
+            let closed = if clip.audio && portrait_layout(ctx.screen_rect()) {
                 mobile_side_editor(ctx, egui::Id::new("m_audio_clip_drawer"), title, egui::Align::Min, 0.90, controls)
             } else {
                 mobile_editor_sheet(ctx, "m_clip_sheet_window", title, controls)
@@ -4555,7 +4589,7 @@ impl VinteriaApp {
         let shown = ctx.animate_bool(animation, true);
         let full = ctx.data(|d| d.get_temp::<bool>(full_id)).unwrap_or(false);
         let screen = ctx.screen_rect();
-        let portrait = screen.width() < screen.height();
+        let portrait = portrait_layout(screen);
         let landscape_sheet = !portrait && !full;
         let width = screen.width().max(1.0);
         let height = if landscape_sheet { screen.height() * 0.82 } else { screen.height() }.max(1.0);
@@ -4619,7 +4653,7 @@ impl VinteriaApp {
             return;
         };
         let screen = ctx.screen_rect();
-        let portrait = screen.width() < screen.height();
+        let portrait = portrait_layout(screen);
         if portrait && ctx.data(|d| d.get_temp::<bool>(picker)).unwrap_or(false) {
             let error_id = picker.with("error");
             let mut chosen = None;
@@ -4720,7 +4754,7 @@ impl VinteriaApp {
         };
         let title = track.name.clone();
         let screen = ctx.screen_rect();
-        let portrait = screen.width() < screen.height();
+        let portrait = portrait_layout(screen);
         let width = if portrait { (screen.width() * 0.90).min(440.0) } else { screen.width() };
         let kind = if track.kind == crate::arrangement::TrackKind::Audio { "Audio track" } else { "MIDI track" };
         let sheet_h = if portrait { screen.height() }
@@ -5492,7 +5526,7 @@ impl VinteriaApp {
         let open = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
         let screen = ctx.screen_rect();
         // wide enough for the two panes (categories / items)
-        let width = if screen.width() < screen.height() {
+        let width = if portrait_layout(screen) {
             (screen.width() * 0.96).min(520.0)
         } else {
             (screen.width() * 0.62).clamp(320.0, 600.0)
@@ -8669,6 +8703,20 @@ impl VinteriaApp {
                 }
             }
             ui.add_space(10.0);
+            heading(ui, "Landscape layout");
+            ui.label(RichText::new("Portrait style = the phone layout, just wider. Classic = the old landscape layout.").size(12.0).color(muted()));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let w = (ui.available_width() - 4.0) / 2.0;
+                let classic = classic_landscape().load(Ordering::Relaxed);
+                for (is_classic, label) in [(false, "Portrait style"), (true, "Classic")] {
+                    if p_button(ui, label, classic == is_classic, vec2(w, 42.0)).clicked() && classic != is_classic {
+                        set_classic_landscape(is_classic);
+                        ctx.request_repaint();
+                    }
+                }
+            });
+            ui.add_space(10.0);
             heading(ui, "Sound");
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
             panel(ui.painter(), rect, 14.0);
@@ -9217,8 +9265,7 @@ fn mobile_editor_sheet(ctx: &egui::Context, id: &'static str, title: &str, body:
 
 /// one sample / plugin row of the phone browser: full width, drag the dots on the left to drop it on the Playlist
 fn portrait_view(ui: &Ui) -> bool {
-    let screen = ui.ctx().screen_rect();
-    screen.width() < screen.height()
+    portrait_layout(ui.ctx().screen_rect())
 }
 
 /// A browser list row: ▷ (samples only, filled while previewing), the name, and a drag grip on the right.
