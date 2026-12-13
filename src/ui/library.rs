@@ -44,6 +44,59 @@ fn scan_dir(path: &Path, depth: usize, budget: &mut usize) -> Vec<Node> {
     dirs
 }
 
+/// Unpacks the sounds of a ZIP into `samples/<name of the ZIP>`: only WAV files are kept, with their folders.
+/// Returns the name of the new folder, how many sounds it holds and whether the whole ZIP could be read.
+#[cfg(windows)]
+pub fn import_zip(zip: &Path) -> Result<(String, usize, bool), String> {
+    use std::os::windows::process::CommandExt;
+    fn wavs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            // "._Kick.wav" and __MACOSX are leftovers of a Mac, not sounds; links never lead out of the folder
+            if entry.file_name().to_string_lossy().starts_with("._") || entry.file_name() == "__MACOSX" { continue; }
+            if kind.is_dir() && depth < 12 { wavs(&path, depth + 1, out); }
+            else if kind.is_file() && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")) { out.push(path); }
+        }
+    }
+    let name: String = zip.file_stem().unwrap_or_default().to_string_lossy().chars()
+        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { ' ' } else { c }).collect();
+    let name = match name.trim_matches(|c: char| c == '.' || c.is_whitespace()) { "" => "Звуки", name => name }.to_owned();
+    let stamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    // next to `samples`, so that a half unpacked folder never shows up in the browser
+    let temp = std::env::current_dir().map_err(|e| e.to_string())?.join(format!("samples-import-{stamp}"));
+    std::fs::create_dir_all(&temp).map_err(|e| format!("не получилось создать папку: {e}"))?;
+    let result = (|| {
+        // the archiver that is a part of Windows
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
+        let status = std::process::Command::new(system.join("System32").join("tar.exe")).arg("-xf").arg(zip).arg("-C").arg(&temp)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000).status().map_err(|e| format!("не получилось распаковать: {e}"))?;
+        let mut found = vec![];
+        wavs(&temp, 0, &mut found);
+        if found.is_empty() {
+            return Err(if status.success() { "в архиве нет WAV-файлов" } else { "архив повреждён или закрыт паролем" }.to_owned());
+        }
+        // a ZIP often holds one folder with everything in it: that folder is the pack itself
+        let mut root = temp.clone();
+        while let Some(first) = found[0].strip_prefix(&root).ok().and_then(|p| p.components().next()).map(|part| root.join(part)) {
+            if first.is_dir() && found.iter().all(|path| path.starts_with(&first)) { root = first; } else { break; }
+        }
+        let samples = PathBuf::from("samples");
+        let name = std::iter::once(name.clone()).chain((2..).map(|n| format!("{name} ({n})")))
+            .find(|name| !samples.join(name).exists()).unwrap_or_default();
+        let target = samples.join(&name);
+        for path in &found {
+            let to = target.join(path.strip_prefix(&root).map_err(|e| e.to_string())?);
+            if let Some(dir) = to.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
+            std::fs::rename(path, &to).map_err(|e| format!("не получилось сохранить звук: {e}"))?;
+        }
+        Ok((name, found.len(), status.success()))
+    })();
+    let _ = std::fs::remove_dir_all(&temp);
+    result
+}
+
 pub struct Library {
     pub tree: Vec<Node>,
     pub search: String,

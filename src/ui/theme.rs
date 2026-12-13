@@ -33,14 +33,14 @@ pub fn set_ocean_light(on: bool) {
 /// A colour of the album workspace: (dark, light) ocean.
 fn ocean(dark: u32, light: u32) -> Color32 { rgb(if ocean_light() { light } else { dark }) }
 /// Window title bar of the album workspace: fill, text, edge.
-pub fn title_bar() -> (u32, u32, u32) { if ocean_light() { (0xB9CDD9, 0x061722, 0x7495A8) } else { (0x111F2C, 0xF0F7FB, 0x33526A) } }
+pub fn title_bar() -> (u32, u32, u32) { if ocean_light() { (0x97A3AA, 0x070E13, 0x63727B) } else { (0x111F2C, 0xF0F7FB, 0x33526A) } }
 /// Text and marks on the accent colour.
 pub fn ON_ACCENT() -> Color32 { if ocean_light() { Color32::WHITE } else { INSET() } }
 /// Dark ink for bright fills (clip headers, amber and red buttons) in both looks.
 pub fn DARK_INK() -> Color32 { rgb(0x08131D) }
 /// Warning and success text, readable on the light look too.
-pub fn WARN() -> Color32 { if ocean_light() { rgb(0x7A4500) } else { AMBER } }
-pub fn GOOD() -> Color32 { if ocean_light() { rgb(0x05563A) } else { GREEN } }
+pub fn WARN() -> Color32 { if ocean_light() { rgb(0x4A2A00) } else { AMBER } }
+pub fn GOOD() -> Color32 { if ocean_light() { rgb(0x00361F) } else { GREEN } }
 /// Glow of hovered and selected clips.
 pub fn GLOW() -> Color32 { if ocean_light() { TEAL() } else { Color32::WHITE } }
 
@@ -230,26 +230,26 @@ fn aos_tok(dark_t: f32, light_t: f32) -> Option<Color32> {
 }
 
 /// work area behind everything
-pub fn BG() -> Color32 { if landscape_ocean() { return ocean(0x0B1520, 0xA6BECC); } aos_tok(-0.50, -0.05).unwrap_or_else(|| surface(0xB8C2C7, 0xE9EEF2, 0x14181C)) }
+pub fn BG() -> Color32 { if landscape_ocean() { return ocean(0x0B1520, 0x87939A); } aos_tok(-0.50, -0.05).unwrap_or_else(|| surface(0xB8C2C7, 0xE9EEF2, 0x14181C)) }
 /// side panels, header, bars
-pub fn SIDE() -> Color32 { if landscape_ocean() { return ocean(0x111F2C, 0xB9CDD9); } aos_tok(-0.30, 0.30).unwrap_or_else(|| surface(0xC2CBCE, 0xF4F7FA, 0x1B2025)) }
+pub fn SIDE() -> Color32 { if landscape_ocean() { return ocean(0x111F2C, 0x97A3AA); } aos_tok(-0.30, 0.30).unwrap_or_else(|| surface(0xC2CBCE, 0xF4F7FA, 0x1B2025)) }
 pub fn PANEL() -> Color32 { SIDE() }
 /// cards, inputs, raised surfaces
-pub fn PANEL2() -> Color32 { if landscape_ocean() { return ocean(0x192D3E, 0xD3E1E9); } aos_tok(0.07, 0.65).unwrap_or_else(|| surface(0xCBD2D4, 0xFFFFFF, 0x222830)) }
+pub fn PANEL2() -> Color32 { if landscape_ocean() { return ocean(0x192D3E, 0xADB7BD); } aos_tok(0.07, 0.65).unwrap_or_else(|| surface(0xCBD2D4, 0xFFFFFF, 0x222830)) }
 /// neutral controls (buttons, tracks of sliders)
-pub fn PANEL3() -> Color32 { if landscape_ocean() { return ocean(0x25445A, 0x9DCCE4); } aos_tok(0.15, -0.07).unwrap_or_else(|| surface(0xB7C3C9, 0xDDE4EA, 0x2B323A)) }
+pub fn PANEL3() -> Color32 { if landscape_ocean() { return ocean(0x25445A, 0x8FB9CE); } aos_tok(0.15, -0.07).unwrap_or_else(|| surface(0xB7C3C9, 0xDDE4EA, 0x2B323A)) }
 /// the standard thin outline
-pub fn border() -> Color32 { if landscape_ocean() { return ocean(0x33526A, 0x7495A8); } aos_tok(0.24, -0.17).unwrap_or_else(|| surface(0x74858D, 0xC5CED7, 0x343C45)) }
+pub fn border() -> Color32 { if landscape_ocean() { return ocean(0x33526A, 0x63727B); } aos_tok(0.24, -0.17).unwrap_or_else(|| surface(0x74858D, 0xC5CED7, 0x343C45)) }
 /// stronger line (disabled, off-state, grid beats)
-pub fn MID() -> Color32 { if landscape_ocean() { return ocean(0x52768D, 0x4C7186); } aos_tok(0.40, -0.40).unwrap_or_else(|| pk(0x8B97A3, 0x56606B)) }
+pub fn MID() -> Color32 { if landscape_ocean() { return ocean(0x52768D, 0x43535D); } aos_tok(0.40, -0.40).unwrap_or_else(|| pk(0x8B97A3, 0x56606B)) }
 /// faint text, icons, hairlines on top of surfaces
-pub fn LIGHT() -> Color32 { if landscape_ocean() { return ocean(0x8EABBD, 0x2E4C5E); } aos_tok(0.55, -0.50).unwrap_or_else(|| pk(0x6B7783, 0x7E8995)) }
-pub fn TEXT() -> Color32 { if landscape_ocean() { return ocean(0xF0F7FB, 0x061722); } aos_tok(0.92, -0.88).unwrap_or_else(|| pk(0x11181E, 0xEEF3F6)) }
-pub fn DIM() -> Color32 { if landscape_ocean() { return ocean(0xB6C9D5, 0x243F4F); } aos_tok(0.68, -0.62).unwrap_or_else(|| pk(0x4A5560, 0xA3AEB8)) }
+pub fn LIGHT() -> Color32 { if landscape_ocean() { return ocean(0x8EABBD, 0x25343E); } aos_tok(0.55, -0.50).unwrap_or_else(|| pk(0x6B7783, 0x7E8995)) }
+pub fn TEXT() -> Color32 { if landscape_ocean() { return ocean(0xF0F7FB, 0x070E13); } aos_tok(0.92, -0.88).unwrap_or_else(|| pk(0x11181E, 0xEEF3F6)) }
+pub fn DIM() -> Color32 { if landscape_ocean() { return ocean(0xB6C9D5, 0x1A2831); } aos_tok(0.68, -0.62).unwrap_or_else(|| pk(0x4A5560, 0xA3AEB8)) }
 /// "ink": outlines and marks that must contrast with the surfaces
 pub fn DARK() -> Color32 { aos_tok(0.92, -0.80).unwrap_or_else(|| pk(0x11181E, 0xEEF3F6)) }
 /// dark display used for meters and scopes (both modes)
-pub fn INSET() -> Color32 { if landscape_ocean() { return ocean(0x08131D, 0x9DB6C5); } aos_tok(-0.70, -0.78).unwrap_or_else(|| pk(0x1B2127, 0x0C0F12)) }
+pub fn INSET() -> Color32 { if landscape_ocean() { return ocean(0x08131D, 0x7F8C94); } aos_tok(-0.70, -0.78).unwrap_or_else(|| pk(0x1B2127, 0x0C0F12)) }
 
 /// accent colours: (light, dark) per accent set -> [primary, secondary, highlight / playhead]
 /// The phone UI's accent (0 = none): shared widgets (knobs, sliders) inside mobile sheets follow the mobile theme
@@ -280,7 +280,7 @@ fn acc(slot: usize) -> Color32 {
         [(0xE0702A, 0xFF9A5C), (0x0E9FC4, 0x4FD8F5), (0x1FA97A, 0x3DDC97)],
     ];
     if let Some(t) = aos() {
-        let base = rgb(if ocean_light() { 0x05568A } else if is_dark() { t.accent_dark } else { t.accent_light });
+        let base = rgb(if ocean_light() { 0x003A5E } else if is_dark() { t.accent_dark } else { t.accent_light });
         return match (slot, is_dark()) {
             (0, _) => base,
             (1, true) => lerp_rgb(base, Color32::WHITE, 0.30),
@@ -302,9 +302,9 @@ pub fn PURPLE() -> Color32 { TEAL_HI() }
 pub fn CYAN() -> Color32 { acc(2) }
 
 /// piano-roll surfaces
-pub fn ROLL_WHITE() -> Color32 { if landscape_ocean() { return ocean(0x12283A, 0xC4D6E0); } aos_tok(-0.12, 0.45).unwrap_or_else(|| surface(0xC3CDD1, 0xF1F5F8, 0x191E23)) }
-pub fn ROLL_BLACK() -> Color32 { if landscape_ocean() { return ocean(0x0E2130, 0xB1C7D3); } aos_tok(-0.40, 0.25).unwrap_or_else(|| surface(0xB2BFC5, 0xE3E9EE, 0x12161A)) }
-pub fn ROLL_LINE() -> Color32 { if landscape_ocean() { return ocean(0x2A465A, 0x88A5B6); } aos_tok(0.10, -0.12).unwrap_or_else(|| pk(0xCBD4DC, 0x2A3139)) }
+pub fn ROLL_WHITE() -> Color32 { if landscape_ocean() { return ocean(0x12283A, 0xA3AEB5); } aos_tok(-0.12, 0.45).unwrap_or_else(|| surface(0xC3CDD1, 0xF1F5F8, 0x191E23)) }
+pub fn ROLL_BLACK() -> Color32 { if landscape_ocean() { return ocean(0x0E2130, 0x929EA6); } aos_tok(-0.40, 0.25).unwrap_or_else(|| surface(0xB2BFC5, 0xE3E9EE, 0x12161A)) }
+pub fn ROLL_LINE() -> Color32 { if landscape_ocean() { return ocean(0x2A465A, 0x717F88); } aos_tok(0.10, -0.12).unwrap_or_else(|| pk(0xCBD4DC, 0x2A3139)) }
 pub fn KEY_WHITE() -> Color32 { surface(0xD2D8D8, 0xF4F7FA, 0xDDE4EA) }
 pub fn KEY_BLACK() -> Color32 { pk(0x1B2127, 0x0C0F12) }
 
@@ -452,7 +452,7 @@ pub fn apply_visuals(ctx: &Context) {
         v.selection.stroke = Stroke::new(1.0, TEAL());
         for (widget, fill) in [
             (&mut v.widgets.inactive, PANEL2()),
-            (&mut v.widgets.hovered, ocean(0x1F384B, 0xC3DAE6)),
+            (&mut v.widgets.hovered, ocean(0x1F384B, 0xA2B4BE)),
             (&mut v.widgets.active, PANEL3()),
             (&mut v.widgets.open, PANEL3()),
         ] {

@@ -173,7 +173,7 @@ mod io {
 
         pub fn refresh_devices(&mut self) {
             let host = cpal::default_host();
-            self.devices = host.output_devices().map(|it| it.filter_map(|d| d.name().ok()).collect()).unwrap_or_default();
+            self.devices = Self::outputs(&host).iter().filter_map(|d| d.name().ok()).collect();
             #[cfg(target_os = "android")]
             if let Some(name) = host.default_output_device().and_then(|device| device.name().ok()) {
                 if !self.devices.contains(&name) {
@@ -262,7 +262,34 @@ mod io {
             if let Some(device) = host.default_output_device().filter(|device| device.name().is_ok_and(|default| default == name)) {
                 return Some(device);
             }
-            host.output_devices().ok()?.find(|d| d.name().map(|n| n == name).unwrap_or(false))
+            // the usual case needs no list at all
+            #[cfg(windows)]
+            if let Some(device) = host.default_output_device().filter(|device| device.name().is_ok_and(|default| default == name)) {
+                return Some(device);
+            }
+            Self::outputs(&host).into_iter().find(|d| d.name().map(|n| n == name).unwrap_or(false))
+        }
+
+        /// Every output device. `output_devices()` tries all formats on each of them, which took Windows 1.5 s per device and
+        /// kept the program without a window for 7 s; asking for the one format in use takes a few milliseconds.
+        fn outputs(host: &cpal::Host) -> Vec<cpal::Device> {
+            if cfg!(windows) {
+                host.devices().map(|all| all.filter(|d| d.default_output_config().is_ok()).collect()).unwrap_or_default()
+            } else {
+                host.output_devices().map(|all| all.collect()).unwrap_or_default()
+            }
+        }
+
+        /// The formats to choose from. Windows mixes every program in one format and refuses the others, so that one is enough.
+        fn formats(device: &cpal::Device) -> Result<Vec<cpal::SupportedStreamConfigRange>, String> {
+            if cfg!(windows) {
+                if let Ok(d) = device.default_output_config() {
+                    if d.channels() >= 2 && matches!(d.sample_format(), SampleFormat::F32 | SampleFormat::I16) {
+                        return Ok(vec![cpal::SupportedStreamConfigRange::new(d.channels(), d.sample_rate(), d.sample_rate(), *d.buffer_size(), d.sample_format())]);
+                    }
+                }
+            }
+            device.supported_output_configs().map(|all| all.collect()).map_err(|e| e.to_string())
         }
 
         /// The user picked an output device by hand: keep it (and come back to it when it is plugged in again).
@@ -287,8 +314,8 @@ mod io {
                 return;
             };
             self.device_name = name.to_string();
-            let ranges: Vec<_> = match device.supported_output_configs() {
-                Ok(r) => r.collect(),
+            let ranges = match Self::formats(&device) {
+                Ok(r) => r,
                 Err(e) => {
                     self.error = Some(format!("Cannot query device: {e}"));
                     return;
@@ -381,6 +408,8 @@ mod io {
     struct CallbackCore {
         shared: Arc<Shared>,
         engine: Engine,
+        /// listening correction: the last step before the speakers
+        monitor: super::super::monitor::Monitor,
         scratch: Vec<f32>,
         scope_counter: usize,
         wave_pos: usize,
@@ -414,7 +443,7 @@ mod io {
             let p = shared.project.load_full();
             let old = engine.set_project(p);
             drop(old); // initial placeholder, still on the UI thread
-            CallbackCore { shared, engine, scratch: vec![0.0; 4096 * 2], scope_counter: 0, wave_pos: 0, prio_set: false }
+            CallbackCore { shared, engine, monitor: super::super::monitor::Monitor::new(), scratch: vec![0.0; 4096 * 2], scope_counter: 0, wave_pos: 0, prio_set: false }
         }
 
         fn fill<T: Copy>(&mut self, out: &mut [T], channels: usize, conv: impl Fn(f32) -> T) {
@@ -436,6 +465,8 @@ mod io {
             while let Ok(c) = self.shared.cmd_rx.try_recv() {
                 self.engine.apply(c);
             }
+            let sr = self.engine.sr;
+            self.monitor.update(sr);
             // 3. render in chunks
             let zero = conv(0.0);
             let frames = out.len() / channels.max(1);
@@ -446,11 +477,13 @@ mod io {
                 for i in 0..n {
                     let (l, r) = (self.scratch[i * 2], self.scratch[i * 2 + 1]);
                     let o = &mut out[(done + i) * channels..(done + i + 1) * channels];
+                    // the meters and the scope below keep showing the mix itself
+                    let (heard_l, heard_r) = self.monitor.process(l, r, sr);
                     if channels == 1 {
-                        o[0] = conv((l + r) * 0.5);
+                        o[0] = conv((heard_l + heard_r) * 0.5);
                     } else {
-                        o[0] = conv(l);
-                        o[1] = conv(r);
+                        o[0] = conv(heard_l);
+                        o[1] = conv(heard_r);
                         for x in o.iter_mut().skip(2) {
                             *x = zero;
                         }

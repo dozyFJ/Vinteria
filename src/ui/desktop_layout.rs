@@ -91,6 +91,11 @@ impl VinteriaApp {
                 match std::env::var("VINTERIA_OPEN").as_deref() {
                     Ok("home") => { self.tab = Tab::Idle; self.m_tab = 0; }
                     Ok("clip") => if let Some(index) = self.project.arrangement.clips.iter().rposition(|clip| clip.audio) { self.m_open_playlist_clip(ctx, index) },
+                    Ok("pitch") => if let Some(index) = self.project.arrangement.clips.iter().rposition(|clip| clip.audio) {
+                        self.project.set_clip_pitch(index, -5);
+                        self.m_open_playlist_clip(ctx, index);
+                    },
+                    Ok("sound") => self.show_audio = true,
                     Ok("synth") => ctx.data_mut(|d| d.insert_temp(egui::Id::new(super::devices_ui::INSTRUMENT_EDITOR), 0usize)),
                     _ => {}
                 }

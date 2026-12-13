@@ -456,6 +456,53 @@ impl Project {
         self.activate_scene(n);
     }
 
+    /// Length in ticks that the rest of an audio clip's sound needs at `pitch`, from the clip's start to the end of the file.
+    fn sound_ticks(&self, clip: &Clip, pitch: i8) -> Option<f64> {
+        let data = self.audio_pool.get(clip.pattern)?.data.as_deref()?;
+        let tempo = if clip.warp > 0.0 { clip.warp } else { self.bpm }.max(20.0) as f64;
+        let skipped = clip.offset as f64 / PPQ as f64 * 60.0 / tempo;
+        let seconds = (data.mono.len() as f64 / data.rate.max(1) as f64 - skipped).max(0.0);
+        let semis = self.arrangement.tracks.get(clip.lane).map_or(0, |track| track.transpose) + pitch as i32;
+        Some(seconds / 2f64.powf(semis as f64 / 12.0) * self.bpm.max(20.0) as f64 / 60.0 * PPQ as f64)
+    }
+
+    /// `len`, or less where the next clip of the track is in the way.
+    fn free_length(&self, index: usize, len: u32) -> u32 {
+        let clip = self.arrangement.clips[index];
+        self.arrangement.clips.iter().enumerate().filter(|(other, next)| *other != index && next.lane == clip.lane && next.start > clip.start)
+            .map(|(_, next)| next.start - clip.start).fold(len, u32::min)
+    }
+
+    /// New pitch of a clip. A lower audio clip also plays slower, so it gets longer: otherwise its end would be cut off.
+    /// A higher one keeps its length. A single hit that was cut short on purpose stays short.
+    pub fn set_clip_pitch(&mut self, index: usize, pitch: i8) {
+        /// the clip before its pitch was first touched, and how the last change left it: turning a knob there and back
+        /// must end with the length it started with
+        static TOUCHED: std::sync::Mutex<Option<(Clip, Clip)>> = std::sync::Mutex::new(None);
+        let Some(clip) = self.arrangement.clips.get(index).copied() else { return };
+        if clip.pitch == pitch { return; }
+        self.arrangement.clips[index].pitch = pitch;
+        if !clip.audio { return; }
+        let mut touched = TOUCHED.lock().unwrap_or_else(|broken| broken.into_inner());
+        let first = touched.filter(|(_, last)| *last == clip).map_or(clip, |(first, _)| first);
+        let Some(whole) = self.sound_ticks(&first, first.pitch) else { return };
+        let mut len = first.len;
+        if first.len >= TICKS_PER_BAR || whole <= first.len as f64 {
+            // the same part of the sound as before, at its new speed
+            let heard = whole.min(first.len as f64) * 2f64.powf((first.pitch as f64 - pitch as f64) / 12.0);
+            len = len.max((heard - 0.01).ceil() as u32);
+        }
+        self.arrangement.clips[index].len = self.free_length(index, len).max(1);
+        *touched = Some((first, self.arrangement.clips[index]));
+    }
+
+    /// The length at which an audio clip plays its sound to the end; None when it already does or there is no room.
+    pub fn whole_sound_length(&self, index: usize) -> Option<u32> {
+        let clip = self.arrangement.clips.get(index).filter(|clip| clip.audio)?;
+        let len = self.free_length(index, (self.sound_ticks(clip, clip.pitch)? - 0.01).ceil() as u32);
+        (len > clip.len).then_some(len)
+    }
+
     /// Audio clips that have not met a tempo yet take the current one as the tempo they are laid out at.
     pub fn stamp_warp(&mut self) {
         let bpm = self.bpm;

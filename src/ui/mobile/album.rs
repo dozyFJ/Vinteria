@@ -1,12 +1,13 @@
 //! Desktop Album workspace. All editors and controls operate on the shared Project/Shared engine.
 use super::*;
 mod home;
+mod listening;
 mod piano_widgets;
 
 const DRUM_OPEN: &str = "album_drum_open";
 const MIX_CHANNEL: &str = "album_mixer_selected_bus";
 
-/// What the header shows, and the last values of the two message sources it watches.
+/// What the message line shows, and the last values of the two message sources it watches.
 #[derive(Clone,Default)]
 struct Notice { seen_status:String, seen_msg:String, text:String, at:f64, error:bool }
 
@@ -96,6 +97,7 @@ impl VinteriaApp {
         }
         mobile_background(ctx);
         self.album_dock(ctx);
+        self.album_message_line(ctx);
         self.m_browser_sidebar(ctx);
         egui::SidePanel::right("album_edit_toolbar").exact_width(72.0).resizable(false)
             .frame(Frame::none().fill(surface_fill()).inner_margin(Margin::symmetric(4.0,6.0))).show(ctx, |ui| {
@@ -324,15 +326,10 @@ impl VinteriaApp {
                     theme::set_ocean_light(!light);
                     theme::apply_visuals(ctx);
                 }
+                self.album_editor_tools(&mut right,ctx,ctx.data(|d|d.get_temp::<f32>(tools_id)).unwrap_or(0.0));
                 if menu.clicked() || toolbar_requested(ctx,"Project actions") {
                     ctx.data_mut(|d|d.insert_temp(egui::Id::new("m_studio_project_drawer"),true));
                 }
-                // a message takes the free space, and at least 200 px of the tools when there is none
-                let tools=ctx.data(|d|d.get_temp::<f32>(tools_id)).unwrap_or(0.0);
-                let free=right.available_width()-tools-16.0;
-                let said=ctx.data(|d|d.get_temp::<Notice>(egui::Id::new("album_notice"))).is_some_and(|notice|!notice.text.is_empty());
-                right.allocate_ui_with_layout(vec2(free.clamp(if said {200.0} else {0.0},420.0),34.0),egui::Layout::right_to_left(egui::Align::Center),
-                    |ui|self.album_message(ui));
                 let end=right.min_rect().left()-right.spacing().item_spacing.x;
 
                 let middle=Rect::from_min_max(pos2(start,line.top()),pos2(end.max(start+40.0),line.bottom()));
@@ -374,6 +371,27 @@ impl VinteriaApp {
         }
     }
 
+    /// Drums, mixer and volume next to the program menu, laid out from the right. `tools` is the width of the rest of the bar:
+    /// where the captions do not fit beside it, the icons stay.
+    fn album_editor_tools(&mut self,right:&mut Ui,ctx:&egui::Context,tools:f32) {
+        let width=|label:&str|right.painter().layout_no_wrap(label.to_owned(),egui::TextStyle::Button.resolve(right.style()),ink()).size().x+40.0;
+        let needed=["Барабаны","Микшер","Громкость"].map(width).iter().sum::<f32>()+right.spacing().item_spacing.x*4.0;
+        let wide=right.available_width()-needed>=tools;
+        let automation=self.m_sec==SEC_PLAYLIST && self.arr.auto_edit;
+        if header_tool(right,Icon::Automation,"Громкость","Draw volume automation",automation,wide)
+            || toolbar_requested(ctx,"Draw volume automation") {self.m_toggle_automation(ctx);}
+        let mixer=ctx.data(|d|d.get_temp::<bool>(egui::Id::new(MIXER_SHEET))).unwrap_or(false);
+        if header_tool(right,Icon::Mixer,"Микшер","Mixer Sheet · F9",mixer,wide) {
+            let bus=self.project.arrangement.tracks.get(self.arr.sel_lane).map(|t|t.output.map(|o|NUM_CH+o)
+                .unwrap_or_else(||t.instrument.map_or(crate::mixer::CH_AUDIO,Track::channel))).unwrap_or(crate::mixer::NUM_STRIPS);
+            ctx.data_mut(|d|{d.insert_temp(egui::Id::new(MIX_CHANNEL),bus);d.insert_temp(egui::Id::new(MIXER_SHEET),!mixer);});
+        }
+        let drum=ctx.data(|d|d.get_temp::<bool>(egui::Id::new(DRUM_OPEN))).unwrap_or(false);
+        if header_tool(right,Icon::Steps,"Барабаны","Drum Rack",drum,wide) {
+            ctx.data_mut(|d|d.insert_temp(egui::Id::new(DRUM_OPEN),!drum));
+        }
+    }
+
     /// Arrangement list, its options and "+". Returns what to do with the arrangements: 0 open, 1 new, 2 duplicate.
     fn album_scene_tools(&mut self,ui:&mut Ui,ctx:&egui::Context)->Option<(u8,usize)> {
         let mut scene_action=None;
@@ -381,7 +399,7 @@ impl VinteriaApp {
         let list_id=egui::Id::new("album_playlists_panel");
         let mut list_open=ctx.data(|d|d.get_temp::<bool>(list_id)).unwrap_or(false);
         // a fixed width, so a long name never moves the rest of the header
-        let hit=ui.add_sized(vec2(150.0,ui.spacing().interact_size.y),state_button(RichText::new(name),list_open).truncate())
+        let hit=ui.add_sized(vec2(126.0,ui.spacing().interact_size.y),state_button(RichText::new(name),list_open).truncate())
             .on_hover_text("Список плейлистов");
         if hit.clicked(){list_open=!list_open;ctx.data_mut(|d|d.insert_temp(list_id,list_open));}
         if list_open {
@@ -422,12 +440,13 @@ impl VinteriaApp {
         scene_action
     }
 
-    /// The latest program or playlist message, in the free space of the main header (right-to-left layout).
-    /// The header is never covered by the editor panels. Errors stay until dismissed, the rest fades after a few seconds.
-    fn album_message(&mut self,ui:&mut Ui) {
+    /// The latest program or playlist message: a still line of text across the window, right above the player.
+    /// It always takes the same place, so nothing moves when a message comes. After a few seconds the text goes quiet;
+    /// an error stays bright until it is dismissed.
+    fn album_message_line(&mut self,ctx:&egui::Context) {
         let id=egui::Id::new("album_notice");
-        let now=ui.input(|i|i.time);
-        let mut notice=ui.data(|d|d.get_temp::<Notice>(id)).unwrap_or_default();
+        let now=ctx.input(|i|i.time);
+        let mut notice=ctx.data(|d|d.get_temp::<Notice>(id)).unwrap_or_default();
         if self.arr.msg!=notice.seen_msg {
             if self.arr.msg.is_empty() && notice.text==notice.seen_msg {notice.text.clear();}
             notice.seen_msg.clone_from(&self.arr.msg);
@@ -439,26 +458,33 @@ impl VinteriaApp {
             if !text.is_empty() && !text.starts_with("Audio:") && text!=notice.text {notice.show(text,now);}
         }
         if notice.error && notice.at==now && !notice.text.is_empty() {self.action_sound(crate::Chime::Error);}
-        if !notice.error && now-notice.at>6.0 {notice.text.clear();}
-        if !notice.text.is_empty() {
-            ui.add_space(8.0);
-            if ui.button("×").on_hover_text("Скрыть").clicked() {
-                // clearing the source lets the same message appear again the next time it happens
-                if self.status.trim()==notice.text {self.status.clear();}
-                self.arr.msg.clear();
-                notice.text.clear();
-            }
-            let missing=notice.text.matches(" not loaded: ").count();
-            if missing>0 {
-                let details=notice.text.trim_start_matches("Opened with warnings: ").replace("; ","\n\n");
-                ui.add(egui::Label::new(RichText::new(format!("Не найдены звуки: {missing}")).color(theme::WARN())).truncate())
-                    .on_hover_text(details);
-            } else if !notice.text.is_empty() {
-                let color=if notice.error{theme::WARN()}else{muted()};
-                ui.add(egui::Label::new(RichText::new(lang::ru_message(&notice.text)).color(color)).truncate());
-            }
-        }
-        ui.data_mut(|d|d.insert_temp(id,notice));
+        egui::TopBottomPanel::bottom("album_message_line").exact_height(24.0).resizable(false)
+            .frame(Frame::none().fill(p_bg()).inner_margin(Margin::symmetric(12.0,0.0))).show(ctx,|ui| {
+                if notice.text.is_empty() {return;}
+                let age=(now-notice.at) as f32;
+                let fresh=notice.error || age<6.0;
+                if !notice.error && fresh {ctx.request_repaint_after(std::time::Duration::from_secs_f32(6.05-age));}
+                let mark=if notice.error {theme::WARN()} else if fresh {p_accent()} else {muted().gamma_multiply(0.5)};
+                let color=if notice.error {theme::WARN()} else if fresh {ink()} else {muted()};
+                ui.horizontal_centered(|ui| {
+                    let (dot,_)=ui.allocate_exact_size(vec2(6.0,6.0),Sense::hover());
+                    ui.painter().circle_filled(dot.center(),3.0,mark);
+                    if notice.error && ui.add(egui::Button::new(RichText::new("×").size(fs(14.0))).frame(false)).on_hover_text("Скрыть").clicked() {
+                        // clearing the source lets the same message appear again the next time it happens
+                        if self.status.trim()==notice.text {self.status.clear();}
+                        self.arr.msg.clear();
+                        notice.text.clear();
+                        return;
+                    }
+                    let missing=notice.text.matches(" not loaded: ").count();
+                    let (text,details)=if missing>0 {
+                        (format!("Не найдены звуки: {missing}"),Some(notice.text.trim_start_matches("Opened with warnings: ").replace("; ","\n\n")))
+                    } else {(lang::ru_message(&notice.text),None)};
+                    let line=ui.add(egui::Label::new(RichText::new(text).size(fs(12.0)).color(color)).truncate());
+                    if let Some(details)=details {line.on_hover_text(details);}
+                });
+            });
+        ctx.data_mut(|d|d.insert_temp(id,notice));
     }
 
     fn album_fx_window(&mut self,ctx:&egui::Context) {
@@ -597,8 +623,8 @@ impl VinteriaApp {
         resp.on_hover_text(format!("Такт {} / {bars}",tick/TICKS_PER_BAR+1));
     }
 
-    /// The column on the right: undo, the editors, and below them what can be done with the selected clips.
-    /// The first two groups never move; the last one shows only while something is selected.
+    /// The column on the right: undo, and below it what can be done with the selected clips.
+    /// Undo never moves; the rest shows only while something is selected.
     fn album_tool_column(&mut self,ui:&mut Ui,ctx:&egui::Context) {
         if toolbar_requested(ctx,"Select clips") {
             let id=egui::Id::new("m_playlist_select");
@@ -611,20 +637,6 @@ impl VinteriaApp {
         if undo {self.undo();}
         if redo {self.redo();}
         if undo || redo {self.arr.sel_clip=None;self.arr.sel.clear();self.arr.msg.clear();}
-        ui.separator();
-        let drum=ctx.data(|d|d.get_temp::<bool>(egui::Id::new(DRUM_OPEN))).unwrap_or(false);
-        if column_tool(ui,Icon::Steps,"Барабаны","Drum Rack",drum,true) {
-            ctx.data_mut(|d|d.insert_temp(egui::Id::new(DRUM_OPEN),!drum));
-        }
-        let mixer=ctx.data(|d|d.get_temp::<bool>(egui::Id::new(MIXER_SHEET))).unwrap_or(false);
-        if column_tool(ui,Icon::Mixer,"Микшер","Mixer Sheet · F9",mixer,true) {
-            let bus=self.project.arrangement.tracks.get(self.arr.sel_lane).map(|t|t.output.map(|o|NUM_CH+o)
-                .unwrap_or_else(||t.instrument.map_or(crate::mixer::CH_AUDIO,Track::channel))).unwrap_or(crate::mixer::NUM_STRIPS);
-            ctx.data_mut(|d|{d.insert_temp(egui::Id::new(MIX_CHANNEL),bus);d.insert_temp(egui::Id::new(MIXER_SHEET),!mixer);});
-        }
-        let automation=self.m_sec==SEC_PLAYLIST && self.arr.auto_edit;
-        if column_tool(ui,Icon::Automation,"Громкость","Draw volume automation",automation,true)
-            || toolbar_requested(ctx,"Draw volume automation") {self.m_toggle_automation(ctx);}
 
         let selection=self.arr.selection();
         if selection.is_empty() || selection.iter().any(|&index|index>=self.project.arrangement.clips.len()) {return;}
@@ -919,6 +931,8 @@ impl VinteriaApp {
                     Some(error)=>{ui.colored_label(RED,error);}
                     None=>{ui.label(RichText::new(format!("Работает · {} Гц",self.audio.sample_rate)).color(theme::GOOD()));}
                 }
+                ui.separator();
+                self.album_listening(ui,wide);
                 ui.separator();
                 panel_title(ui,"MIDI-клавиатура");
                 let selected=self.midi.selected.clone();
@@ -1334,6 +1348,20 @@ fn mode_button(ui:&mut Ui,symbol:Icon,label:&str,on:bool)->Response {
     icon(ui.painter(),symbol,pos2(hit.rect.left()+22.0,center),color);
     ui.painter().text(pos2(hit.rect.left()+38.0,center),egui::Align2::LEFT_CENTER,label,egui::TextStyle::Button.resolve(ui.style()),color);
     hit
+}
+
+/// Editor button of the header: an icon with its name, or the icon alone in a narrow window.
+fn header_tool(ui:&mut Ui,symbol:Icon,label:&str,hint:&str,on:bool,wide:bool)->bool {
+    let font=egui::TextStyle::Button.resolve(ui.style());
+    let width=if wide {ui.painter().layout_no_wrap(label.to_owned(),font.clone(),ink()).size().x+40.0} else {38.0};
+    let hit=ui.add(state_button("",on).min_size(vec2(width,ui.spacing().interact_size.y)));
+    let color=ui.style().interact_selectable(&hit,on).text_color();
+    let center=hit.rect.center().y;
+    icon(ui.painter(),symbol,pos2(if wide {hit.rect.left()+19.0} else {hit.rect.center().x},center),color);
+    if wide {ui.painter().text(pos2(hit.rect.left()+33.0,center),egui::Align2::LEFT_CENTER,label,font,color);}
+    let hint=toolbar_hint(ui,hint);
+    let hit=if wide {hit.on_hover_text(hint)} else {hit.on_hover_ui(|ui| {ui.label(label);ui.label(hint);})};
+    hit.clicked()
 }
 
 /// Mute / solo: filled with its own colour while it is on.

@@ -180,6 +180,12 @@ pub(super) fn sample_picker_list(ui: &mut Ui, lib: &Library, id: egui::Id, panel
     chosen
 }
 
+/// How fast an audio clip runs through its sound: pitch and speed move together.
+pub(super) fn clip_speed(project: &Project, clip: &Clip) -> f32 {
+    let track = project.arrangement.tracks.get(clip.lane).map_or(0, |track| track.transpose);
+    2f32.powf((track + clip.pitch as i32) as f32 / 12.0)
+}
+
 /// Ticks an audio file lasts at the current tempo.
 pub(super) fn audio_ticks(secs: f32, bpm: f32) -> u32 {
     ((secs * bpm / 60.0 * PPQ as f32).round() as u32).max(24)
@@ -469,10 +475,10 @@ pub fn repeat_clips(project: &mut Project, ids: &[usize], times: u32) -> usize {
 pub fn transpose_clips(project: &mut Project, ids: &[usize], d: i32) -> usize {
     let mut n = 0;
     for &i in ids {
-        if let Some(c) = project.arrangement.clips.get_mut(i) {
+        if let Some(c) = project.arrangement.clips.get(i) {
             let np = (c.pitch as i32 + d).clamp(-24, 24) as i8;
             if np != c.pitch {
-                c.pitch = np;
+                project.set_clip_pitch(i, np);
                 n += 1;
             }
         }
@@ -482,9 +488,7 @@ pub fn transpose_clips(project: &mut Project, ids: &[usize], d: i32) -> usize {
 
 pub fn reset_pitch(project: &mut Project, ids: &[usize]) {
     for &i in ids {
-        if let Some(c) = project.arrangement.clips.get_mut(i) {
-            c.pitch = 0;
-        }
+        project.set_clip_pitch(i, 0);
     }
 }
 
@@ -663,7 +667,7 @@ pub fn clip_options(ui: &mut Ui, project: &mut Project, st: &mut ArrState, lib: 
                 }
                 let mut pt = c.pitch as i32;
                 if ui.add(egui::Slider::new(&mut pt, -24..=24).text(if c.audio { "Pitch (st)" } else { "Transpose (st)" })).on_hover_text(if c.audio { "Resamples the sound: pitch and speed move together" } else { "Moves every note of the clip" }).changed() {
-                    project.arrangement.clips[i].pitch = pt as i8;
+                    project.set_clip_pitch(i, pt as i8);
                 }
                 // tonality: say which key the clip is in and it is moved into the key of the project (like a pattern key in FL)
                 {
@@ -680,13 +684,13 @@ pub fn clip_options(ui: &mut Ui, project: &mut Project, st: &mut ArrState, lib: 
                         }).response.on_hover_text("Pick the key this clip is in: it is shifted into the project key");
                         ui.label(egui::RichText::new(format!("-> {}", super::super::theory::pc_name(kr, ks, kr))).color(DIM()));
                         if c.pitch != 0 && ui.small_button("Reset").clicked() {
-                            project.arrangement.clips[i].pitch = 0;
+                            project.set_clip_pitch(i, 0);
                         }
                     });
                     if let Some(pc) = from {
                         // the shortest way (-6..+5 semitones) from the clip's key to the project key
                         let shift = (kr as i32 - pc as i32 + 18).rem_euclid(12) - 6;
-                        project.arrangement.clips[i].pitch = shift as i8;
+                        project.set_clip_pitch(i, shift as i8);
                     }
                 }
                 ui.separator();
@@ -2508,11 +2512,13 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
                 let body = Rect::from_min_max(pos2(r.left(), r.top() + 15.0), pos2(r.right(), r.bottom() - 1.0));
                 // the picture shows the sound as laid out: at the tempo the clip was stamped with
                 let cbpm = if c.warp > 0.0 { c.warp } else { bpm };
-                let secs_per_px = 60.0 / bpm * 4.0 / bar_w;
+                // and at the speed it plays with: a lower clip is slower
+                let speed = clip_speed(project, c);
+                let secs_per_px = 60.0 / bpm * 4.0 / bar_w * speed;
                 let off_secs = c.offset as f32 / PPQ as f32 * 60.0 / cbpm;
                 let mut x = body.left();
                 while x < body.right() {
-                    let clip_secs = c.len as f32 / PPQ as f32 * 60.0 / bpm;
+                    let clip_secs = c.len as f32 / PPQ as f32 * 60.0 / bpm * speed;
                     let (ta, tb) = if c.reverse { (off_secs + clip_secs - (x - body.left() + 2.0) * secs_per_px, off_secs + clip_secs - (x - body.left()) * secs_per_px) } else { (off_secs + (x - body.left()) * secs_per_px, off_secs + (x - body.left() + 2.0) * secs_per_px) };
                     let a0 = (ta.max(0.0) * d.rate as f32) as usize;
                     let a1 = (tb.max(0.0) * d.rate as f32) as usize;

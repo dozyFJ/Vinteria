@@ -21,6 +21,10 @@ fn grid_label(ticks: u32) -> &'static str {
         .map_or(if ticks == 1 { "Off" } else { "Fine" }, |&(_, label)| label)
 }
 
+/// Filled by the thread that unpacks a ZIP with sounds: the new folder and its number of sounds, or what went wrong.
+#[cfg(windows)]
+type ZipImport = std::sync::Arc<std::sync::Mutex<Option<Result<(String, usize, bool), String>>>>;
+
 /// At low zoom, draw a subset of the snap lines while retaining the editing resolution.
 fn visible_grid_step(snap: u32, pixels_per_tick: f32) -> u32 {
     let mut step = snap.max(1);
@@ -6204,6 +6208,34 @@ impl VinteriaApp {
         ui.allocate_rect(body, Sense::hover());
         ui.painter().rect_filled(left, rr(8.0), card_fill().gamma_multiply(0.7));
         ui.painter().rect_filled(right, rr(8.0), card_fill().gamma_multiply(0.45));
+        // a ZIP with sounds is unpacked in the background; the new folder opens by itself when it is ready
+        #[cfg(windows)]
+        let (zip_id, mut add_zip) = (egui::Id::new("m_browser_zip_import"), false);
+        #[cfg(windows)]
+        let zip_busy = {
+            let job = ui.data(|d| d.get_temp::<ZipImport>(zip_id));
+            let done = job.as_ref().and_then(|job| job.lock().ok()?.take());
+            if let Some(result) = done {
+                ui.data_mut(|d| d.remove::<ZipImport>(zip_id));
+                match result {
+                    Ok((pack, count, whole)) => {
+                        self.lib.rescan();
+                        self.action_sound(crate::Chime::Done);
+                        self.status = format!("Загружено звуков: {count}, папка «{pack}»{}", if whole { "" } else { ". Часть архива не распаковалась" });
+                        category = 0;
+                        place = pack;
+                    }
+                    Err(error) => {
+                        self.action_sound(crate::Chime::Error);
+                        self.status = format!("ZIP не загружен: {error}");
+                    }
+                }
+                false
+            } else {
+                if job.is_some() { ui.ctx().request_repaint_after(std::time::Duration::from_millis(150)); }
+                job.is_some()
+            }
+        };
         // left: categories and places
         let mut side = ui.new_child(egui::UiBuilder::new().id_salt("m_browser_side").max_rect(left.shrink(4.0)));
         side.set_clip_rect(left.intersect(ui.clip_rect()));
@@ -6226,6 +6258,18 @@ impl VinteriaApp {
                     }
                 }
                 ui.add_space(6.0);
+                #[cfg(windows)]
+                if desktop_preview {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(ru("PLACES")).size(fs(10.0)).color(muted()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let plus = egui::Button::new(RichText::new(if zip_busy { "…" } else { "+" }).size(fs(16.0))).min_size(vec2(28.0, 24.0));
+                            add_zip = ui.add_enabled(!zip_busy, plus).on_hover_text("Загрузить свой ZIP со звуками (WAV)")
+                                .on_disabled_hover_text("Распаковываю архив…").clicked();
+                        });
+                    });
+                } else { ui.label(RichText::new(ru("PLACES")).size(fs(10.0)).color(muted())); }
+                #[cfg(not(windows))]
                 ui.label(RichText::new(ru("PLACES")).size(fs(10.0)).color(muted()));
                 for (pack, count) in &packs {
                     let label = if pack.is_empty() { format!("{} ({count})", if desktop_preview { "Без папки" } else { "Library" }) } else { format!("{pack} ({count})") };
@@ -6239,6 +6283,18 @@ impl VinteriaApp {
                     ui.label(RichText::new(ru("No sample packs yet. Use + to import.")).size(fs(10.0)).color(muted()));
                 }
             });
+        #[cfg(windows)]
+        if add_zip {
+            if let Some(zip) = rfd::FileDialog::new().add_filter("ZIP со звуками", &["zip"]).set_title("Загрузить свой ZIP со звуками").pick_file() {
+                let job = ZipImport::default();
+                let slot = job.clone();
+                ui.data_mut(|d| d.insert_temp(zip_id, job));
+                std::thread::spawn(move || {
+                    let result = std::panic::catch_unwind(|| super::library::import_zip(&zip)).unwrap_or_else(|_| Err("ошибка при распаковке".into()));
+                    if let Ok(mut slot) = slot.lock() { *slot = Some(result); }
+                });
+            }
+        }
         // right: the items
         let mut list = ui.new_child(egui::UiBuilder::new().id_salt("m_browser_list_ui").max_rect(right.shrink(4.0)));
         list.set_clip_rect(right.intersect(ui.clip_rect()));
@@ -6800,8 +6856,12 @@ impl VinteriaApp {
         if tracks_on_left { grid.min.x += names_width; }
         else { grid.max.x -= names_width; }
         grid.min.y += ruler.min((viewport.height() - 1.0).max(0.0));
-        let (pinching, mut zoom) = grid_pinch(ui, egui::Id::new("m_playlist_pinch"), grid);
-        if self.m_desktop_landscape() {
+        // the Piano Roll, the mixer and other sheets lie over the playlist: their wheel and pinch are not for it
+        let on_top = !self.m_desktop_landscape() || ui.input(|input| input.pointer.hover_pos())
+            .and_then(|at| ui.ctx().layer_id_at(at)).is_none_or(|layer| layer == ui.layer_id());
+        let (pinching, mut zoom) = if on_top { grid_pinch(ui, egui::Id::new("m_playlist_pinch"), grid) }
+            else { ui.data_mut(|d| d.remove::<GridPinch>(egui::Id::new("m_playlist_pinch"))); (false, None) };
+        if self.m_desktop_landscape() && on_top {
             let wheel_zoom = ui.input_mut(|input| {
                 let center = input.pointer.hover_pos()?;
                 if !viewport.contains(center) || !input.modifiers.ctrl || input.modifiers.alt { return None; }
@@ -7292,7 +7352,9 @@ impl VinteriaApp {
 
                 let open_editor = if tracks_on_left { clip.double_clicked() }
                     else if portrait { clip.double_clicked() } else { clip.long_touched() && !c.audio };
-                let open_menu = if tracks_on_left { clip.secondary_clicked() } else if portrait {
+                // the album has the clip tools in its right column: a right click only selects the clip there
+                let album = theme::landscape_ocean();
+                let open_menu = if album { false } else if tracks_on_left { clip.secondary_clicked() } else if portrait {
                     clip.long_touched() || clip.secondary_clicked()
                 } else {
                     clip.clicked() || clip.secondary_clicked()
@@ -7306,7 +7368,7 @@ impl VinteriaApp {
                     selection = Some((c.lane, Some(i), Some(c.start), false));
                 } else if clip.clicked() && tracks_on_left && (select_mode || ui.input(|input| input.modifiers.shift)) {
                     selected_tap = Some(i);
-                } else if clip.clicked() {
+                } else if clip.clicked() || (album && clip.secondary_clicked()) {
                     if tracks_on_left { self.arr.sel.clear(); }
                     selection = Some((c.lane, Some(i), Some(c.start), false));
                 }
@@ -8357,7 +8419,7 @@ impl VinteriaApp {
                         if shown.is_positive() && !data.mono.is_empty() {
                             let bpm = self.project.bpm.max(1.0);
                             let clip_bpm = if clip.warp > 0.0 { clip.warp } else { bpm };
-                            let clip_secs = clip.len as f32 / crate::sequencer::PPQ as f32 * 60.0 / bpm;
+                            let clip_secs = clip.len as f32 / crate::sequencer::PPQ as f32 * 60.0 / bpm * arrangement_ui::clip_speed(&self.project, &clip);
                             let secs_per_px = clip_secs / body.height().max(1.0);
                             let offset_secs = clip.offset as f32 / crate::sequencer::PPQ as f32 * 60.0 / clip_bpm;
                             let wave = marks_color;

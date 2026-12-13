@@ -62,6 +62,11 @@ impl Limiter {
     pub fn new() -> Self {
         Limiter { buf: vec![[0.0; 2]; LOOKAHEAD], pos: 0, gain: 1.0, sr: 0.0, att: 0.0, rel: 0.0 }
     }
+    /// Takes over the sound that is inside `other`, without allocating.
+    pub fn copy_from(&mut self, other: &Limiter) {
+        self.buf.copy_from_slice(&other.buf);
+        (self.pos, self.gain, self.sr, self.att, self.rel) = (other.pos, other.gain, other.sr, other.att, other.rel);
+    }
     #[inline]
     pub fn process(&mut self, l: f32, r: f32, sr: f32) -> (f32, f32) {
         // -0.9 dBFS: headroom for inter-sample peaks after Bluetooth / AAC / MP3 encoding
@@ -250,6 +255,15 @@ impl Biquad {
             2.0 * ((a - 1.0) - (a + 1.0) * c),
             (a + 1.0) - (a - 1.0) * c - t,
         );
+    }
+    /// Boost of the filter at `hz`, dB.
+    pub fn response_db(&self, hz: f32, sr: f32) -> f32 {
+        let w = std::f64::consts::TAU * hz as f64 / sr as f64;
+        let part = |a: f32, b: f32, c: f32| {
+            let (a, b, c) = (a as f64, b as f64, c as f64);
+            (a + b * w.cos() + c * (2.0 * w).cos()).powi(2) + (b * w.sin() + c * (2.0 * w).sin()).powi(2)
+        };
+        (10.0 * (part(self.b0, self.b1, self.b2) / part(1.0, self.a1, self.a2)).log10()) as f32
     }
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {

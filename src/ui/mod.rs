@@ -363,6 +363,8 @@ pub struct VinteriaApp {
     rec_held: HashMap<u8, (u32, u32)>,
     meters: [[f32; 2]; NUM_STRIPS + 1],
     show_audio: bool,
+    /// listening correction of the live output (headphones, EQ); not a part of the project
+    listening: crate::audio_engine::monitor::Settings,
     buffer_sel: u32,
     rate_sel: u32,
     dev_sel: String,
@@ -477,6 +479,7 @@ impl VinteriaApp {
             rec_held: HashMap::new(),
             meters: [[0.0; 2]; NUM_STRIPS + 1],
             show_audio: false,
+            listening: crate::audio_engine::monitor::load(),
             buffer_sel: 512,
             rate_sel,
             dev_sel,

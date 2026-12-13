@@ -292,7 +292,7 @@ pub fn audio_clips_to_midi_in(project: &mut Project, indices: &[usize], dir: &Pa
         let length = seconds(clip.len, bpm);
         let offset = seconds(clip.offset, if clip.warp > 0.0 { clip.warp as f64 } else { bpm }) * data.rate as f64;
         let last = (data.mono.len() as f64 - 2.0).max(0.0);
-        let start = if clip.reverse { (offset + length * data.rate as f64).min(last).max(offset) } else { offset };
+        let start = if clip.reverse { (offset + length * 2f64.powf(*semis as f64 / 12.0) * data.rate as f64).min(last).max(offset) } else { offset };
         let step = data.rate as f64 / RATE as f64 * 2f64.powf(*semis as f64 / 12.0) * if clip.reverse { -1.0 } else { 1.0 };
         let (fade_in, fade_out) = (seconds(clip.fade_in, bpm), seconds(clip.fade_out, bpm));
         for frame in 0..(length * RATE as f64) as usize {

@@ -4,6 +4,7 @@ pub mod device;
 pub mod dsp;
 pub mod fastmath;
 pub mod export;
+pub mod monitor;
 
 use crate::effects::{Biquad, Compressor, Delay, Limiter};
 use crate::instruments::bass808::Bass808;
@@ -760,7 +761,7 @@ impl Engine {
         let len_s = if fx.len > 0 { fx.len as f64 * spt } else { f64::MAX };
         // a reversed clip plays the stretch of the sound that the clip covers, from its end back to its start
         let (pos, rev) = if fx.reverse && fx.len > 0 {
-            let secs = fx.len as f64 / PPQ as f64 * 60.0 / self.project.bpm.max(20.0) as f64;
+            let secs = fx.len as f64 / PPQ as f64 * 60.0 / self.project.bpm.max(20.0) as f64 * 2f64.powf(tr as f64 / 12.0);
             let end = (start + secs * rate).min(self.project.audio_pool.get(pool).and_then(|r| r.data.as_deref()).map_or(0.0, |d| d.mono.len() as f64 - 2.0));
             (end.max(start), true)
         } else {

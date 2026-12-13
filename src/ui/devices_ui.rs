@@ -707,13 +707,15 @@ fn step_knob(ui: &mut Ui, id: egui::Id, label: &str, value: f32, range: (f32, f3
 }
 
 /// Level, pitch and fades of an audio clip as knobs.
-fn clip_knobs(ui: &mut Ui, index: usize, clip: &mut crate::arrangement::Clip) {
+fn clip_knobs(ui: &mut Ui, index: usize, project: &mut Project) {
+    let clip = &mut project.arrangement.clips[index];
     let id = |part: &str| egui::Id::new(("album_clip_knob", index, part));
     let decibels = |v: f32| if v < 0.001 { "-inf".to_owned() } else { format!("{:+.1} dB", super::widgets::db(v)) };
     super::widgets::knob(ui, "Клип", &mut clip.gain, 0.0, 2.0, false, decibels);
     if let Some(v) = step_knob(ui, id("pitch"), "Высота", clip.pitch as f32, (-24.0, 24.0), false, f32::round, |v| format!("{v:+.0} пт")) {
-        clip.pitch = v as i8;
+        project.set_clip_pitch(index, v as i8);
     }
+    let clip = &mut project.arrangement.clips[index];
     let max_fade = (clip.len / 2).max(1) as f32;
     let percent = |v: f32| format!("{:.0}%", v / max_fade * 50.0);
     if let Some(v) = step_knob(ui, id("in"), "Нарастание", clip.fade_in as f32, (0.0, max_fade), false, f32::round, percent) { clip.fade_in = v as u32; }
@@ -755,12 +757,17 @@ pub(super) fn album_audio_clip(ui: &mut Ui, project: &mut Project, state: &mut A
             if ui.button("Дублировать").on_hover_text("Ctrl+D").clicked() {
                 if let Some(copy) = super::arrangement_ui::duplicate_clip(project, index) { state.sel_clip = Some(copy); }
             }
+            let whole = project.whole_sound_length(index);
+            if ui.add_enabled(whole.is_some(), egui::Button::new("Весь звук")).on_hover_text("Удлинить клип, чтобы звук доиграл до конца")
+                .on_disabled_hover_text("Клип уже играет звук целиком, или дальше стоит другой клип").clicked() {
+                if let Some(len) = whole { project.arrangement.clips[index].len = len; }
+            }
             remove = ui.button("Удалить").clicked();
         });
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            clip_knobs(ui, index, &mut project.arrangement.clips[index]);
+            clip_knobs(ui, index, project);
             // whole sixteenths in a short clip, quarters of a bar in a long one
             let round = |v: f32| { let step = if v < 2.0 { 0.0625 } else { 0.25 }; ((v / step).round() * step).clamp(0.0625, 64.0) };
             let exact = egui::Id::new(("album_clip_length", index));
@@ -785,7 +792,7 @@ pub(super) fn album_audio_clip(ui: &mut Ui, project: &mut Project, state: &mut A
                 for pc in 0..12u8 {
                     if ui.selectable_label(false, crate::theory::pc_name(root, scale, pc)).clicked() {
                         // the shortest way (-6..+5 semitones) from the clip's key to the project key
-                        project.arrangement.clips[index].pitch = ((root as i32 - pc as i32 + 18).rem_euclid(12) - 6) as i8;
+                        project.set_clip_pitch(index, ((root as i32 - pc as i32 + 18).rem_euclid(12) - 6) as i8);
                     }
                 }
             }).response.on_hover_text(format!("Укажи, в какой тональности звук: высота клипа сдвинется под проект ({target})"));
@@ -924,7 +931,10 @@ pub(super) fn mobile_track_settings(
                         if let Some(i) = clip {
                             let clip = &mut project.arrangement.clips[i];
                             level_row(playback, "Clip gain", &mut clip.gain, 2.0);
-                            pitch_row(playback, "Clip pitch", &mut clip.pitch);
+                            let mut pitch = clip.pitch;
+                            pitch_row(playback, "Clip pitch", &mut pitch);
+                            project.set_clip_pitch(i, pitch);
+                            let clip = &mut project.arrangement.clips[i];
                             let max_fade = clip.len / 2;
                             playback.spacing_mut().slider_width = (playback.available_width() - 4.0).max(16.0);
                             playback.label(if modern { RichText::new(ru("Fade in")).color(DIM()) } else { RichText::new(ru("Fade in")) });
@@ -950,7 +960,7 @@ pub(super) fn mobile_track_settings(
                                 super::widgets::knob(ui, "Дорожка", &mut track.volume, 0.0, 1.5, false,
                                     |v| if v < 0.001 { "-inf".to_owned() } else { format!("{:+.1} dB", super::widgets::db(v)) });
                                 if let Some(i) = clip {
-                                    clip_knobs(ui, i, &mut project.arrangement.clips[i]);
+                                    clip_knobs(ui, i, project);
                                 } else if let Some(v) = step_knob(ui, egui::Id::new(("album_track_pitch", lane)), "Высота", track.transpose as f32,
                                     (-24.0, 24.0), false, f32::round, |v| format!("{v:+.0} пт")) {
                                     track.transpose = v as _;
