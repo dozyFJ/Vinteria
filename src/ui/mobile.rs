@@ -6007,9 +6007,8 @@ impl VinteriaApp {
                     // first, so the browser gets what is left above it
                     self.album_history_block(ui);
                     let top = ui.cursor().top();
-                    sidebar_header_fill(ui, top);
                     ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(ru("Browser")).size(fs(18.0)).strong().color(on_accent()));
+                        ui.label(RichText::new(ru("Browser")).size(fs(18.0)).strong().color(ink()));
                     });
                     ui.painter().hline(ui.clip_rect().x_range(), top + 39.5, Stroke::new(1.0, surface_edge()));
                     ui.add_space(12.0);
@@ -10523,12 +10522,6 @@ mod desktop_orientation_tests {
 
 /// A browser list row: ▷ (samples only, filled while previewing), the name, and a drag grip on the right.
 /// Returns the row response and whether ▷ was tapped.
-/// The title line of a PC sidebar: a band in the accent colour, from the panel's edge to the line under the title.
-pub(super) fn sidebar_header_fill(ui: &Ui, top: f32) {
-    let band = Rect::from_x_y_ranges(ui.clip_rect().x_range(), top - 10.0..=top + 39.5);
-    ui.painter().rect_filled(band, 0.0, p_accent());
-}
-
 /// A category or folder switch of the PC browser.
 fn browser_chip(ui: &mut Ui, label: &str, active: bool) -> bool {
     let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(fs(12.0)), ink());
