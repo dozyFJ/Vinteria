@@ -43,6 +43,12 @@ fn describe(before: &Project, after: &Project) -> String {
             else if old.len != new.len { "Длина клипа" } else { "Клип изменён" };
         return format!("{what} · {}", track(new.lane));
     }
+    for (old, new) in before.channels.iter().zip(&after.channels) {
+        if old.mute != new.mute { return format!("{}: {}", if new.mute { "Выключен канал" } else { "Включён канал" }, new.name); }
+        if old.solo != new.solo { return format!("{}: {}", if new.solo { "Соло" } else { "Соло снято" }, new.name); }
+        if old.volume != new.volume { return format!("Фейдер {}: {:.0}%", new.name, new.volume * 100.0); }
+        if old.pan != new.pan { return format!("Панорама {}", new.name); }
+    }
     for (old, new) in before.patterns.iter().zip(&after.patterns) {
         if old.notes != new.notes {
             let what = if new.notes.len() > old.notes.len() { "Ноты добавлены" }

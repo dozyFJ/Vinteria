@@ -1021,7 +1021,7 @@ impl VinteriaApp {
             self.redo.push(Arc::new(self.project.clone()));
             self.project = (*prev).clone();
             self.undo_skip = true;
-            self.status = format!("Undo ({} left)", self.undo.len());
+            self.status = format!("Отменено, осталось шагов: {}", self.undo.len());
         }
     }
 

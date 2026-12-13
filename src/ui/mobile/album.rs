@@ -379,7 +379,7 @@ impl VinteriaApp {
             ctx.data_mut(|d|{d.insert_temp(egui::Id::new(MIX_CHANNEL),bus);d.insert_temp(egui::Id::new(MIXER_SHEET),!mixer);});
         }
         let drum=ctx.data(|d|d.get_temp::<bool>(egui::Id::new(DRUM_OPEN))).unwrap_or(false);
-        if header_tool(right,Icon::Steps,"Барабаны","Drum Rack",drum,wide) {
+        if header_tool(right,Icon::Steps,"Барабаны","Драм-рак",drum,wide) {
             ctx.data_mut(|d|d.insert_temp(egui::Id::new(DRUM_OPEN),!drum));
         }
     }
@@ -466,7 +466,7 @@ impl VinteriaApp {
         ui.horizontal_wrapped(|ui| {
             let lane=self.arr.sel_lane;
             let name=self.project.arrangement.tracks.get(lane).map(|t|t.name.chars().take(24).collect::<String>()).unwrap_or_default();
-            ui.label(RichText::new(format!("Piano Roll · {name}")).strong().color(p_accent()));
+            ui.label(RichText::new(format!("Пиано-ролл · {name}")).strong().color(p_accent()));
             if let Some(track)=self.project.arrangement.tracks.get_mut(lane) {
                 toggle_button(ui,&mut track.mute,"M").on_hover_text(ru("Mute the track"));
                 toggle_button(ui,&mut track.solo,"S").on_hover_text(ru("Solo the track"));
@@ -934,7 +934,7 @@ impl VinteriaApp {
             .fixed_pos(pos2(screen.left()-(1.0-t)*width,screen.top())).show(ctx,|ui| {
             side_panel_frame(false).show(ui,|ui| {
                 mobile_visuals(ui);ui.set_width(width-24.0);ui.set_min_height(screen.height()-24.0);
-                ui.horizontal(|ui| {panel_title(ui,"Drum Rack");ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{close=close_button(ui);});});
+                ui.horizontal(|ui| {panel_title(ui,"Драм-рак");ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{close=close_button(ui);});});
                 let height=side_panel_body(ui);
                 ui.allocate_ui(vec2(width-24.0,height),|ui| {self.m_steps(ui);});
             });
@@ -1163,7 +1163,7 @@ impl VinteriaApp {
             chain.horizontal(|ui| {
                 ui.label(RichText::new(ru("FX CHAIN")).strong().color(p_accent()));
                 if selected<NUM_CH {
-                    ui.label(format!("{}  →",self.project.channels[selected].name));
+                    ui.label(format!("{}  ›",self.project.channels[selected].name));
                     egui::ComboBox::from_id_salt("album_fx_bus").selected_text(crate::mixer::output_label(self.project.channels[selected].output)).show_ui(ui,|ui| {
                         ui.selectable_value(&mut self.project.channels[selected].output,None,"Master");
                         for insert in 0..NUM_INSERTS{ui.selectable_value(&mut self.project.channels[selected].output,Some(insert),format!("Инсерт {}",insert+1));}
@@ -1191,15 +1191,15 @@ impl VinteriaApp {
                 ui.spacing_mut().interact_size=vec2(24.0,24.0);
                 ui.spacing_mut().button_padding=vec2(5.0,3.0);
                 ui.spacing_mut().item_spacing.x=4.0;
-                let name=if master{"Master".to_owned()}else{self.project.channels[index].name.clone()};
+                let name=if master{"Мастер".to_owned()}else{self.project.channels[index].name.clone()};
                 if ui.add_sized([width-14.0,26.0],egui::Button::new(RichText::new(name).size(fs(11.0)).color(if master{on_accent()}else{ink()})).fill(if master{p_accent()}else{lane_col(index).gamma_multiply(0.6)})).clicked(){tapped=true;}
-                if !master {ui.add(egui::Slider::new(&mut self.project.channels[index].pan,-1.0..=1.0).show_value(false)).on_hover_text(ru("Pan"));}
+                let color=if master{p_accent()}else{lane_col(index)};
+                if !master {rail_slider(ui,&mut self.project.channels[index].pan,-1.0,1.0,vec2(width-14.0,22.0),color,true).on_hover_text(ru("Pan"));}
                 else {ui.label(ru("Output"));}
                 let peak=self.shared.peak(index);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().slider_width=(height-135.0).max(75.0);
                     let value=if master{&mut self.project.master_volume}else{&mut self.project.channels[index].volume};
-                    ui.add_sized([34.0,(height-135.0).max(75.0)],egui::Slider::new(value,0.0..=1.5).vertical().show_value(false));
+                    rail_slider(ui,value,0.0,1.5,vec2(34.0,(height-135.0).max(75.0)),color,false);
                     album_vertical_meter(ui,peak,(height-135.0).max(75.0));
                 });
                 let value=if master{self.project.master_volume}else{self.project.channels[index].volume};
@@ -1208,7 +1208,7 @@ impl VinteriaApp {
                     let ch=&mut self.project.channels[index];
                     if toggle(ui,"M",ch.mute,RED).on_hover_text("Выключить канал").clicked(){ch.mute=!ch.mute;}
                     if toggle(ui,"S",ch.solo,AMBER).on_hover_text("Соло").clicked(){ch.solo=!ch.solo;}
-                    if ui.button("FX").clicked(){tapped=true;}
+                    if toggle(ui,"FX",false,p_accent()).on_hover_text("Эффекты канала").clicked(){tapped=true;}
                 });}
                 });
             });
@@ -1273,8 +1273,39 @@ fn header_tool(ui:&mut Ui,symbol:Icon,label:&str,hint:&str,on:bool,wide:bool)->b
 
 /// Mute / solo: filled with its own colour while it is on.
 fn toggle(ui:&mut Ui,label:&str,on:bool,color:Color32)->Response {
-    let text=RichText::new(label).strong().color(if on{theme::DARK_INK()}else{ink()});
-    ui.add(egui::Button::new(text).fill(if on{color}else{card_fill()}).min_size(vec2(26.0,24.0)))
+    let font=FontId::proportional(fs(11.0));
+    let width=ui.painter().layout_no_wrap(label.to_owned(),font.clone(),ink()).size().x+14.0;
+    let (rect,hit)=ui.allocate_exact_size(vec2(width.max(26.0),22.0),Sense::click());
+    ui.painter().rect_filled(rect,rr(5.0),if on{color}else{theme::INSET().gamma_multiply(0.75)});
+    ui.painter().rect_stroke(rect,rr(5.0),Stroke::new(1.0,if hit.hovered(){ink()}else{theme::MID()}));
+    ui.painter().text(rect.center(),Align2::CENTER_CENTER,label,font,if on{theme::DARK_INK()}else{ink()});
+    hit
+}
+
+/// The slider of the workspace: a filled rail with a round knob; upright when it is taller than wide.
+/// `middle`: the fill starts at the middle, for pan.
+fn rail_slider(ui:&mut Ui,value:&mut f32,min:f32,max:f32,size:egui::Vec2,color:Color32,middle:bool)->Response {
+    let (area,mut hit)=ui.allocate_exact_size(size,Sense::click_and_drag());
+    let upright=size.y>size.x;
+    let rail=if upright {Rect::from_center_size(area.center(),vec2(6.0,area.height()-12.0))}
+        else {Rect::from_center_size(area.center(),vec2(area.width()-12.0,6.0))};
+    if let Some(point)=hit.interact_pointer_pos().filter(|_|hit.dragged()||hit.clicked()) {
+        let t=if upright {(rail.bottom()-point.y)/rail.height()} else {(point.x-rail.left())/rail.width()};
+        let next=min+t.clamp(0.0,1.0)*(max-min);
+        if next!=*value {*value=next;hit.mark_changed();}
+    }
+    let at=|v:f32| {
+        let t=((v-min)/(max-min)).clamp(0.0,1.0);
+        if upright {pos2(rail.center().x,rail.bottom()-rail.height()*t)} else {pos2(rail.left()+rail.width()*t,rail.center().y)}
+    };
+    let (knob,from)=(at(*value),at(if middle {(min+max)*0.5} else {min}));
+    ui.painter().rect_filled(rail,3.0,theme::INSET());
+    ui.painter().rect_stroke(rail,3.0,Stroke::new(1.0,theme::MID()));
+    let fill=if upright {Rect::from_x_y_ranges(rail.x_range(),knob.y.min(from.y)..=knob.y.max(from.y))}
+        else {Rect::from_x_y_ranges(knob.x.min(from.x)..=knob.x.max(from.x),rail.y_range())};
+    ui.painter().rect_filled(fill,3.0,color);
+    ui.painter().circle_filled(knob,if hit.hovered()||hit.dragged(){7.5}else{6.5},ink());
+    hit
 }
 
 fn album_stereo_meter(ui:&mut Ui,peak:[f32;2],width:f32,height:f32) {
@@ -1292,7 +1323,8 @@ fn album_vertical_meter(ui:&mut Ui,peak:[f32;2],height:f32){
     let (rect,_)=ui.allocate_exact_size(vec2(18.0,height),Sense::hover());
     for (i,level) in peak.into_iter().enumerate(){
         let bar=Rect::from_min_size(rect.min+vec2(i as f32*9.0,0.0),vec2(6.0,height));
-        ui.painter().rect_filled(bar,2.0,p_bg());
+        ui.painter().rect_filled(bar,2.0,theme::INSET());
+        ui.painter().rect_stroke(bar,2.0,Stroke::new(1.0,theme::MID().gamma_multiply(0.7)));
         let h=height*level.clamp(0.0,1.0).sqrt();
         ui.painter().rect_filled(Rect::from_min_size(pos2(bar.left(),bar.bottom()-h),vec2(6.0,h)),2.0,if level>0.97{RED}else{p_accent()});
     }

@@ -3206,7 +3206,7 @@ impl VinteriaApp {
                 });
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(index) = active_clip {
-                if p_button(ui, "To Audio", false, vec2(78.0, 38.0)).clicked() {
+                if p_button(ui, "В аудио", false, vec2(88.0, 38.0)).clicked() {
                     self.m_stop(ui.ctx());
                     self.m_select_studio_section(ui.ctx(), SEC_PLAYLIST);
                     ui.data_mut(|d| d.insert_temp(egui::Id::new("render_selection_job"), vec![index]));
@@ -3286,7 +3286,7 @@ impl VinteriaApp {
                 p.vline(rect.left(), rect.y_range(), Stroke::new(1.0, outline()));
                 p.hline(rect.x_range(), rect.bottom() - 1.0, Stroke::new(if lane == selected { 2.0 } else { 1.0 }, color));
                 fit_label(&p, rect.shrink2(vec2(3.0, 0.0)), rect.center().y, name, ink(), fs(10.0));
-                let sample = self.project.drum_samples[lane].as_ref().map_or("Built-in", |sample| sample.name.as_str());
+                let sample = self.project.drum_samples[lane].as_ref().map_or("Встроенный", |sample| sample.name.as_str());
                 let hit = ui.interact(rect, ui.id().with(("vertical_drum_header", lane)), Sense::click())
                     .on_hover_text(format!("{name} · {sample}"));
                 if hit.long_touched() || hit.secondary_clicked() {
@@ -3539,7 +3539,7 @@ impl VinteriaApp {
                 let active = lane == selected;
                 p.rect_filled(name, 4.0, if active { col.gamma_multiply(0.85) } else { bar_fill() });
                 p.rect_filled(Rect::from_min_size(name.min, vec2(4.0, name.height())), 2.0, col);
-                let sample = self.project.drum_samples.get(lane).and_then(Option::as_ref).map_or("Built-in".to_owned(), |s| s.name.clone());
+                let sample = self.project.drum_samples.get(lane).and_then(Option::as_ref).map_or("Встроенный".to_owned(), |s| s.name.clone());
                 let text = name.shrink2(vec2(10.0, 0.0));
                 fit_label(&p, text, name.top() + 20.0, DRUM_NAMES[lane], if active { Color32::BLACK } else { ink() }, fs(15.0));
                 fit_label(&p, text, name.top() + 38.0, &sample, if active { Color32::from_black_alpha(170) } else { muted() }, fs(10.0));
@@ -7995,7 +7995,7 @@ impl VinteriaApp {
             let master_top = scroll.inner.y + row_count as f32 * lane_h;
             let mut y = master_top + lane_h + 6.0;
             let mut add = None;
-            for (kind, label) in [(crate::arrangement::TrackKind::Midi, "+ MIDI"), (crate::arrangement::TrackKind::Audio, "+ Audio")] {
+            for (kind, label) in [(crate::arrangement::TrackKind::Midi, "+ MIDI"), (crate::arrangement::TrackKind::Audio, "+ Аудио")] {
                 let r = Rect::from_min_size(pos2(panel.left() + 4.0, y), vec2(panel.width() - 8.0, 34.0));
                 y += 40.0;
                 if !r.intersects(clip) {
@@ -8097,7 +8097,7 @@ impl VinteriaApp {
         }
         if tracks_on_left && show_names {
             painter.text(pos2(panel.left() + 10.0, viewport.top() + ruler * 0.5),
-                Align2::LEFT_CENTER, "Tracks", FontId::proportional(fs(13.0)), ink());
+                Align2::LEFT_CENTER, "Дорожки", FontId::proportional(fs(13.0)), ink());
         }
         if !add_lane && (inline_tracks || !docked) {
             let x = if show_names && !portrait { panel.right() - 3.0 } else { timeline.right() - 3.0 };
