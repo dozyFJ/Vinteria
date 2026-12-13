@@ -4,6 +4,7 @@ mod home;
 mod listening;
 mod history;
 pub(super) mod lanes;
+mod mixer_dock;
 mod patterns;
 mod piano_widgets;
 

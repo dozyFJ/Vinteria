@@ -38,6 +38,8 @@ impl VinteriaApp {
         egui::SidePanel::right("album_patterns_panel").exact_width(250.0).resizable(false)
             .frame(Frame::none().fill(bar_fill()).inner_margin(10.0)).show(ctx, |ui| {
                 mobile_visuals(ui);
+                // first, so the patterns get what is left above it
+                self.album_mixer_dock(ui);
                 // the title line is as high as the top bar beside it
                 let top = ui.cursor().top();
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {

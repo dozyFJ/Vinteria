@@ -59,6 +59,7 @@ fn describe(before: &Project, after: &Project) -> String {
         }
         if old.drums != new.drums { return format!("Ударные · {}", new.name); }
     }
+    if before.insert_fx != after.insert_fx || before.master_chain != after.master_chain { return "Эффекты".into(); }
     if before.bpm != after.bpm { return format!("Темп {:.0} → {:.0}", before.bpm, after.bpm); }
     if before.master_volume != after.master_volume { return "Громкость мастера".into(); }
     if (before.loop_on, before.loop_start, before.loop_bars, before.loop_ticks)
