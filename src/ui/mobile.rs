@@ -688,7 +688,7 @@ fn segmented(ui: &mut Ui, id_salt: &str, items: &[&str]) -> usize {
     let id = egui::Id::new(id_salt);
     let mut sel: usize = ui.data(|d| d.get_temp(id)).unwrap_or(0).min(items.len().saturating_sub(1));
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
         for (i, name) in items.iter().enumerate() {
             let w = 22.0 + name.chars().count() as f32 * 8.0;
             if p_button(ui, name, sel == i, vec2(w, 34.0)).clicked() {
@@ -5999,13 +5999,14 @@ impl VinteriaApp {
     fn m_browser_sidebar(&mut self, ctx: &egui::Context) {
         if self.m_desktop_landscape() {
             egui::SidePanel::left("m_desktop_browser_docked").resizable(true)
-                .default_width(360.0).min_width(280.0).max_width(600.0)
+                .default_width(300.0).min_width(240.0).max_width(600.0)
                 .frame(Frame::none().fill(bar_fill()).inner_margin(10.0))
                 .show(ctx, |ui| {
                     mobile_visuals(ui);
                     let top = ui.cursor().top();
+                    sidebar_header_fill(ui, top);
                     ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(ru("Browser")).size(fs(18.0)).strong().color(ink()));
+                        ui.label(RichText::new(ru("Browser")).size(fs(18.0)).strong().color(on_accent()));
                     });
                     ui.painter().hline(ui.clip_rect().x_range(), top + 39.5, Stroke::new(1.0, surface_edge()));
                     ui.add_space(12.0);
@@ -6205,21 +6206,11 @@ impl VinteriaApp {
         let mut preview_toggle: Option<(PathBuf, bool)> = None;
         let desktop_preview = self.m_desktop_landscape();
 
-        let destination_h = if plugins || picking_clip { 0.0 } else { 38.0 };
-        let preview_h = if desktop_preview && !plugins { 146.0 } else { 0.0 };
+        // PC: the preview and the destination show up once a sound is picked, until then the list has the room
+        let picked = !desktop_preview || self.lib.selected.is_some();
+        let destination_h = if plugins || picking_clip || !picked { 0.0 } else { 38.0 };
+        let preview_h = if desktop_preview && !plugins && picked { 116.0 } else { 0.0 };
         let bottom_h = destination_h + preview_h;
-        let body = ui.available_rect_before_wrap();
-        let body = Rect::from_min_max(body.min + vec2(0.0, 4.0), pos2(body.right(), body.bottom() - bottom_h));
-        let left_w = (body.width() * 0.36).clamp(96.0, 160.0);
-        let left = Rect::from_min_max(body.min, pos2(body.left() + left_w, body.bottom()));
-        let right = Rect::from_min_max(pos2(left.right() + 6.0, body.top()), body.max);
-        ui.allocate_rect(body, Sense::hover());
-        if desktop_preview {
-            ui.painter().vline(left.right() + 2.0, left.y_range(), Stroke::new(1.0, surface_edge()));
-        } else {
-            ui.painter().rect_filled(left, rr(8.0), card_fill().gamma_multiply(0.7));
-            ui.painter().rect_filled(right, rr(8.0), card_fill().gamma_multiply(0.45));
-        }
         // a ZIP with sounds is unpacked in the background; the new folder opens by itself when it is ready
         #[cfg(windows)]
         let (zip_id, mut add_zip) = (egui::Id::new("m_browser_zip_import"), false);
@@ -6248,7 +6239,56 @@ impl VinteriaApp {
                 job.is_some()
             }
         };
-        // left: categories and places
+        // PC: categories and packs are chips above the list, so the sound names get the whole width
+        if desktop_preview {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
+                for (index, label) in ["Sounds", "Drums", "Instruments", "Effects"].into_iter().enumerate() {
+                    if browser_chip(ui, ru(label), category == index as u8) {
+                        category = index as u8;
+                        place.clear();
+                    }
+                }
+            });
+            let folders = packs.iter().any(|(pack, _)| !pack.is_empty());
+            if !plugins && (folders || cfg!(windows)) {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
+                    if folders {
+                        if browser_chip(ui, "Все папки", place.is_empty()) { place.clear(); }
+                        for (pack, count) in &packs {
+                            let name = if pack.is_empty() { "Без папки" } else { pack.as_str() };
+                            let key = if pack.is_empty() { "/".to_owned() } else { pack.clone() };
+                            if browser_chip(ui, &format!("{name} ({count})"), place == key) {
+                                category = 0;
+                                place = key;
+                            }
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        let plus = egui::Button::new(RichText::new(if zip_busy { "Распаковываю…" } else { "+ ZIP" }).size(fs(12.0)))
+                            .rounding(rr(12.0)).min_size(vec2(0.0, 24.0));
+                        add_zip |= ui.add_enabled(!zip_busy, plus).on_hover_text("Загрузить свой ZIP со звуками (WAV)").clicked();
+                    }
+                });
+            }
+        }
+        let body = ui.available_rect_before_wrap();
+        let body = Rect::from_min_max(body.min + vec2(0.0, if desktop_preview { 10.0 } else { 4.0 }),
+            pos2(body.right(), body.bottom() - bottom_h));
+        let left_w = if desktop_preview { 0.0 } else { (body.width() * 0.36).clamp(96.0, 160.0) };
+        let left = Rect::from_min_max(body.min, pos2(body.left() + left_w, body.bottom()));
+        let right = Rect::from_min_max(pos2(left.right() + if desktop_preview { 0.0 } else { 6.0 }, body.top()), body.max);
+        ui.allocate_rect(body, Sense::hover());
+        if !desktop_preview {
+            ui.painter().rect_filled(left, rr(8.0), card_fill().gamma_multiply(0.7));
+            ui.painter().rect_filled(right, rr(8.0), card_fill().gamma_multiply(0.45));
+        }
+        // left (phone): categories and places
+        if !desktop_preview {
         let mut side = ui.new_child(egui::UiBuilder::new().id_salt("m_browser_side").max_rect(left.shrink(4.0)));
         side.set_clip_rect(left.intersect(ui.clip_rect()));
         mobile_scroll(egui::ScrollArea::vertical()).id_salt("m_browser_side_scroll").auto_shrink([false, false])
@@ -6295,6 +6335,7 @@ impl VinteriaApp {
                     ui.label(RichText::new(ru("No sample packs yet. Use + to import.")).size(fs(10.0)).color(muted()));
                 }
             });
+        }
         #[cfg(windows)]
         if add_zip {
             if let Some(zip) = rfd::FileDialog::new().add_filter("ZIP со звуками", &["zip"]).set_title("Загрузить свой ZIP со звуками").pick_file() {
@@ -6310,6 +6351,8 @@ impl VinteriaApp {
         // right: the items
         let mut list = ui.new_child(egui::UiBuilder::new().id_salt("m_browser_list_ui").max_rect(right.shrink(4.0)));
         list.set_clip_rect(right.intersect(ui.clip_rect()));
+        // PC: a hairline between the chips and the list
+        if desktop_preview { ui.painter().hline(right.x_range(), right.top() - 3.0, Stroke::new(1.0, surface_edge())); }
         // keep the drag grips of the rows clear of the scroll bar
         if desktop_preview { list.spacing_mut().scroll.floating_allocated_width = 8.0; }
         list.horizontal(|ui| {
@@ -6502,24 +6545,40 @@ impl VinteriaApp {
             let name = selected.as_ref().and_then(|path| path.file_stem()).map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| ru("Preview · click a sound").into());
             ui.add(egui::Label::new(RichText::new(name).size(fs(12.0)).strong().color(ink())).truncate());
-            self.lib.preview_wave(ui, &self.shared, 50.0);
+            self.lib.preview_wave(ui, &self.shared, 36.0);
             let info = selected.as_ref().map(|path| self.lib.format_info(path)).unwrap_or_default();
-            ui.add(egui::Label::new(RichText::new(info).size(fs(10.0)).color(muted())).truncate());
-            ui.horizontal(|ui| {
-                let progress = f32::from_bits(self.shared.preview_pos.load(Ordering::Relaxed));
-                let playing = (0.0..=1.0).contains(&progress);
-                if ui.add_enabled(selected.is_some(), egui::Button::new(ru(if playing { "Stop" } else { "Play" }))).clicked() {
-                    if playing { self.shared.send(Cmd::PreviewStop); }
-                    else if let Some(data) = selected.as_ref().and_then(|path| self.lib.get(path).ok()) {
-                        self.shared.send(Cmd::Preview(data));
-                    }
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+            let progress = f32::from_bits(self.shared.preview_pos.load(Ordering::Relaxed));
+            let playing = (0.0..=1.0).contains(&progress);
+            let button = Rect::from_min_size(row.min, vec2(28.0, 28.0));
+            let play = ui.interact(button, ui.id().with("preview_play"), Sense::click())
+                .on_hover_text(ru(if playing { "Stop" } else { "Play" }));
+            ui.painter().circle_filled(button.center(), 13.0, if selected.is_some() { p_accent() } else { outline() });
+            let c = button.center();
+            if playing {
+                ui.painter().rect_filled(Rect::from_center_size(c, vec2(9.0, 9.0)), 1.0, theme::DARK_INK());
+            } else {
+                ui.painter().add(Shape::convex_polygon(vec![c + vec2(-3.5, -5.5), c + vec2(5.5, 0.0), c + vec2(-3.5, 5.5)],
+                    theme::DARK_INK(), Stroke::NONE));
+            }
+            if play.clicked() {
+                if playing { self.shared.send(Cmd::PreviewStop); }
+                else if let Some(data) = selected.as_ref().and_then(|path| self.lib.get(path).ok()) {
+                    self.shared.send(Cmd::Preview(data));
                 }
-                ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(24.0);
-                if ui.add(egui::Slider::new(&mut self.lib.preview_vol, 0.0..=1.0).show_value(false))
-                    .on_hover_text(ru("Preview volume")).changed() {
-                    self.shared.send(Cmd::PreviewGain(self.lib.preview_vol));
-                }
-            });
+            }
+            let area = Rect::from_min_max(pos2(button.right() + 10.0, row.top()), row.max);
+            let slider = ui.interact(area, ui.id().with("preview_volume"), Sense::click_and_drag())
+                .on_hover_text(format!("{} · {info}", ru("Preview volume")));
+            let rail = Rect::from_center_size(area.center(), vec2(area.width() - 10.0, 6.0));
+            if let Some(point) = slider.interact_pointer_pos().filter(|_| slider.dragged() || slider.clicked()) {
+                self.lib.preview_vol = ((point.x - rail.left()) / rail.width()).clamp(0.0, 1.0);
+                self.shared.send(Cmd::PreviewGain(self.lib.preview_vol));
+            }
+            let knob = pos2(rail.left() + rail.width() * self.lib.preview_vol.clamp(0.0, 1.0), rail.center().y);
+            ui.painter().rect_filled(rail, 3.0, theme::INSET());
+            ui.painter().rect_filled(Rect::from_min_max(rail.min, pos2(knob.x, rail.bottom())), 3.0, p_accent());
+            ui.painter().circle_filled(knob, 6.0, ink());
         });
     }
 
@@ -10389,6 +10448,23 @@ mod desktop_orientation_tests {
 
 /// A browser list row: ▷ (samples only, filled while previewing), the name, and a drag grip on the right.
 /// Returns the row response and whether ▷ was tapped.
+/// The title line of a PC sidebar: a band in the accent colour, from the panel's edge to the line under the title.
+pub(super) fn sidebar_header_fill(ui: &Ui, top: f32) {
+    let band = Rect::from_x_y_ranges(ui.clip_rect().x_range(), top - 10.0..=top + 39.5);
+    ui.painter().rect_filled(band, 0.0, p_accent());
+}
+
+/// A category or folder switch of the PC browser.
+fn browser_chip(ui: &mut Ui, label: &str, active: bool) -> bool {
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(fs(12.0)), ink());
+    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 16.0, 26.0), Sense::click());
+    let fill = if active { selected_fill() } else if response.hovered() { card_fill() } else { Color32::TRANSPARENT };
+    ui.painter().rect_filled(rect, rr(13.0), fill);
+    ui.painter().rect_stroke(rect, rr(13.0), Stroke::new(1.0, if active { p_accent() } else { outline() }));
+    ui.painter().galley(rect.center() - galley.size() * 0.5, galley, ink());
+    response.clicked()
+}
+
 fn browser_list_row<T: std::any::Any + Send + Sync>(ui: &mut Ui, label: &str, preview: Option<bool>, item: T, card: Option<Color32>) -> (Response, bool) {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, if card.is_some() { 40.0 } else { 36.0 }), Sense::click_and_drag());

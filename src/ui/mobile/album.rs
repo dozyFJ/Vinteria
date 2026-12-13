@@ -2,6 +2,7 @@
 use super::*;
 mod home;
 mod listening;
+mod history;
 mod patterns;
 mod piano_widgets;
 

@@ -14,10 +14,12 @@ impl VinteriaApp {
         egui::SidePanel::right("album_patterns_panel").exact_width(250.0).resizable(false)
             .frame(Frame::none().fill(surface_fill()).inner_margin(10.0)).show(ctx, |ui| {
                 mobile_visuals(ui);
+                self.album_history_block(ui);
                 // the title line is as high as the top bar beside it
                 let top = ui.cursor().top();
+                sidebar_header_fill(ui, top);
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("Паттерны").size(fs(18.0)).strong().color(ink()));
+                    ui.label(RichText::new("Паттерны").size(fs(18.0)).strong().color(on_accent()));
                 });
                 ui.painter().hline(ui.clip_rect().x_range(), top + 39.5, Stroke::new(1.0, surface_edge()));
                 ui.add_space(12.0);
