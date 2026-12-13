@@ -4,6 +4,16 @@ use super::*;
 #[derive(Clone, Copy)]
 enum Action { Open(usize), OpenMain, Send(usize), New, Duplicate(usize), Delete(usize), Rename(usize) }
 
+/// A list row drawn like the browser's: a tint of its colour and a stripe on the left.
+fn row_card(p: &egui::Painter, row: Rect, color: Color32, current: bool, hovered: bool) -> Rect {
+    let body = row.shrink2(vec2(0.0, 2.0));
+    let strength = if current { 0.34 } else if hovered { 0.25 } else { 0.16 };
+    p.rect_filled(body, rr(7.0), tint(card_fill(), color, strength));
+    p.rect_filled(Rect::from_min_size(body.min, vec2(4.0, body.height())), 2.0, color);
+    if current { p.rect_stroke(body, rr(7.0), Stroke::new(1.0, p_accent())); }
+    body
+}
+
 impl VinteriaApp {
     pub(super) fn album_patterns_panel(&mut self, ctx: &egui::Context) {
         let folded_id = egui::Id::new("album_patterns_folded");
@@ -16,7 +26,7 @@ impl VinteriaApp {
         let hidden = ctx.data(|d| d.get_temp::<bool>(hidden_id)).unwrap_or(ctx.screen_rect().width() < 1400.0);
         if hidden {
             egui::SidePanel::right("album_patterns_strip").exact_width(34.0).resizable(false)
-                .frame(Frame::none().fill(surface_fill()).inner_margin(Margin::symmetric(3.0, 10.0))).show(ctx, |ui| {
+                .frame(Frame::none().fill(bar_fill()).inner_margin(Margin::symmetric(3.0, 10.0))).show(ctx, |ui| {
                     mobile_visuals(ui);
                     if ui.add(egui::Button::new(RichText::new("‹").size(fs(18.0))).min_size(vec2(28.0, 30.0)))
                         .on_hover_text("Показать паттерны").clicked() {
@@ -26,7 +36,7 @@ impl VinteriaApp {
             return;
         }
         egui::SidePanel::right("album_patterns_panel").exact_width(250.0).resizable(false)
-            .frame(Frame::none().fill(surface_fill()).inner_margin(10.0)).show(ctx, |ui| {
+            .frame(Frame::none().fill(bar_fill()).inner_margin(10.0)).show(ctx, |ui| {
                 mobile_visuals(ui);
                 // the title line is as high as the top bar beside it
                 let top = ui.cursor().top();
@@ -43,49 +53,49 @@ impl VinteriaApp {
                 ui.add_space(12.0);
                 let count = self.project.pattern_count();
                 let main_open = self.project.scenes.get(self.project.active_scene).is_some_and(|scene| scene.main);
+                // the same list head as in the browser
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(ru("Name")).size(fs(11.0)).color(muted()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(count.to_string()).size(fs(11.0)).color(muted()));
+                    });
+                });
+                ui.spacing_mut().item_spacing.y = 0.0;
                 // the main arrangement: everything else lives inside it
-                let (rect, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+                let (rect, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
                 let p = ui.painter();
-                p.rect_filled(rect, rr(8.0), if main_open { selected_fill() } else { card_fill() });
-                p.rect_stroke(rect, rr(8.0), Stroke::new(if main_open { 1.5 } else { 1.0 }, if main_open { p_accent() } else { surface_edge() }));
-                let c = pos2(rect.left() + 16.0, rect.center().y);
+                let body = row_card(p, rect, p_accent(), main_open, hit.hovered());
+                let c = pos2(body.left() + 17.0, body.center().y);
                 let arrow = if folded { [vec2(-3.0, -5.0), vec2(4.0, 0.0), vec2(-3.0, 5.0)] } else { [vec2(-5.0, -3.0), vec2(5.0, -3.0), vec2(0.0, 4.0)] };
                 p.add(Shape::convex_polygon(arrow.map(|offset| c + offset).to_vec(), muted(), Stroke::NONE));
-                p.text(pos2(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, "Основная аранжировка", FontId::proportional(fs(13.0)), ink());
-                p.text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, count.to_string(), FontId::proportional(fs(12.0)), muted());
+                playlist_label(p, Rect::from_min_max(pos2(body.left() + 30.0, body.top()), body.max), body.center().y,
+                    "Основная аранжировка", ink());
                 // the arrow folds the list, the rest of the row opens the arrangement
                 if hit.clicked() {
-                    if hit.interact_pointer_pos().is_some_and(|at| at.x < rect.left() + 28.0) { folded = !folded; }
+                    if hit.interact_pointer_pos().is_some_and(|at| at.x < rect.left() + 30.0) { folded = !folded; }
                     else if !main_open { action = Some(Action::OpenMain); }
                 }
-                ui.add_space(4.0);
                 egui::ScrollArea::vertical().id_salt("album_patterns_list").auto_shrink([false, true])
                     .max_height((ui.available_height() - 48.0).max(60.0)).show(ui, |ui| {
                         if folded { return; }
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        let mut guide = None::<(f32, f32)>;
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         let mut number = 0;
                         for index in 0..self.project.scenes.len() {
                             if self.project.scenes[index].main { continue; }
                             let current = index == self.project.active_scene;
-                            let (row, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
-                            let card = Rect::from_min_max(pos2(row.left() + 22.0, row.top()), row.max);
+                            let (row, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
                             let color = lane_col(number);
                             number += 1;
-                            let p = ui.painter();
-                            p.hline(row.left() + 10.0..=card.left(), card.center().y, Stroke::new(1.0, surface_edge()));
-                            guide = Some((guide.map_or(row.top() - 4.0, |g| g.0), card.center().y));
-                            let strength = if current { 0.34 } else if hit.hovered() { 0.24 } else { 0.14 };
-                            p.rect_filled(card, rr(7.0), tint(card_fill(), color, strength));
-                            p.rect_filled(Rect::from_min_size(card.min, vec2(4.0, card.height())), 2.0, color);
-                            if current { p.rect_stroke(card, rr(7.0), Stroke::new(1.5, p_accent())); }
+                            // indented: the patterns live inside the arrangement above
+                            let inset = Rect::from_min_max(pos2(row.left() + 14.0, row.top()), row.max);
+                            let card = row_card(ui.painter(), inset, color, current, hit.hovered());
                             // the live arrangement belongs to the open pattern, its slot in the list is empty
                             let arrangement = if current { &self.project.arrangement } else { &self.project.scenes[index].arrangement };
                             let bars = arrangement.clips.iter().map(|clip| clip.end_tick()).max().unwrap_or(0).div_ceil(TICKS_PER_BAR);
                             let info = format!("{} дор. · {} кл. · {bars} такт.", arrangement.tracks.len(), arrangement.clips.len());
                             let text = Rect::from_min_max(card.min + vec2(12.0, 0.0), card.max - vec2(62.0, 0.0));
                             if renaming == Some(index) {
-                                let field = Rect::from_min_max(card.min + vec2(10.0, 4.0), pos2(text.right(), card.top() + 26.0));
+                                let field = Rect::from_min_max(card.min + vec2(10.0, 4.0), pos2(text.right(), card.top() + 22.0));
                                 // a child Ui: the field must not move the rows below it
                                 let mut child = ui.new_child(egui::UiBuilder::new().id_salt("album_pattern_name").max_rect(field));
                                 let edit = child.add(egui::TextEdit::singleline(&mut self.project.scenes[index].name)
@@ -96,10 +106,10 @@ impl VinteriaApp {
                                     edit.request_focus();
                                 }
                             } else {
-                                fit_label(ui.painter(), text, card.top() + 16.0, &self.project.scenes[index].name, ink(), fs(13.0));
+                                fit_label(ui.painter(), text, card.top() + 13.0, &self.project.scenes[index].name, ink(), fs(12.0));
                             }
-                            fit_label(ui.painter(), text, card.top() + 34.0, &info, muted(), fs(10.0));
-                            let more = Rect::from_min_size(pos2(card.right() - 32.0, card.top() + 8.0), vec2(28.0, 32.0));
+                            fit_label(ui.painter(), text, card.top() + 29.0, &info, muted(), fs(10.0));
+                            let more = Rect::from_min_size(pos2(card.right() - 30.0, card.top() + 4.0), vec2(28.0, 32.0));
                             let button = ui.interact(more, hit.id.with("more"), Sense::click()).on_hover_text("Опции паттерна");
                             for offset in [-5.0, 0.0, 5.0] {
                                 ui.painter().circle_filled(more.center() + vec2(offset, 0.0), 1.5, if button.hovered() { ink() } else { muted() });
@@ -127,13 +137,12 @@ impl VinteriaApp {
                                 action = Some(Action::Open(index));
                             }
                         }
-                        if let Some((from, to)) = guide {
-                            ui.painter().vline(ui.min_rect().left() + 10.0, from..=to, Stroke::new(1.0, surface_edge()));
-                        }
                     });
                 ui.add_space(8.0);
-                let new = egui::Button::new(RichText::new("+  Новый паттерн").color(on_accent())).fill(p_accent())
-                    .min_size(vec2(ui.available_width(), 34.0));
+                // shaped like the browser's category chips
+                let new = egui::Button::new(RichText::new("+  Новый паттерн").size(fs(12.0)).color(ink()))
+                    .fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, outline())).rounding(rr(13.0))
+                    .min_size(vec2(ui.available_width(), 28.0));
                 if ui.add(new).clicked() { action = Some(Action::New); folded = false; }
             });
         if let Some(Action::Rename(index)) = action {
