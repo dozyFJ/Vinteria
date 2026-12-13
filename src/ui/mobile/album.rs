@@ -119,12 +119,7 @@ impl VinteriaApp {
             mobile_visuals(ui);
             let section = self.m_sec;
             self.m_sec = SEC_PLAYLIST;
-            // the Drum Rack takes the place of the Playlist and is built the same way
-            if ui.ctx().data(|d|d.get_temp::<bool>(egui::Id::new(DRUM_OPEN))).unwrap_or(false) {
-                self.album_drum_view(ui);
-            } else {
-                self.m_playlist(ui);
-            }
+            self.m_playlist(ui);
             self.m_sec = section;
         });
         self.album_clip_bar(ctx);

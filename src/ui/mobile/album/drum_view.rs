@@ -1,14 +1,42 @@
-//! The Drum Rack on the PC, built like the Playlist: a card per drum on the left, a ruler on top, the steps as
-//! lanes across the whole middle of the window and the step graph at the bottom.
+//! The Drum Rack on the PC: a left sidebar in the Browser's place, built like the Playlist inside: a card per drum,
+//! a ruler on top, the steps as lanes and the step graph under them. The Playlist stays in the middle.
 use super::*;
 use crate::sequencer::MAX_STEPS;
 
-const NAMES_W: f32 = 188.0;
-const RULER_H: f32 = TOUCH;
-const BOTTOM_H: f32 = 176.0;
-const MIN_STEP_W: f32 = 26.0;
+const NAMES_W: f32 = 156.0;
+const RULER_H: f32 = 40.0;
+const STRIP_H: f32 = 62.0;
+const PLOT_H: f32 = 110.0;
+const MIN_STEP_W: f32 = 16.0;
 
 impl VinteriaApp {
+    /// The left sidebar while the Drum Rack is open; false when it is closed and the Browser belongs there.
+    pub(in crate::ui::mobile) fn album_drum_sidebar(&mut self, ctx: &egui::Context) -> bool {
+        let id = egui::Id::new(DRUM_OPEN);
+        if !ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) { return false; }
+        let width = (ctx.screen_rect().width() * 0.355).clamp(560.0, 760.0);
+        egui::SidePanel::left("album_drum_docked").resizable(true)
+            .default_width(width).min_width(560.0).max_width(960.0)
+            .frame(Frame::none().fill(bar_fill()).inner_margin(10.0))
+            .show(ctx, |ui| {
+                mobile_visuals(ui);
+                self.album_history_block(ui);
+                let top = ui.cursor().top();
+                let mut close = false;
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("Драм-рак").size(fs(18.0)).strong().color(ink()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close = close_button(ui);
+                    });
+                });
+                ui.painter().hline(ui.clip_rect().x_range(), top + 39.5, Stroke::new(1.0, surface_edge()));
+                ui.add_space(12.0);
+                self.album_drum_view(ui);
+                if close || esc_layer(ui.ctx(), id) { ui.ctx().data_mut(|d| d.insert_temp(id, false)); }
+            });
+        true
+    }
+
     /// The step under the playhead, if the edited pattern is being heard.
     fn drum_play_step(&self, pattern: usize, len: usize) -> Option<usize> {
         if !self.playing() { return None; }
@@ -39,7 +67,7 @@ impl VinteriaApp {
         self.publish_edits();
     }
 
-    pub(in crate::ui::mobile) fn album_drum_view(&mut self, ui: &mut Ui) {
+    fn album_drum_view(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let active = self.m_drum_rack_clip();
         let pi = active.map_or(self.project.current_pattern, |index| self.project.arrangement.clips[index].pattern);
@@ -54,11 +82,11 @@ impl VinteriaApp {
         }).clamp(1, MAX_STEPS as u32) as usize;
 
         let (view, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-        let lanes_bottom = view.bottom() - BOTTOM_H;
-        let lane_h = ((lanes_bottom - view.top() - RULER_H) / NUM_DRUMS as f32).clamp(52.0, 104.0);
+        let lane_h = ((view.height() - RULER_H - STRIP_H - PLOT_H) / NUM_DRUMS as f32).clamp(52.0, 84.0);
         let grid = Rect::from_min_max(pos2(view.left() + NAMES_W, view.top() + RULER_H),
             pos2(view.right(), view.top() + RULER_H + lane_h * NUM_DRUMS as f32));
-        let plot = Rect::from_min_max(pos2(grid.left(), grid.bottom() + 38.0), pos2(grid.right(), view.bottom() - 6.0));
+        let plot = Rect::from_min_max(pos2(grid.left(), grid.bottom() + STRIP_H + 6.0),
+            pos2(grid.right(), view.bottom().max(grid.bottom() + STRIP_H + 30.0)));
         let step_w = (grid.width() / len as f32).max(MIN_STEP_W);
         let max_offset = (len as f32 * step_w - grid.width()).max(0.0);
         let offset_id = id.with("offset");
@@ -80,14 +108,9 @@ impl VinteriaApp {
         let p = ui.painter_at(view);
         p.rect_filled(view, 0.0, p_bg());
 
-        // the corner above the cards: the way back to the Playlist
         let corner = Rect::from_min_size(view.min, vec2(NAMES_W, RULER_H));
         p.rect_filled(corner, 0.0, bar_fill());
-        let back = Rect::from_min_size(corner.min + vec2(6.0, 8.0), vec2(96.0, 28.0));
-        let back_hit = ui.interact(back, id.with("back"), Sense::click()).on_hover_text("Вернуться в плейлист · Esc");
-        p.rect_filled(back, rr(7.0), if back_hit.hovered() { selected_fill() } else { card_fill() });
-        p.text(back.center(), Align2::CENTER_CENTER, "‹ Плейлист", FontId::proportional(fs(12.0)), ink());
-        p.text(pos2(corner.right() - 8.0, corner.center().y), Align2::RIGHT_CENTER, "Драм-рак", FontId::proportional(fs(12.0)), muted());
+        p.text(pos2(corner.left() + 8.0, corner.center().y), Align2::LEFT_CENTER, "Пэды", FontId::proportional(fs(12.0)), muted());
 
         // ruler: bars and beats, like above the Playlist
         p.rect_filled(ruler, 0.0, bar_fill());
@@ -243,22 +266,24 @@ impl VinteriaApp {
         }
 
         // under the lanes: what the graph shows, then the pad's own settings
-        let strip = Rect::from_min_size(pos2(view.left(), grid.bottom() + 4.0), vec2(view.width(), 30.0));
+        let strip = Rect::from_min_size(pos2(view.left(), grid.bottom() + 4.0), vec2(view.width(), STRIP_H - 2.0));
         p.rect_filled(strip, 0.0, bar_fill());
         let labels = ["Velocity", "Pan", "Pitch", "Chance"].map(ru);
-        let mut x = grid.left() + 4.0;
+        let tab_w = (strip.width() - 4.0) / 4.0;
         for (index, label) in labels.iter().enumerate() {
-            let r = Rect::from_min_size(pos2(x, strip.top() + 2.0), vec2(92.0, 26.0));
+            let r = Rect::from_min_size(pos2(strip.left() + 2.0 + index as f32 * tab_w, strip.top() + 2.0), vec2(tab_w - 4.0, 26.0));
             let hit = ui.interact(r, id.with(("graph_tab", index)), Sense::click());
             p.rect_filled(r, rr(7.0), if graph == index as u8 { selected_fill() } else if hit.hovered() { card_fill() } else { Color32::TRANSPARENT });
             p.text(r.center(), Align2::CENTER_CENTER, *label, FontId::proportional(fs(12.0)), if graph == index as u8 { ink() } else { muted() });
             if hit.clicked() { graph = index as u8; }
-            x += 96.0;
         }
-        x += 24.0;
+        let row_y = strip.top() + 32.0;
+        // four knobs, then "reverse" and "to audio" at the right end
+        let knob_w = ((strip.width() - 74.0 - 84.0 - 8.0) / 4.0 - 4.0).min(112.0);
+        let mut x = strip.left() + 2.0;
         // drag a value sideways; a double click resets it
         let knob = |ui: &mut Ui, x: &mut f32, key: &str, title: &str, value: &mut f32, low: f32, high: f32, rest: f32| {
-            let r = Rect::from_min_size(pos2(*x, strip.top() + 2.0), vec2(108.0, 26.0));
+            let r = Rect::from_min_size(pos2(*x, row_y), vec2(knob_w, 26.0));
             let hit = ui.interact(r, id.with(("pad", key)), Sense::click_and_drag());
             if hit.dragged() { *value = (*value + hit.drag_delta().x * (high - low) / 200.0).clamp(low, high); }
             if hit.double_clicked() { *value = rest; }
@@ -266,7 +291,7 @@ impl VinteriaApp {
             let t = (*value - low) / (high - low);
             p.rect_filled(Rect::from_min_size(r.left_bottom() + vec2(4.0, -4.0), vec2((r.width() - 8.0) * t, 2.0)), 1.0, lane_col(selected));
             p.text(r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, format!("{title} {:.0}%", *value * 100.0), FontId::proportional(fs(11.0)), ink());
-            *x += 114.0;
+            *x += knob_w + 4.0;
         };
         let mut pan = self.project.channels[selected].pan;
         knob(ui, &mut x, "pan", "Пан", &mut pan, -1.0, 1.0, 0.0);
@@ -285,11 +310,11 @@ impl VinteriaApp {
             let mut fx = before;
             knob(ui, &mut x, "start", "Старт", &mut fx.start, 0.0, 0.9, 0.0);
             knob(ui, &mut x, "fade", "Фейд", &mut fx.fade_out, 0.0, 1.0, 0.0);
-            let r = Rect::from_min_size(pos2(x, strip.top() + 2.0), vec2(72.0, 26.0));
+            let r = Rect::from_min_size(pos2(x, row_y), vec2(70.0, 26.0));
             if ui.interact(r, id.with("reverse"), Sense::click()).on_hover_text("Проиграть сэмпл задом наперёд").clicked() { fx.reverse = !fx.reverse; }
             p.rect_filled(r, rr(7.0), if fx.reverse { selected_fill() } else { card_fill() });
             p.text(r.center(), Align2::CENTER_CENTER, "Реверс", FontId::proportional(fs(11.0)), ink());
-            x += 78.0;
+            x += 74.0;
             if fx.start >= fx.end - 0.01 { fx.start = (fx.end - 0.02).max(0.0); }
             if fx != before {
                 self.project.drum_fx[selected] = fx;
@@ -302,7 +327,7 @@ impl VinteriaApp {
             }
         }
         if let Some(index) = active {
-            let r = Rect::from_min_size(pos2((strip.right() - 96.0).max(x), strip.top() + 2.0), vec2(90.0, 26.0));
+            let r = Rect::from_min_size(pos2((strip.right() - 82.0).max(x), row_y), vec2(80.0, 26.0));
             let hit = ui.interact(r, id.with("to_audio"), Sense::click()).on_hover_text("Свести клип в аудио");
             p.rect_filled(r, rr(7.0), if hit.hovered() { selected_fill() } else { card_fill() });
             p.text(r.center(), Align2::CENTER_CENTER, "В аудио", FontId::proportional(fs(11.0)), ink());
@@ -355,8 +380,5 @@ impl VinteriaApp {
             d.insert_temp(egui::Id::new("m_steps_selected"), selected);
             d.insert_temp(egui::Id::new("m_steps_graph"), graph);
         });
-        if esc_layer(&ctx, egui::Id::new(DRUM_OPEN)) || back_hit.clicked() {
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new(DRUM_OPEN), false));
-        }
     }
 }

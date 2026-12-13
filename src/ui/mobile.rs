@@ -6002,6 +6002,8 @@ impl VinteriaApp {
 
     fn m_browser_sidebar(&mut self, ctx: &egui::Context) {
         if self.m_desktop_landscape() {
+            // the Drum Rack is a left sidebar too: it stands in the Browser's place while open
+            if self.album_drum_sidebar(ctx) { return; }
             egui::SidePanel::left("m_desktop_browser_docked").resizable(true)
                 .default_width(300.0).min_width(240.0).max_width(600.0)
                 .frame(Frame::none().fill(bar_fill()).inner_margin(10.0))
