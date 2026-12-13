@@ -2,6 +2,7 @@
 use super::*;
 mod home;
 mod listening;
+mod patterns;
 mod piano_widgets;
 
 const DRUM_OPEN: &str = "album_drum_open";
@@ -101,6 +102,7 @@ impl VinteriaApp {
         self.album_dock(ctx);
         self.album_message_line(ctx);
         self.m_browser_sidebar(ctx);
+        self.album_patterns_panel(ctx);
         // after the side panels: the bar belongs to the Playlist and ends where its ruler does
         if toolbar_requested(ctx,"Select clips") {
             let id=egui::Id::new("m_playlist_select");
@@ -302,7 +304,6 @@ impl VinteriaApp {
     /// The menu stays in place; a window too narrow for the rest scrolls it sideways: wheel, drag or the thin line under it.
     fn album_header(&mut self,ctx:&egui::Context) {
         let (offset_id,tools_id)=(egui::Id::new("album_header_offset"),egui::Id::new("album_header_tools_width"));
-        let mut scene_action=None;
         egui::TopBottomPanel::top("album_main_header").exact_height(50.0)
             .frame(Frame::none().fill(surface_fill()).inner_margin(Margin {left:12.0,right:12.0,top:6.0,bottom:0.0})).show(ctx,|ui| {
                 mobile_visuals(ui);
@@ -342,7 +343,7 @@ impl VinteriaApp {
                     .max_height(34.0).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
                 if let Some(offset)=ctx.data_mut(|d|d.remove_temp::<f32>(offset_id)) {scroll=scroll.horizontal_scroll_offset(offset);}
                 let out=scroll.show(&mut area,|ui| ui.horizontal(|ui| {
-                    scene_action=self.album_scene_tools(ui,ctx);
+                    self.album_scene_tools(ui,ctx);
                     ui.separator();
                     self.album_playlist_tools(ui);
                 }));
@@ -357,22 +358,6 @@ impl VinteriaApp {
                     }
                 }
             });
-        if let Some((kind,index))=scene_action {
-            self.m_stop(ctx);
-            self.m_playlist_undo_step();
-            match kind {0=>self.project.switch_scene(index),1=>{
-                self.project.new_scene();
-                self.project.scenes[self.project.active_scene].name=format!("Плейлист {}",self.project.scenes.len());
-            },_=>self.project.duplicate_scene()}
-            self.arr.sel_lane=0;self.arr.sel_clip=None;self.arr.sel.clear();
-            self.m_sec=SEC_PLAYLIST;
-            ctx.data_mut(|d| {
-                d.remove::<usize>(egui::Id::new("m_clip_sheet_selection"));
-                d.remove::<bool>(egui::Id::new("m_track_sheet_open"));
-                d.insert_temp(egui::Id::new("playlist_return_to_start"),true);
-            });
-            self.publish_edits();
-        }
     }
 
     /// Drums, mixer and volume next to the program menu, laid out from the right. `tools` is the width of the rest of the bar:
@@ -397,51 +382,18 @@ impl VinteriaApp {
     }
 
     /// Arrangement list, its options and "+". Returns what to do with the arrangements: 0 open, 1 new, 2 duplicate.
-    fn album_scene_tools(&mut self,ui:&mut Ui,ctx:&egui::Context)->Option<(u8,usize)> {
-        let mut scene_action=None;
-        let name=self.project.scenes.get(self.project.active_scene).map(|s|s.name.clone()).unwrap_or_else(||"Плейлист 1".into());
-        let list_id=egui::Id::new("album_playlists_panel");
-        let mut list_open=ctx.data(|d|d.get_temp::<bool>(list_id)).unwrap_or(false);
+    fn album_scene_tools(&mut self,ui:&mut Ui,ctx:&egui::Context) {
+        let name=self.project.scenes.get(self.project.active_scene).map(|s|s.name.clone()).unwrap_or_else(||"Паттерн 1".into());
+        let open=patterns::patterns_open(ctx);
         // a fixed width, so a long name never moves the rest of the header
-        let hit=ui.add_sized(vec2(126.0,ui.spacing().interact_size.y),state_button(RichText::new(name),list_open).truncate())
-            .on_hover_text("Список плейлистов");
-        if hit.clicked(){list_open=!list_open;ctx.data_mut(|d|d.insert_temp(list_id,list_open));}
-        if list_open {
-            let mut finished=false;
-            let closed=mobile_side_editor(ctx,list_id.with("panel"),"Плейлисты",egui::Align::Max,0.28,|ui| {
-                ui.spacing_mut().item_spacing.y=8.0;
-                mobile_scroll(egui::ScrollArea::vertical()).id_salt("album_playlists_list").auto_shrink([false,true]).show(ui,|ui| {
-                    let size=vec2(ui.available_width(),36.0);
-                    ui.label(ru("Rename arrangement"));
-                    if let Some(scene)=self.project.scenes.get_mut(self.project.active_scene) {
-                        ui.add(egui::TextEdit::singleline(&mut scene.name).desired_width(size.x-12.0));
-                    }
-                    ui.separator();
-                    for (i,scene) in self.project.scenes.iter().enumerate() {
-                        let current=i==self.project.active_scene;
-                        if ui.add_sized(size,state_button(RichText::new(scene.name.as_str()),current).truncate()).clicked() {
-                            if !current {scene_action=Some((0,i));}
-                            finished=true;
-                        }
-                    }
-                    ui.separator();
-                    if ui.add_sized(size,egui::Button::new(ru("+ New arrangement"))).clicked(){scene_action=Some((1,0));finished=true;}
-                    if ui.add_sized(size,egui::Button::new(ru("Duplicate arrangement"))).clicked(){scene_action=Some((2,0));finished=true;}
-                });
-            });
-            if closed || finished {
-                ctx.data_mut(|d|d.remove::<bool>(list_id));
-                ctx.animate_bool(list_id.with("panel").with("animation"),false);
-                ctx.request_repaint();
-            }
-        }
-        if ui.button("+").on_hover_text(ru("New arrangement")).clicked(){scene_action=Some((1,0));}
+        let hit=ui.add_sized(vec2(126.0,ui.spacing().interact_size.y),state_button(RichText::new(name),open).truncate())
+            .on_hover_text("Паттерны");
+        if ui.button("+").on_hover_text("Паттерны").clicked() || hit.clicked() {patterns::toggle_patterns(ctx);}
         let options_id=egui::Id::new("m_studio_menu_overlay");
         let options_open=ctx.data(|d|d.get_temp::<bool>(options_id))==Some(true);
         if ui.add(state_button("Опции",options_open)).on_hover_text("Опции плейлиста · Ctrl+Alt+O").clicked() {
             ctx.data_mut(|d| {if options_open {d.remove::<bool>(options_id);}else{d.insert_temp(options_id,true);}});
         }
-        scene_action
     }
 
     /// The latest program or playlist message: a still line of text across the window, right above the player.
