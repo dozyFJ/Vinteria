@@ -5480,7 +5480,7 @@ impl VinteriaApp {
                                             continue;
                                         }
                                         let playing = preview.as_ref() == Some(path);
-                                        let (row, play) = browser_list_row(ui, &name, Some(playing), browser::DragItem::Sample(path.clone()));
+                                        let (row, play) = browser_list_row(ui, &name, Some(playing), browser::DragItem::Sample(path.clone()), None);
                                         if play {
                                             preview_toggle = Some(path.clone());
                                         } else if row.clicked() {
@@ -6003,8 +6003,12 @@ impl VinteriaApp {
                 .frame(Frame::none().fill(bar_fill()).inner_margin(10.0))
                 .show(ctx, |ui| {
                     mobile_visuals(ui);
-                    ui.label(RichText::new(ru("Browser")).size(fs(20.0)).strong().color(ink()));
-                    ui.add_space(8.0);
+                    let top = ui.cursor().top();
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(ru("Browser")).size(fs(18.0)).strong().color(ink()));
+                    });
+                    ui.painter().hline(ui.clip_rect().x_range(), top + 39.5, Stroke::new(1.0, surface_edge()));
+                    ui.add_space(12.0);
                     self.m_browser_items(ui);
                 });
             return;
@@ -6210,8 +6214,12 @@ impl VinteriaApp {
         let left = Rect::from_min_max(body.min, pos2(body.left() + left_w, body.bottom()));
         let right = Rect::from_min_max(pos2(left.right() + 6.0, body.top()), body.max);
         ui.allocate_rect(body, Sense::hover());
-        ui.painter().rect_filled(left, rr(8.0), card_fill().gamma_multiply(0.7));
-        ui.painter().rect_filled(right, rr(8.0), card_fill().gamma_multiply(0.45));
+        if desktop_preview {
+            ui.painter().vline(left.right() + 2.0, left.y_range(), Stroke::new(1.0, surface_edge()));
+        } else {
+            ui.painter().rect_filled(left, rr(8.0), card_fill().gamma_multiply(0.7));
+            ui.painter().rect_filled(right, rr(8.0), card_fill().gamma_multiply(0.45));
+        }
         // a ZIP with sounds is unpacked in the background; the new folder opens by itself when it is ready
         #[cfg(windows)]
         let (zip_id, mut add_zip) = (egui::Id::new("m_browser_zip_import"), false);
@@ -6316,13 +6324,15 @@ impl VinteriaApp {
                 match category {
                     2 => for track in Track::ALL {
                         if track.name().to_lowercase().contains(&filter)
-                            && browser_list_row(ui, track.name(), None, browser::DragItem::Instrument(track)).0.clicked()
+                            && browser_list_row(ui, track.name(), None, browser::DragItem::Instrument(track),
+                                desktop_preview.then(|| lane_col(Track::ALL.iter().position(|&other| other == track).unwrap_or(0)))).0.clicked()
                         {
                             instrument = Some(track);
                         }
                     },
                     3 => for kind in crate::fx::ALL {
-                        if kind.name().to_lowercase().contains(&filter) && browser_list_row(ui, kind.name(), None, kind).0.clicked() {
+                        if kind.name().to_lowercase().contains(&filter) && browser_list_row(ui, kind.name(), None, kind,
+                            desktop_preview.then(|| lane_col(crate::fx::ALL.iter().position(|&other| other == kind).unwrap_or(0)))).0.clicked() {
                             effect = Some(kind);
                         }
                     },
@@ -6337,7 +6347,11 @@ impl VinteriaApp {
                             let playing = if desktop_preview {
                                 self.lib.selected.as_ref() == Some(path) && (0.0..=1.0).contains(&progress)
                             } else { preview.as_ref() == Some(path) };
-                            let (response, play) = browser_list_row(ui, &name, Some(playing), browser::DragItem::Sample(path.clone()));
+                            let lower = name.to_lowercase();
+                            // the same colours as the drum rack rows; other sounds take the accent
+                            let color = desktop_preview.then(|| ["kick", "snare", "clap", "hat", "perc"].iter()
+                                .position(|word| lower.contains(word)).map_or_else(p_accent, lane_col));
+                            let (response, play) = browser_list_row(ui, &name, Some(playing), browser::DragItem::Sample(path.clone()), color);
                             let response = response.on_hover_text(ru(if desktop_preview && !picking_clip {
                                 "Click to preview · double-click to use · drag to Playlist"
                             } else { "Tap to use · ▷ to listen · hold for drum pads" }));
@@ -6482,7 +6496,7 @@ impl VinteriaApp {
 
     fn m_browser_sample_preview(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
-        Frame::none().fill(card_fill()).rounding(rr(8.0)).inner_margin(8.0).show(ui, |ui| {
+        Frame::none().fill(card_fill()).stroke(Stroke::new(1.0, outline())).rounding(rr(10.0)).inner_margin(8.0).show(ui, |ui| {
             ui.set_width((ui.available_width()).max(1.0));
             let selected = self.lib.selected.clone();
             let name = selected.as_ref().and_then(|path| path.file_stem()).map(|name| name.to_string_lossy().to_string())
@@ -10346,9 +10360,9 @@ mod desktop_orientation_tests {
 
 /// A browser list row: ▷ (samples only, filled while previewing), the name, and a drag grip on the right.
 /// Returns the row response and whether ▷ was tapped.
-fn browser_list_row<T: std::any::Any + Send + Sync>(ui: &mut Ui, label: &str, preview: Option<bool>, item: T) -> (Response, bool) {
+fn browser_list_row<T: std::any::Any + Send + Sync>(ui: &mut Ui, label: &str, preview: Option<bool>, item: T, card: Option<Color32>) -> (Response, bool) {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, if card.is_some() { 40.0 } else { 36.0 }), Sense::click_and_drag());
     let grip_rect = Rect::from_min_max(pos2(rect.right() - 26.0, rect.top()), rect.max);
     let grip = ui.interact(grip_rect, response.id.with("grip"), Sense::drag());
     let mut item = Some(item);
@@ -10380,11 +10394,20 @@ fn browser_list_row<T: std::any::Any + Send + Sync>(ui: &mut Ui, label: &str, pr
         }
     }
     let p = ui.painter();
-    if response.is_pointer_button_down_on() {
-        p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), rr(6.0), selected_fill());
+    if let Some(color) = card {
+        // like a track card: a tint of its colour and a stripe on the left
+        let body = rect.shrink2(vec2(0.0, 2.0));
+        let strength = if response.is_pointer_button_down_on() || preview == Some(true) { 0.34 }
+            else if response.hovered() { 0.25 } else { 0.16 };
+        p.rect_filled(body, rr(7.0), tint(card_fill(), color, strength));
+        p.rect_filled(Rect::from_min_size(body.min, vec2(4.0, body.height())), 2.0, color);
+    } else {
+        if response.is_pointer_button_down_on() {
+            p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), rr(6.0), selected_fill());
+        }
+        p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.5, grid_line()));
     }
-    p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.5, grid_line()));
-    let mut text_left = rect.left() + 6.0;
+    let mut text_left = rect.left() + if card.is_some() { 10.0 } else { 6.0 };
     let mut played = false;
     if let Some(playing) = preview {
         let play_rect = Rect::from_min_size(rect.min, vec2(30.0, rect.height()));
@@ -10404,6 +10427,6 @@ fn browser_list_row<T: std::any::Any + Send + Sync>(ui: &mut Ui, label: &str, pr
         }
     }
     let text = Rect::from_min_max(pos2(text_left, rect.top()), pos2(grip_rect.left() - 2.0, rect.bottom()));
-    fit_label(p, text, rect.center().y, label, if preview == Some(true) { p_accent() } else { ink() }, fs(13.0));
+    fit_label(p, text, rect.center().y, label, if preview == Some(true) && card.is_none() { p_accent() } else { ink() }, fs(13.0));
     (response.union(grip), played)
 }
