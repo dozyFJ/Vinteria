@@ -195,6 +195,26 @@ fn alpha(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
+/// Compact live spectrum using the same FFT and audio snapshot as the full visualizer.
+pub fn dock_spectrum(ui: &mut Ui, st: &mut VizState, shared: &Shared, sr: f32, width: f32) {
+    let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.1);
+    let now = ui.input(|i| i.time);
+    let id = egui::Id::new("album_spectrum_sample_time");
+    let last = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(-1.0);
+    if now - last >= 1.0 / 30.0 {
+        st.analyze(&shared.wave_snapshot(FFT_N), sr, dt);
+        ui.data_mut(|d| d.insert_temp(id, now));
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(width.max(24.0), 30.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 7.0, INSET());
+    let gap = rect.width() / BANDS as f32;
+    for (i, &v) in st.bands.iter().enumerate() {
+        let height = (v * (rect.height() - 6.0)).max(1.0);
+        let bar = Rect::from_center_size(pos2(rect.left() + (i as f32 + 0.5) * gap, rect.center().y), vec2((gap - 2.0).max(1.0), height));
+        ui.painter().rect_filled(bar, 1.0, TEAL());
+    }
+}
+
 pub fn show(ui: &mut Ui, st: &mut VizState, shared: &Shared, sr: f32, title: &str, bpm: f32, playing: bool) {
     let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
     st.t += dt;

@@ -4,6 +4,7 @@ use std::f32::consts::PI;
 
 /// Rotary knob driven by vertical dragging (shift = fine, wheel = step). Returns true when changed.
 pub fn knob(ui: &mut Ui, label: &str, v: &mut f32, min: f32, max: f32, log: bool, fmt: impl Fn(f32) -> String) -> bool {
+    let label = super::lang::par(label);
     let (rect, resp) = ui.allocate_exact_size(vec2(62.0, 78.0), Sense::click_and_drag());
     let to_t = |x: f32| if log { (x / min).ln() / (max / min).ln() } else { (x - min) / (max - min) };
     let from_t = |t: f32| if log { min * (max / min).powf(t) } else { min + t * (max - min) };
@@ -246,7 +247,7 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, active: bool) -> egui::Response {
 }
 
 pub fn section_label(ui: &mut Ui, text: &str) {
-    ui.label(egui::RichText::new(text).color(TEXT()).strong().size(13.0));
+    ui.label(egui::RichText::new(super::lang::par(text)).color(TEXT()).strong().size(13.0));
 }
 
 /// 8x8 pixel icons (same idea as the launcher's pixel icons).

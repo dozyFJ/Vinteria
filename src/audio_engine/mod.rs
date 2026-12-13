@@ -21,6 +21,8 @@ use std::sync::Arc;
 
 pub enum Cmd {
     Play,
+    PatternLoop(bool),
+    PatternRange(Option<(usize, u32, u32)>),
     /// halt without rewinding: the next Play goes on from the same place
     Pause,
     /// move the playhead: while playing the song jumps there, when stopped the next Play starts from there
@@ -236,6 +238,7 @@ pub struct Engine {
     /// stopped by Pause: Play resumes instead of starting over
     paused: bool,
     countdown: f64,
+    resume_audio_at_seek: bool,
     abs_tick: u64,
     song_tick: u32,
     /// position shown in the UI, in ticks (pattern-local in pattern mode)
@@ -262,8 +265,10 @@ pub struct Engine {
     duck_env: f32,
     /// the live player: a song that reaches its end starts again until the user presses Stop (export and tests stop at the end)
     pub live_loop: bool,
-    /// velocity multiplier of the MIDI clip being fired (its fade in / out)
-    clip_fade: f32,
+    pattern_loop: bool,
+    pattern_range: Option<(usize, u32, u32)>,
+    /// MIDI clip gain and fade at the note or step being fired.
+    clip_level: f32,
     fx_run: Vec<crate::fx::FxChain>,
     master_run: crate::fx::FxChain,
     /// metronome click: envelope, oscillator phase and pitch
@@ -272,6 +277,8 @@ pub struct Engine {
     click_hz: f32,
     delay: Delay,
     limiter: Limiter,
+    punch: crate::effects::Punch,
+    pub(super) output_gain: f32,
     comp: Compressor,
     eq_lo: [Biquad; 2],
     eq_hi: [Biquad; 2],
@@ -289,6 +296,7 @@ impl Engine {
             playing: false,
             paused: false,
             countdown: 0.0,
+            resume_audio_at_seek: false,
             abs_tick: 0,
             song_tick: 0,
             position: 0,
@@ -309,7 +317,9 @@ impl Engine {
             master_auto: 1.0,
             duck_env: 0.0,
             live_loop: false,
-            clip_fade: 1.0,
+            pattern_loop: true,
+            pattern_range: None,
+            clip_level: 1.0,
             fx_run: (0..NUM_INSERTS).map(|_| crate::fx::FxChain::new()).collect(),
             master_run: crate::fx::FxChain::new(),
             click_env: 0.0,
@@ -317,6 +327,8 @@ impl Engine {
             click_hz: 1000.0,
             delay: Delay::new(sr),
             limiter: Limiter::new(),
+            punch: crate::effects::Punch::new(),
+            output_gain: 1.0,
             comp: Compressor::new(),
             eq_lo: [Biquad::default(); 2],
             eq_hi: [Biquad::default(); 2],
@@ -345,6 +357,8 @@ impl Engine {
     pub fn apply(&mut self, c: Cmd) {
         match c {
             Cmd::Play => self.play(),
+            Cmd::PatternLoop(looping) => self.pattern_loop = looping,
+            Cmd::PatternRange(range) => self.pattern_range = range,
             Cmd::Stop => self.stop(),
             Cmd::Pause => {
                 if self.playing {
@@ -395,18 +409,23 @@ impl Engine {
             Cmd::PreviewStop => self.preview = None,
             Cmd::PreviewGain(g) => self.preview_gain = g.clamp(0.0, 1.0),
             Cmd::Seek(t) => {
+                self.resume_audio_at_seek = true;
+                self.position = t;
+                self.song_tick = t;
+                self.countdown = 0.0;
                 if self.playing {
                     self.release_everything();
                     self.stop_audio_clips();
-                    self.song_tick = t;
                 } else {
                     self.abs_tick = 0;
-                    self.song_tick = t;
-                    self.position = t;
                     self.paused = true;
+                    for voice in &mut self.audio {
+                        voice.active = false;
+                    }
                 }
             }
             Cmd::PlayFrom(t) => {
+                self.resume_audio_at_seek = true;
                 self.paused = false;
                 if !self.playing {
                     self.abs_tick = 0;
@@ -466,7 +485,8 @@ impl Engine {
             self.song_tick = if let Some((s, _)) = Self::context_range(&self.project) {
                 s
             } else if self.project.song_mode && self.project.loop_on {
-                self.project.loop_start * TICKS_PER_BAR
+                self.resume_audio_at_seek = true;
+                self.project.loop_range().0
             } else {
                 0
             };
@@ -529,6 +549,7 @@ impl Engine {
         self.queue = [None; MAX_LANES];
         self.playing = false;
         self.song_tick = 0;
+        self.resume_audio_at_seek = false;
         self.position = 0;
         self.release_everything();
         self.stop_audio_clips();
@@ -568,6 +589,14 @@ impl Engine {
         proj.arrangement.tracks.get(lane).and_then(|t| t.output).map(|o| 1 + o.min(NUM_INSERTS - 1)).unwrap_or(0)
     }
 
+    fn tick_metronome(&mut self, musical_tick: u32) {
+        if self.project.metronome && musical_tick % PPQ == 0 {
+            self.click_env = 1.0;
+            self.click_ph = 0.0;
+            self.click_hz = if musical_tick % TICKS_PER_BAR == 0 { 1600.0 } else { 1000.0 };
+        }
+    }
+
     fn on_tick(&mut self) {
         let proj = Arc::clone(&self.project);
         let abs = self.abs_tick;
@@ -585,6 +614,7 @@ impl Engine {
         let swing = swing_ticks(proj.swing);
         if self.session_on {
             let st = self.song_tick;
+            self.tick_metronome(st);
             if st % TICKS_PER_BAR == 0 {
                 self.session_bar(&proj);
             }
@@ -606,7 +636,7 @@ impl Engine {
             let (loop_start, loop_ticks) = if let Some((s, e)) = ctx_range {
                 (s, e)
             } else if proj.loop_on {
-                (proj.loop_start * TICKS_PER_BAR, (proj.loop_start + proj.loop_bars.max(1)) * TICKS_PER_BAR)
+                proj.loop_range()
             } else {
                 (0, proj.arrangement.song_end_bar().max(1) * TICKS_PER_BAR)
             };
@@ -620,10 +650,24 @@ impl Engine {
                 st = loop_start;
                 self.song_tick = st;
             }
+            self.tick_metronome(if ctx_range.is_some() { st - loop_start } else { st });
+            let seek = std::mem::take(&mut self.resume_audio_at_seek);
             for clip in &proj.arrangement.clips {
                 if clip.audio {
-                    if st == clip.start_tick() && !proj.arrangement.muted(clip.lane) && !clip.mute {
-                        self.start_audio(clip.pattern, clip.lane, abs + (clip.end_tick() - st) as u64, clip.offset, clip.gain, ClipFx { reverse: clip.reverse, fade_in: clip.fade_in, fade_out: clip.fade_out, pitch: clip.pitch, len: clip.len, warp: clip.warp });
+                    let start = clip.start_tick();
+                    let end = clip.end_tick();
+                    let inside = seek && st > start && st < end;
+                    if (st == start || inside) && !proj.arrangement.muted(clip.lane) && !clip.mute {
+                        let sample_rate = self.sr;
+                        let voice = self.start_audio(clip.pattern, clip.lane, abs + (end - st) as u64, clip.offset, clip.gain, ClipFx { reverse: clip.reverse, fade_in: clip.fade_in, fade_out: clip.fade_out, pitch: clip.pitch, len: clip.len, warp: clip.warp });
+                        if inside {
+                            let rate = proj.audio_pool.get(clip.pattern).and_then(|sample| sample.data.as_ref())
+                                .map_or(0.0, |sample| sample.rate as f64);
+                            let secs = f64::from(st - start) * 60.0 / (f64::from(proj.bpm.max(20.0)) * f64::from(PPQ));
+                            let skipped = secs * rate * voice.mul;
+                            voice.pos += if voice.rev { -skipped } else { skipped };
+                            voice.elapsed = secs * f64::from(sample_rate);
+                        }
                     }
                     continue;
                 }
@@ -639,9 +683,9 @@ impl Engine {
                         if clip.fade_out > 0 {
                             fade = fade.min(((clip.len as f32 - pos) / clip.fade_out as f32).clamp(0.0, 1.0));
                         }
-                        self.clip_fade = fade.max(0.05);
+                        self.clip_level = fade.max(0.05) * clip.gain.clamp(0.0, 2.0);
                         self.fire(Self::bank_of(&proj, clip.lane), Some(clip.lane), pat, local, abs, remaining, swing, proj.arrangement.tracks.get(clip.lane).and_then(|t| t.instrument), proj.arrangement.tracks.get(clip.lane).map_or(0, |t| t.transpose) + clip.pitch as i32);
-                        self.clip_fade = 1.0;
+                        self.clip_level = 1.0;
                     }
                 }
             }
@@ -654,6 +698,7 @@ impl Engine {
             if self.song_tick >= loop_ticks {
                 if ctx_range.is_some() || proj.loop_on || self.live_loop {
                     self.song_tick = loop_start;
+                    self.resume_audio_at_seek = true;
                     // cut notes at the loop point so they do not hang into the restart
                     self.release_everything();
                     self.stop_audio_clips();
@@ -662,15 +707,39 @@ impl Engine {
                 }
             }
         } else if let Some(pat) = proj.patterns.get(proj.current_pattern) {
-            let local = self.song_tick % pat.len_ticks();
-            self.fire(0, None, pat, local, abs, u64::MAX, swing, None, 0);
+            let period = pat.len_ticks().max(1);
+            let range = self.pattern_range.filter(|&(pattern, start, end)| {
+                pattern == proj.current_pattern && start < end
+            });
+            let mut local = range.map_or(self.song_tick % period, |_| self.song_tick);
+            if let Some((_, start, end)) = range {
+                if !(start..end).contains(&local) {
+                    self.song_tick = start;
+                    local = start;
+                }
+            }
+            self.tick_metronome(local);
+            let remaining = range.map_or(u64::MAX, |(_, _, end)| u64::from(end - local));
+            self.fire(0, None, pat, local % period, abs, remaining, swing, None, 0);
             self.position = local;
             self.song_tick = self.song_tick.wrapping_add(1);
+            if let Some((_, start, end)) = range {
+                if local + 1 >= end {
+                    if self.pattern_loop {
+                        self.song_tick = start;
+                        self.release_everything();
+                    } else {
+                        self.stop();
+                    }
+                }
+            } else if !self.pattern_loop && local + 1 >= period {
+                self.stop();
+            }
         }
         self.abs_tick += 1;
     }
 
-    fn start_audio(&mut self, pool: usize, lane: usize, end_abs: u64, offset_ticks: u32, gain: f32, fx: ClipFx) {
+    fn start_audio(&mut self, pool: usize, lane: usize, end_abs: u64, offset_ticks: u32, gain: f32, fx: ClipFx) -> &mut AudioVoice {
         if self.project.arrangement.tracks.get(lane).map_or(false, |t| t.sidechain_src) {
             self.duck_env = 1.0;
         }
@@ -698,23 +767,25 @@ impl Engine {
             (start, false)
         };
         self.audio[idx] = AudioVoice { active: true, pool, lane, pos, end_abs, fade: 1.0, mul: 2f64.powf(tr as f64 / 12.0) * warp_ratio, gain: gain * self.project.arrangement.tracks.get(lane).map_or(1.0, |t| t.volume), rev, start_pos: start, elapsed: 0.0, len_s, fade_in_s: fx.fade_in as f64 * spt, fade_out_s: fx.fade_out as f64 * spt };
+        &mut self.audio[idx]
     }
 
     fn fire(&mut self, bank: usize, lane: Option<usize>, pat: &Pattern, local: u32, abs: u64, limit: u64, swing: u32, inst: Option<Track>, transpose: i32) {
+        let lane_vol = self.clip_level
+            * lane.and_then(|l| self.project.arrangement.tracks.get(l)).map_or(1.0, |t| t.volume)
+            * lane.map_or(1.0, |l| self.lane_auto.get(l).copied().unwrap_or(1.0));
         if let Some(step) = step_at(local, swing) {
             if step < pat.length_steps as usize {
                 for lane in 0..NUM_DRUMS {
                     let s = pat.drums[lane][step];
                     if s.on && crate::sequencer::step_passes(s.prob, abs / pat.len_ticks().max(1) as u64, step, lane) {
-                        self.banks[bank].drums[lane].trigger_ex(s.vel as f32 / 127.0, s.pitch as i32, s.slide);
+                        self.banks[bank].drums[lane].trigger_ex(s.vel as f32 / 127.0 * lane_vol, s.pitch as i32, s.slide);
                         self.step_pan[lane] = s.pan as f32 / 100.0;
                     }
                 }
             }
         }
-        let pat_remaining = (pat.len_ticks() - local) as u64;
-        // the level of the Playlist track this pattern is played on
-        let lane_vol = self.clip_fade * lane.and_then(|l| self.project.arrangement.tracks.get(l)).map_or(1.0, |t| t.volume) * lane.map_or(1.0, |l| self.lane_auto.get(l).copied().unwrap_or(1.0));
+        let pat_remaining = u64::from(pat.len_ticks().max(1).saturating_sub(local));
         for n in pat.notes.iter().filter(|n| n.start == local && !n.mute) {
             if lane.and_then(|l| self.project.arrangement.tracks.get(l)).map_or(false, |t| t.sidechain_src) {
                 self.duck_env = 1.0;
@@ -750,14 +821,34 @@ impl Engine {
             // a slide note glides the sounding voice over its own length (seconds, sample rate)
             let slide = if n.slide { Some((len as f32 / PPQ as f32 * 60.0 / self.project.bpm.max(20.0), self.sr)) } else { None };
             if let Some(l) = lane.filter(|&l| self.lane_own(l, t)) {
-                self.lane_syn[l].note_on(t, pitch, (n.vel as f32 / 127.0 * lane_vol).min(1.0), slide, abs + len);
+                self.lane_syn[l].note_on(t, pitch, n.vel as f32 / 127.0 * lane_vol, slide, abs + len);
                 continue;
             }
-            self.banks[bank].note_on(t, pitch, (n.vel as f32 / 127.0 * lane_vol).min(1.0), slide, abs + len);
+            self.banks[bank].note_on(t, pitch, n.vel as f32 / 127.0 * lane_vol, slide, abs + len);
         }
     }
 
     /// Render interleaved stereo into `out`.
+    fn update_fx_automation(proj: &Project, tick: u32, owners: &[Option<usize>; NUM_INSERTS],
+        values: &mut [[[f32; crate::fx::MAX_PARAMS]; 10]; NUM_INSERTS])
+    {
+        for (insert, owner) in owners.iter().enumerate() {
+            let Some(lane) = owner else { continue; };
+            let Some(slots) = proj.insert_fx.get(insert) else { continue; };
+            let values = &mut values[insert];
+            values.fill([f32::NAN; crate::fx::MAX_PARAMS]);
+            for clip in &proj.arrangement.tracks[*lane].fx_automation {
+                if clip.effect == 0 || clip.param >= crate::fx::MAX_PARAMS {
+                    continue;
+                }
+                let Some(value) = clip.value_at(tick) else { continue; };
+                if let Some(slot) = slots.iter().take(values.len()).position(|slot| !slot.empty && slot.automation_key == clip.effect) {
+                    values[slot][clip.param] = value;
+                }
+            }
+        }
+    }
+
     pub fn render(&mut self, out: &mut [f32]) {
         let proj = Arc::clone(&self.project);
         let sr = self.sr;
@@ -789,15 +880,26 @@ impl Engine {
             self.fx_run[i].sync(slots, sr);
         }
         self.master_run.sync(&proj.master_chain, sr);
+        let mut owners = [None; NUM_INSERTS];
+        if proj.song_mode && self.playing {
+            for (lane, _) in proj.arrangement.tracks.iter().enumerate().filter(|(_, track)| !track.fx_automation.is_empty()) {
+                if let Some(insert) = proj.track_automation_insert(lane) {
+                    owners[insert] = Some(lane);
+                }
+            }
+        }
+        let mut values = [[[f32::NAN; crate::fx::MAX_PARAMS]; 10]; NUM_INSERTS];
+        let automated = owners.iter().any(Option::is_some);
+        if automated {
+            Self::update_fx_automation(&proj, self.position, &owners, &mut values);
+        }
         for frame in out.chunks_exact_mut(2) {
             if self.playing {
                 if self.countdown <= 0.0 {
-                    if proj.metronome && self.abs_tick % PPQ as u64 == 0 {
-                        self.click_env = 1.0;
-                        self.click_ph = 0.0;
-                        self.click_hz = if self.abs_tick % TICKS_PER_BAR as u64 == 0 { 1600.0 } else { 1000.0 };
-                    }
                     self.on_tick();
+                    if automated && self.playing {
+                        Self::update_fx_automation(&proj, self.position, &owners, &mut values);
+                    }
                     self.countdown += spt;
                 }
                 self.countdown -= 1.0;
@@ -860,6 +962,7 @@ impl Engine {
                 ins_mono[i] = m + lane_ins[i];
             }
             let mut au = 0.0;
+            let mut rendered_mix = 0.0f32;
             for v in self.audio.iter_mut() {
                 if !v.active || self.paused {
                     continue;
@@ -883,9 +986,11 @@ impl Engine {
                     cg = cg.min(((v.len_s - v.elapsed) / v.fade_out_s).clamp(0.0, 1.0) as f32);
                 }
                 v.elapsed += 1.0;
-                let x = (sd.mono[i] * (1.0 - fr) + sd.mono[i + 1] * fr) * v.fade * v.gain * cg * self.lane_auto.get(v.lane).copied().unwrap_or(1.0);
-                match proj.arrangement.tracks.get(v.lane).and_then(|t| t.output) {
+                let x = dsp::hermite(&sd.mono, i, fr) * v.fade * v.gain * cg * self.lane_auto.get(v.lane).copied().unwrap_or(1.0);
+                let track = proj.arrangement.tracks.get(v.lane);
+                match track.and_then(|track| track.output) {
                     Some(o) => ins_mono[o.min(NUM_INSERTS - 1)] += x * proj.channels[crate::mixer::CH_AUDIO].volume,
+                    None if track.is_some_and(|track| track.rendered_mix) => rendered_mix += x,
                     None => au += x,
                 }
                 let step = sd.rate as f64 / sr as f64 * if v.mul > 0.0 { v.mul } else { 1.0 };
@@ -902,7 +1007,7 @@ impl Engine {
                 }
             }
             raw[crate::mixer::CH_AUDIO] = au;
-            let (mut ml, mut mr, mut sl, mut sr_) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let (mut ml, mut mr, mut sl, mut sr_) = (rendered_mix, rendered_mix, 0.0f32, 0.0f32);
             // the envelope falls back in about 0.22 s
             self.duck_env *= 1.0 - 4.5 / sr;
             let mut ins_l = [0.0f32; NUM_INSERTS];
@@ -934,7 +1039,8 @@ impl Engine {
             for i in 0..NUM_INSERTS {
                 if let Some(slots) = proj.insert_fx.get(i) {
                     if !slots.is_empty() {
-                        let (a, b) = self.fx_run[i].process(slots, ins_l[i], ins_r[i], bpm, sr);
+                        let overrides: &[_] = if self.playing && owners[i].is_some() { &values[i] } else { &[] };
+                        let (a, b) = self.fx_run[i].process_automated(slots, overrides, ins_l[i], ins_r[i], bpm, sr);
                         ins_l[i] = a;
                         ins_r[i] = b;
                     }
@@ -992,6 +1098,7 @@ impl Engine {
                 self.gr_db = self.gr_db.max(gr);
             }
             let (l, r) = if proj.master_chain.is_empty() { (l, r) } else { self.master_run.process(&proj.master_chain, l, r, bpm, sr) };
+            let (l, r) = self.punch.process(l * self.output_gain, r * self.output_gain, proj.punch, sr);
             let (l, r) = self.limiter.process(l, r, sr);
             let l = if l.is_finite() { l } else { 0.0 };
             let r = if r.is_finite() { r } else { 0.0 };
@@ -1316,6 +1423,8 @@ mod tests {
         let peaks = |pan: f32| {
             let mut p = routed_project(Some(0));
             p.channels[NUM_CH].pan = pan;
+            // the mixer's pan alone: Punch folds the low end to mono on purpose
+            p.punch = 0.0;
             let (buf, _) = render_secs(p, 1.0);
             let l = buf.iter().step_by(2).fold(0.0f32, |m, v| m.max(v.abs()));
             let r = buf.iter().skip(1).step_by(2).fold(0.0f32, |m, v| m.max(v.abs()));

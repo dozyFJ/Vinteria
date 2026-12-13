@@ -1,7 +1,11 @@
+#[cfg(target_arch = "wasm32")]
+mod web;
 pub mod arrangement;
 pub mod audio_engine;
 pub mod audio_rec;
 pub mod updater;
+#[cfg(target_os = "android")]
+mod android_update;
 pub mod bounce;
 pub mod effects;
 pub mod fx;
@@ -66,7 +70,7 @@ fn bench() {
             e.play();
             let secs = 10.0;
             let mut buf = vec![0.0f32; 48000 * 10 * 2];
-            let t0 = std::time::Instant::now();
+            let t0 = web_time::Instant::now();
             for c in buf.chunks_mut(512) {
                 e.render(c);
             }
@@ -85,7 +89,7 @@ fn bench_variant(label: &str, mutate: impl Fn(&mut project::Project)) {
     e.set_project(Arc::new(p));
     e.play();
     let mut buf = vec![0.0f32; 48000 * 10 * 2];
-    let t0 = std::time::Instant::now();
+    let t0 = web_time::Instant::now();
     for c in buf.chunks_mut(512) {
         e.render(c);
     }
@@ -93,7 +97,7 @@ fn bench_variant(label: &str, mutate: impl Fn(&mut project::Project)) {
 }
 
 fn micro() {
-    use std::time::Instant;
+    use web_time::Instant;
     let n = 480000usize;
     let sr = 48000.0f32;
     let p = project::Project::default();
@@ -130,9 +134,9 @@ fn micro() {
     println!("({acc})");
 }
 
-/// The program icon drawn in code: a striped synthwave sun over a grid, on a dark rounded square.
+/// The program icon: a light blue W on a dark blue rounded square.
 fn make_icon() -> egui::IconData {
-    // the Vinteria "V" (assets/vinteria.ico is the same picture for the shortcut)
+    // assets/vinteria.ico is the same picture for the shortcut
     egui::IconData { rgba: include_bytes!("../assets/icon128.rgba").to_vec(), width: 128, height: 128 }
 }
 
@@ -180,6 +184,104 @@ pub fn silence_system_beeps() {
 #[cfg(not(windows))]
 pub fn silence_system_beeps() {}
 
+/// The program's own sounds: the start-up one is the phone app's, the others use the same notes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Chime {
+    Start,
+    Done,
+    Saved,
+    Error,
+}
+
+/// its presence next to the settings switches the sounds off
+const SOUNDS_OFF: &str = "sounds_off.txt";
+
+pub fn sounds_on() -> bool {
+    !std::path::Path::new(SOUNDS_OFF).exists()
+}
+
+pub fn set_sounds(on: bool) {
+    let _ = if on { std::fs::remove_file(SOUNDS_OFF) } else { std::fs::write(SOUNDS_OFF, "off") };
+}
+
+/// Plays in the background through the system output, apart from the audio engine.
+pub fn chime(_kind: Chime) {
+    #[cfg(windows)]
+    {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn PlaySoundA(sound: *const u8, module: isize, flags: u32) -> i32;
+        }
+        if !sounds_on() {
+            return;
+        }
+        let wav: &'static [u8] = match _kind {
+            Chime::Start => include_bytes!("../assets/winteria_startup.wav"),
+            Chime::Done => include_bytes!("../assets/winteria_done.wav"),
+            Chime::Saved => include_bytes!("../assets/winteria_saved.wav"),
+            Chime::Error => include_bytes!("../assets/winteria_error.wav"),
+        };
+        // asynchronous, no system sound when it fails, from memory
+        unsafe { PlaySoundA(wav.as_ptr(), 0, 1 | 2 | 4) };
+    }
+}
+
+/// Set attributes of the program's window in the Windows desktop manager. False while the window is not active yet.
+#[cfg(windows)]
+fn set_window_look(attributes: &[(u32, u32)]) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetActiveWindow() -> isize;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(name: *const u8) -> isize;
+        fn GetProcAddress(module: isize, name: *const u8) -> *const std::ffi::c_void;
+    }
+    type SetAttribute = unsafe extern "system" fn(isize, u32, *const u32, u32) -> i32;
+    unsafe {
+        let window = GetActiveWindow();
+        if window == 0 {
+            return false;
+        }
+        let module = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
+        if module == 0 {
+            return true;
+        }
+        let address = GetProcAddress(module, b"DwmSetWindowAttribute\0".as_ptr());
+        if !address.is_null() {
+            let set: SetAttribute = std::mem::transmute(address);
+            for (attribute, value) in attributes {
+                set(window, *attribute, value, 4);
+            }
+        }
+    }
+    true
+}
+
+/// Windows 11: the title bar takes the colours of the program (0xRRGGBB) instead of the system accent, and the start-up card
+/// gets round corners. Done once per look; older systems ignore it and keep their own title bar.
+#[cfg(windows)]
+pub fn paint_title_bar(fill: u32, text: u32, edge: u32) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static DONE: AtomicU32 = AtomicU32::new(u32::MAX); // the fill it has now
+    // Windows wants 0x00BBGGRR
+    let bgr = |c: u32| (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16 & 0xFF);
+    // dark buttons, round corners, edge, fill, text
+    if DONE.load(Ordering::Relaxed) != fill && set_window_look(&[(20, u32::from(fill & 0xFF < 0x80)), (33, 2), (34, bgr(edge)), (35, bgr(fill)), (36, bgr(text))]) {
+        DONE.store(fill, Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn paint_title_bar(_fill: u32, _text: u32, _edge: u32) {}
+
+/// The system's own grow / shrink animation of the window: off while the start-up card opens to the whole screen.
+pub fn window_transitions(_on: bool) {
+    #[cfg(windows)]
+    set_window_look(&[(3, u32::from(!_on))]);
+}
+
 /// The program runs from a private copy of its exe (`live/VinteriaDaw-<pid>.exe`). Windows will not let a build replace an exe
 /// that is running, so this keeps `VinteriaDaw.exe` free for `cargo build`: the running copy notices the new file and restarts
 /// itself into it (see `VinteriaApp::check_update`). Returns true when the copy was started and this process should end.
@@ -207,6 +309,9 @@ fn relaunch_as_live_copy() -> bool {
     }
     std::process::Command::new(&copy).args(args.iter().skip(1)).arg(format!("--live={}", exe.display())).spawn().is_ok()
 }
+
+/// Size of the start-up card on the PC.
+pub const SPLASH_SIZE: [f32; 2] = [360.0, 200.0];
 
 pub fn desktop_main() -> eframe::Result<()> {
     // the program has no console window: a panic (the UI or the audio thread) would vanish silently and the sound just stops,
@@ -340,16 +445,26 @@ pub fn desktop_main() -> eframe::Result<()> {
         let (w, h) = s.split_once('x')?;
         Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?])
     });
-    let win_size = forced.unwrap_or([1440.0, 900.0]);
-    let min_size = if forced.is_some() { [200.0, 200.0] } else { [1100.0, 720.0] };
+    // the window starts as a small start-up card in the middle of the screen; `VinteriaApp::splash_ui` opens it to full size
+    let win_size = forced.unwrap_or(SPLASH_SIZE);
+    let min_size = [200.0, 160.0];
+    #[cfg(target_arch = "wasm32")]
+    return Ok(());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size(win_size).with_min_inner_size(min_size).with_title("Vinteria Daw").with_decorations(false).with_resizable(true).with_maximized(forced.is_none()).with_icon(std::sync::Arc::new(make_icon())),
+        viewport: egui::ViewportBuilder::default().with_inner_size(win_size).with_min_inner_size(min_size).with_title("Winteria DAW").with_decorations(false).with_resizable(true).with_icon(std::sync::Arc::new(make_icon())),
+        centered: forced.is_none(),
+        // Windows composes the window itself, so nothing tears without vsync, while with it every click waits behind 2-3 queued
+        // frames. `VinteriaApp::update` limits the frame rate instead.
+        vsync: !cfg!(windows),
         ..Default::default()
     };
-    eframe::run_native("Vinteria Daw", options, Box::new(|cc| Ok(Box::new(ui::VinteriaApp::new(cc)))))
+    eframe::run_native("Winteria DAW", options, Box::new(|cc| Ok(Box::new(ui::VinteriaApp::new(cc)))))
+    }
 }
 
-/// Android entry point (the first Android beta shows the interface only: no audio device, MIDI or file dialogs yet).
+/// Launch the shared DAW interface from Android’s native activity.
 #[cfg(target_os = "android")]
 #[no_mangle]
 fn android_main(app: android_activity::AndroidApp) {
@@ -358,22 +473,116 @@ fn android_main(app: android_activity::AndroidApp) {
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::env::set_current_dir(&dir);
     }
+    android_panic_hook();
+    // the previous start never reached "BOOT OK": keep its log and start in safe mode (no audio, start-up log on screen)
+    if let Ok(prev) = std::fs::read_to_string(BOOT_FILE) {
+        if !prev.contains("BOOT OK") {
+            let _ = std::fs::write(LAST_BOOT_FILE, &prev);
+            SAFE_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _ = std::fs::remove_file(BOOT_FILE);
+    BOOT_TRACE.store(true, std::sync::atomic::Ordering::Relaxed);
+    boot_log(&format!("Winteria {} start{}", env!("CARGO_PKG_VERSION"), if safe_mode() { " (safe mode)" } else { "" }));
     use winit::platform::android::EventLoopBuilderExtAndroid;
     let mut options = eframe::NativeOptions::default();
+    let activity = app.clone();
     options.event_loop_builder = Some(Box::new(move |builder| {
         builder.with_android_app(app);
     }));
-    let _ = eframe::run_native("Vinteria Daw", options, Box::new(|cc| Ok(Box::new(ui::VinteriaApp::new(cc)))));
+    boot_log("eframe::run_native");
+    let result = eframe::run_native("Winteria DAW", options, Box::new(move |cc| {
+        boot_log("window and GL ready");
+        let mut app = ui::VinteriaApp::new(cc);
+        boot_log("app created");
+        app.android_updater = Some(android_update::Updater::new(activity));
+        Ok(Box::new(app))
+    }));
+    if let Err(error) = result {
+        let report = format!("Android window initialization failed: {error}");
+        boot_log(&report);
+        android_log_error(&report);
+    }
+    // the activity was destroyed (Android often does this while a file picker or the share sheet is in front).
+    // winit cannot create a second event loop in the same process, so a recreated activity would close at once:
+    // end the process here and let Android start a fresh one (a pending picker result is delivered to it)
+    std::process::exit(0);
 }
 
-/// File dialogs do not exist on Android yet: a stand-in with the same calls that never picks anything.
+static BOOT_TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SAFE_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub const BOOT_FILE: &str = "boot.txt";
+pub const LAST_BOOT_FILE: &str = "last_boot.txt";
+
+/// Start-up breadcrumbs on the phone: each step is appended to `boot.txt` right away, so a hard crash (no panic: a native
+/// fault, a stack overflow, the audio driver) still leaves the last step that was reached.
+pub fn boot_log(step: &str) {
+    if !BOOT_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(BOOT_FILE) {
+        let _ = writeln!(f, "{step}");
+        let _ = f.sync_all();
+    }
+}
+
+/// Stop writing breadcrumbs: the app started and drew a few frames.
+pub fn boot_done() {
+    if BOOT_TRACE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(BOOT_FILE) {
+            let _ = writeln!(f, "BOOT OK");
+        }
+    }
+}
+
+/// true when the previous start did not get through: the app then starts without audio and shows the start-up log.
+pub fn safe_mode() -> bool {
+    SAFE_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn leave_safe_mode() {
+    SAFE_MODE.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A panic on the phone closes the app without a trace: write it (with a backtrace) to `crash.txt` in the app's storage and to
+/// logcat, so the next start can show what happened.
 #[cfg(target_os = "android")]
+fn android_log_error(report: &str) {
+    extern "C" {
+        fn __android_log_write(prio: i32, tag: *const std::os::raw::c_char, text: *const std::os::raw::c_char) -> i32;
+    }
+    if let Ok(text) = std::ffi::CString::new(report.replace('\0', " ")) {
+        unsafe {
+            __android_log_write(6, c"Winteria".as_ptr(), text.as_ptr());
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let t = std::thread::current();
+        let bt = std::backtrace::Backtrace::force_capture();
+        let report = format!("Winteria {} crashed\n[thread {}] {}\n\n{}", env!("CARGO_PKG_VERSION"), t.name().unwrap_or("unnamed"), info, bt);
+        let _ = std::fs::write(ui::CRASH_FILE, &report);
+        boot_log(&format!("PANIC: {info}"));
+        android_log_error(&report);
+    }));
+}
+
+/// Route named saves to private app storage until Android file pickers are available.
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
 pub mod rfd {
     use std::path::{Path, PathBuf};
-    pub struct FileDialog;
+    #[derive(Default)]
+    pub struct FileDialog {
+        directory: PathBuf,
+        file_name: Option<String>,
+    }
     impl FileDialog {
         pub fn new() -> Self {
-            FileDialog
+            Self::default()
         }
         pub fn add_filter(self, _name: &str, _ext: &[&str]) -> Self {
             self
@@ -381,17 +590,29 @@ pub mod rfd {
         pub fn set_title(self, _t: impl Into<String>) -> Self {
             self
         }
-        pub fn set_directory(self, _d: impl AsRef<Path>) -> Self {
+        pub fn set_directory(mut self, directory: impl AsRef<Path>) -> Self {
+            self.directory = directory.as_ref().to_path_buf();
             self
         }
-        pub fn set_file_name(self, _n: impl Into<String>) -> Self {
+        pub fn set_file_name(mut self, name: impl Into<String>) -> Self {
+            self.file_name = Some(name.into());
             self
         }
         pub fn pick_file(self) -> Option<PathBuf> {
             None
         }
         pub fn save_file(self) -> Option<PathBuf> {
-            None
+            let name = self.file_name?;
+            let name = Path::new(&name).file_name()?;
+            let path = self.directory.join(name);
+            if !path.exists() {
+                return Some(path);
+            }
+
+            let stem = path.file_stem()?.to_str()?;
+            let extension = path.extension()?.to_str()?;
+            (2..).map(|number| self.directory.join(format!("{stem}-{number}.{extension}")))
+                .find(|candidate| !candidate.exists())
         }
         pub fn pick_folder(self) -> Option<PathBuf> {
             None

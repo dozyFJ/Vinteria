@@ -138,13 +138,19 @@ fn audio_color() -> Color32 {
 
 /// A searchable list of the sounds of the Browser (every WAV of the library folders): returns the one that was clicked.
 pub(super) fn sample_picker(ui: &mut Ui, lib: &mut Library) -> Option<std::path::PathBuf> {
-    let id = egui::Id::new("clip_menu_sound_search");
+    sample_picker_list(ui, lib, egui::Id::new("clip_menu_sound_search"), false)
+}
+
+pub(super) fn sample_picker_list(ui: &mut Ui, lib: &Library, id: egui::Id, panel: bool) -> Option<std::path::PathBuf> {
     let mut q: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-    ui.add(egui::TextEdit::singleline(&mut q).hint_text("search the sounds").desired_width(230.0));
+    let width = if panel { ui.available_width() } else { 230.0 };
+    let height = if panel { 38.0 } else { ui.spacing().interact_size.y };
+    ui.add_sized([width, height], egui::TextEdit::singleline(&mut q).hint_text("Search sounds"));
     ui.data_mut(|d| d.insert_temp(id, q.clone()));
     let low = q.trim().to_lowercase();
     let mut chosen = None;
-    egui::ScrollArea::vertical().id_salt("clip_menu_sounds").max_height(300.0).show(ui, |ui| {
+    let list_height = if panel { ui.available_height() } else { 300.0 };
+    egui::ScrollArea::vertical().id_salt(id.with("list")).max_height(list_height).show(ui, |ui| {
         let mut shown = 0;
         for f in lib.files.iter() {
             let name = f.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
@@ -152,7 +158,13 @@ pub(super) fn sample_picker(ui: &mut Ui, lib: &mut Library) -> Option<std::path:
                 continue;
             }
             let kit = f.parent().and_then(|d| d.file_name()).map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-            if ui.button(format!("{name}   ({kit})")).clicked() {
+            let label = format!("{name}   ({kit})");
+            let button = if panel {
+                egui::Button::new(label).truncate().min_size(egui::vec2(ui.available_width(), 40.0))
+            } else {
+                egui::Button::new(label)
+            };
+            if ui.add(button).clicked() {
                 chosen = Some(f.clone());
             }
             shown += 1;
@@ -169,7 +181,7 @@ pub(super) fn sample_picker(ui: &mut Ui, lib: &mut Library) -> Option<std::path:
 }
 
 /// Ticks an audio file lasts at the current tempo.
-fn audio_ticks(secs: f32, bpm: f32) -> u32 {
+pub(super) fn audio_ticks(secs: f32, bpm: f32) -> u32 {
     ((secs * bpm / 60.0 * PPQ as f32).round() as u32).max(24)
 }
 
@@ -177,7 +189,7 @@ fn audio_ticks(secs: f32, bpm: f32) -> u32 {
 const SNAPS: [(u32, &str); 6] = [(384, "1 bar"), (192, "1/2 bar"), (96, "1/4 (beat)"), (48, "1/8"), (24, "1/16"), (6, "Off (fine)")];
 
 /// Copy of clip `i` right after it (or at the next free spot on the same track).
-fn duplicate_clip(project: &mut Project, i: usize) -> Option<usize> {
+pub(super) fn duplicate_clip(project: &mut Project, i: usize) -> Option<usize> {
     let c = *project.arrangement.clips.get(i)?;
     for k in 1..=64u32 {
         let mut n = Clip { start: c.start + c.len * k, ..c };
@@ -197,7 +209,7 @@ fn duplicate_clip(project: &mut Project, i: usize) -> Option<usize> {
 }
 
 /// A copy of clip `c` that can be moved on its own: a MIDI clip's notes are copied too.
-fn independent_copy(project: &mut Project, c: Clip) -> Clip {
+pub(super) fn independent_copy(project: &mut Project, c: Clip) -> Clip {
     let mut n = c;
     if !c.audio && project.patterns.get(c.pattern).map_or(false, |p| p.clip_only) {
         let mut q = project.patterns[c.pattern].clone();
@@ -265,10 +277,15 @@ pub fn paste_clips(project: &mut Project, st: &mut ArrState, at: u32, lane: Opti
     let mut dl = lane.map_or(0, |l| l as i32 - top);
     let fits = |dl: i32, p: &Project, b: &[Clip]| b.iter().all(|c| {
         let l = c.lane as i32 + dl;
-        l >= 0 && (l as usize) < p.arrangement.tracks.len() && p.arrangement.kind(l as usize) == p.arrangement.kind(c.lane)
+        l >= 0 && p.arrangement.tracks.get(l as usize).is_some_and(|track|
+            !track.playlist_locked && p.arrangement.tracks.get(c.lane).is_some_and(|source| track.kind == source.kind))
     });
     if !fits(dl, project, &st.clip_buf) {
         dl = 0;
+    }
+    if !fits(dl, project, &st.clip_buf) {
+        st.msg = "Cannot paste: the destination track is locked or no longer exists".into();
+        return 0;
     }
     let moved: Vec<Clip> = st.clip_buf.iter().map(|c| Clip { start: c.start - lo + at, lane: (c.lane as i32 + dl) as usize, ..*c }).collect();
     let clash = moved.iter().enumerate().any(|(i, m)| project.arrangement.clips.iter().any(|o| m.overlaps(o)) || moved.iter().skip(i + 1).any(|o| m.overlaps(o)));
@@ -526,9 +543,9 @@ fn split_clip(project: &mut Project, i: usize, at: u32) -> bool {
 const TOP_H: f32 = 0.0;
 
 /// Shared clip controls, used by the context menu and the Device chain.
-pub fn clip_options(ui: &mut Ui, project: &mut Project, st: &mut ArrState, lib: &mut Library, i: usize, at: u32) {
+pub fn clip_options(ui: &mut Ui, project: &mut Project, st: &mut ArrState, lib: &mut Library, i: usize, at: u32, mobile: bool) {
     if i >= project.arrangement.clips.len() { return; }
-                ui.set_min_width(250.0);
+                if !mobile { ui.set_min_width(250.0); }
                 let c = project.arrangement.clips[i];
                 let lane = c.lane;
                 let tname = project.arrangement.tracks.get(lane).map(|t| t.name.clone()).unwrap_or_default();
@@ -538,6 +555,9 @@ pub fn clip_options(ui: &mut Ui, project: &mut Project, st: &mut ArrState, lib: 
                 ui.separator();
 
                 // ---- the sound of the clip: which plugin / which sample plays it ----
+                if mobile {
+                    ui.heading(if c.audio { "Sample" } else { "Instrument" });
+                }
                 if c.audio {
                     ui.menu_button("Replace the sound", |ui| {
                         if let Some(path) = sample_picker(ui, lib) {
@@ -599,7 +619,7 @@ pub fn clip_options(ui: &mut Ui, project: &mut Project, st: &mut ArrState, lib: 
                             }
                         });
                     }
-                    if ui.button("Open in the Piano Roll   (double-click)").clicked() {
+                    if ui.button(if mobile { "Open Piano Roll" } else { "Open in the Piano Roll   (double-click)" }).clicked() {
                         project.current_pattern = c.pattern;
                         st.sel_lane = lane;
                         st.open_detail = true;
@@ -609,18 +629,21 @@ pub fn clip_options(ui: &mut Ui, project: &mut Project, st: &mut ArrState, lib: 
                 ui.separator();
 
                 // ---- the clip's settings ----
+                if mobile {
+                    ui.heading("Playback");
+                }
+                let mut gain = c.gain;
+                if ui.add(egui::Slider::new(&mut gain, 0.0..=2.0).text("Clip gain")).changed() {
+                    project.arrangement.clips[i].gain = gain;
+                }
                 if c.audio {
-                    let mut g = c.gain;
-                    if ui.add(egui::Slider::new(&mut g, 0.0..=2.0).text("Volume")).changed() {
-                        project.arrangement.clips[i].gain = g;
-                    }
                     ui.horizontal(|ui| {
                         let mut rev = c.reverse;
                         if ui.checkbox(&mut rev, "Reverse").on_hover_text("Play the clip backwards").changed() {
                             project.arrangement.clips[i].reverse = rev;
                         }
                         let mut mu = c.mute;
-                        if ui.checkbox(&mut mu, "Mute  Ctrl+M").changed() {
+                        if ui.checkbox(&mut mu, if mobile { "Mute clip" } else { "Mute  Ctrl+M" }).changed() {
                             project.arrangement.clips[i].mute = mu;
                         }
                     });
@@ -634,7 +657,7 @@ pub fn clip_options(ui: &mut Ui, project: &mut Project, st: &mut ArrState, lib: 
                     }
                 } else {
                     let mut mu = c.mute;
-                    if ui.checkbox(&mut mu, "Mute clip   Ctrl+M").changed() {
+                    if ui.checkbox(&mut mu, if mobile { "Mute clip" } else { "Mute clip   Ctrl+M" }).changed() {
                         project.arrangement.clips[i].mute = mu;
                     }
                 }
@@ -669,7 +692,10 @@ pub fn clip_options(ui: &mut Ui, project: &mut Project, st: &mut ArrState, lib: 
                 ui.separator();
 
                 // ---- cut, copy, convert ----
-                ui.horizontal(|ui| {
+                if mobile {
+                    ui.heading("Clip actions");
+                }
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Split here").on_hover_text("Cut the clip in two at this grid position").clicked() {
                         split_clip(project, i, at);
                         ui.close_menu();
@@ -685,7 +711,9 @@ pub fn clip_options(ui: &mut Ui, project: &mut Project, st: &mut ArrState, lib: 
                         ui.close_menu();
                     }
                 });
-                ui.label(egui::RichText::new("drag: move  -  Ctrl/Alt+drag: copy  -  Shift+click: several  -  Delete: remove").size(10.0).color(DIM()));
+                if !mobile {
+                    ui.label(egui::RichText::new("drag: move  -  Ctrl/Alt+drag: copy  -  Shift+click: several  -  Delete: remove").size(10.0).color(DIM()));
+                }
                 if !c.audio {
                     ui.menu_button("Convert", |ui| {
                         if ui.button("Split by channel -> MIDI tracks").clicked() {
@@ -930,100 +958,7 @@ pub fn toolbar(ui: &mut Ui, project: &mut Project, st: &mut ArrState) {
             set_lane_h(lh);
         }
     });
-    ui.menu_button("Edit", |ui| {
-        ui.set_min_width(150.0);
-                ui.menu_button("All...", |ui| {
-                    if ui.button("All clips   Ctrl+A").clicked() {
-                        select_kind(project, st, None);
-                        ui.close_menu();
-                    }
-                    if ui.button("All audio clips").clicked() {
-                        select_kind(project, st, Some(true));
-                        ui.close_menu();
-                    }
-                    if ui.button("All MIDI clips").clicked() {
-                        select_kind(project, st, Some(false));
-                        ui.close_menu();
-                    }
-                });
-                ui.menu_button("Pitch", |ui| {
-                    let ids = st.selection();
-                    ui.label(egui::RichText::new("pitch of the selected clips - audio resamples (speed moves with it), MIDI transposes").size(10.5).color(DIM()));
-                    ui.label(egui::RichText::new("Shift+Up / Down = 1 semitone, Ctrl+Shift+Up / Down = octave").size(10.5).color(DIM()));
-                    let mut msg = None;
-                    ui.horizontal(|ui| {
-                        for (d, n) in [(-12, "-12"), (-7, "-7"), (-1, "-1"), (1, "+1"), (7, "+7"), (12, "+12")] {
-                            if ui.button(n).clicked() {
-                                msg = Some(transpose_clips(project, &ids, d));
-                            }
-                        }
-                    });
-                    if ui.button("Reset to 0").clicked() {
-                        reset_pitch(project, &ids);
-                        msg = Some(ids.len());
-                    }
-                    if ids.is_empty() {
-                        ui.label(egui::RichText::new("Select clips first (Select menu, Ctrl+A, a box or Shift+click)").size(10.5).color(AMBER));
-                    }
-                    if let Some(c) = msg {
-                        st.msg = format!("{c} clip(s) pitched");
-                    }
-                });
-                ui.menu_button("Slice", |ui| {
-                    let ids = st.selection();
-                    ui.label(egui::RichText::new("cuts the selected clips (all clips when none is selected)").size(10.5).color(DIM()));
-                    let ids = if ids.is_empty() { (0..project.arrangement.clips.len()).collect() } else { ids };
-                    let mut msg = None;
-                    ui.label(egui::RichText::new("into equal parts  (Alt+2 / 3 / 4 / 6 / 8)").size(10.5).color(DIM()));
-                    ui.horizontal(|ui| {
-                        for n in [2u32, 3, 4, 6, 8] {
-                            if ui.button(format!("{n}")).clicked() {
-                                msg = Some(slice_into_parts(project, &ids, n, st.snap));
-                                ui.close_menu();
-                            }
-                        }
-                    });
-                    ui.label(egui::RichText::new("on the grid").size(10.5).color(DIM()));
-                    for (t, n) in [(384u32, "every bar"), (192, "every 1/2 bar"), (96, "every beat"), (48, "every 1/8"), (24, "every 1/16")] {
-                        if ui.button(n).clicked() {
-                            msg = Some(slice_to_grid(project, &ids, t));
-                            ui.close_menu();
-                        }
-                    }
-                    if let Some(c) = msg {
-                        st.msg = format!("{c} cut(s)");
-                        st.sel.clear();
-                    }
-                });
-                ui.menu_button("Repeat", |ui| {
-                    let ids = st.selection();
-                    ui.label(egui::RichText::new("the selected clips play longer: MIDI loops its notes, audio is copied (Ctrl+R = x2)").size(10.5).color(DIM()));
-                    for n in [2u32, 3, 4, 8, 16] {
-                        if ui.button(format!("x {n}")).clicked() {
-                            let c = repeat_clips(project, &ids, n);
-                            st.msg = if ids.is_empty() { "Select a clip first".into() } else { format!("{c} clip(s) repeated") };
-                            ui.close_menu();
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("Quantize starts to the grid  (Ctrl+Q)").clicked() {
-                        let c = quantize_clips(project, &ids, st.snap);
-                        st.msg = format!("{c} clip(s) quantized");
-                        ui.close_menu();
-                    }
-                });
-                if ui.button("Dup").on_hover_text("Duplicate the selected clips (Ctrl+D)").clicked() {
-                    duplicate_selection(project, st);
-                }
-                if ui.button("Del").on_hover_text("Delete the selected clips (Delete)").clicked() {
-                    delete_selection(project, st);
-                }
-                ui.separator();
-                if ui.button("Clear all clips").on_hover_text("Remove every clip from the Playlist").clicked() {
-                    project.arrangement.clips.clear();
-                    ui.close_menu();
-                }
-    });
+    edit_menu(ui, project, st);
     ui.separator();
     ui.checkbox(&mut project.loop_on, "Loop").on_hover_text("Off: Song mode plays the whole arrangement. On: only the marked bars repeat (drag on the ruler to mark them).");
     if project.loop_on {
@@ -1051,6 +986,107 @@ pub fn toolbar(ui: &mut Ui, project: &mut Project, st: &mut ArrState) {
                 }
 }
 
+/// Shared classic Playlist operations, also used by the desktop Album workspace.
+pub(super) fn edit_menu(ui: &mut Ui, project: &mut Project, st: &mut ArrState) {
+    ui.menu_button(super::ru("Edit"), |ui| edit_items(ui, project, st));
+}
+
+/// The rows of the Edit menu; the album puts the clipboard above them.
+pub(super) fn edit_items(ui: &mut Ui, project: &mut Project, st: &mut ArrState) {
+        ui.set_min_width(150.0);
+                ui.menu_button(super::ru("All..."), |ui| {
+                    if ui.button(super::ru("All clips   Ctrl+A")).clicked() {
+                        select_kind(project, st, None);
+                        ui.close_menu();
+                    }
+                    if ui.button(super::ru("All audio clips")).clicked() {
+                        select_kind(project, st, Some(true));
+                        ui.close_menu();
+                    }
+                    if ui.button(super::ru("All MIDI clips")).clicked() {
+                        select_kind(project, st, Some(false));
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button(super::ru("Pitch"), |ui| {
+                    let ids = st.selection();
+                    ui.label(egui::RichText::new(super::ru("pitch of the selected clips - audio resamples (speed moves with it), MIDI transposes")).size(10.5).color(DIM()));
+                    ui.label(egui::RichText::new(super::ru("Shift+Up / Down = 1 semitone, Ctrl+Shift+Up / Down = octave")).size(10.5).color(DIM()));
+                    let mut msg = None;
+                    ui.horizontal(|ui| {
+                        for (d, n) in [(-12, "-12"), (-7, "-7"), (-1, "-1"), (1, "+1"), (7, "+7"), (12, "+12")] {
+                            if ui.button(super::ru(n)).clicked() {
+                                msg = Some(transpose_clips(project, &ids, d));
+                            }
+                        }
+                    });
+                    if ui.button(super::ru("Reset to 0")).clicked() {
+                        reset_pitch(project, &ids);
+                        msg = Some(ids.len());
+                    }
+                    if ids.is_empty() {
+                        ui.label(egui::RichText::new(super::ru("Select clips first (Select menu, Ctrl+A, a box or Shift+click)")).size(10.5).color(AMBER));
+                    }
+                    if let Some(c) = msg {
+                        st.msg = format!("{c} clip(s) pitched");
+                    }
+                });
+                ui.menu_button(super::ru("Slice"), |ui| {
+                    let ids = st.selection();
+                    ui.label(egui::RichText::new(super::ru("cuts the selected clips (all clips when none is selected)")).size(10.5).color(DIM()));
+                    let ids = if ids.is_empty() { (0..project.arrangement.clips.len()).collect() } else { ids };
+                    let mut msg = None;
+                    ui.label(egui::RichText::new(super::ru("into equal parts  (Alt+2 / 3 / 4 / 6 / 8)")).size(10.5).color(DIM()));
+                    ui.horizontal(|ui| {
+                        for n in [2u32, 3, 4, 6, 8] {
+                            if ui.button(format!("{n}")).clicked() {
+                                msg = Some(slice_into_parts(project, &ids, n, st.snap));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    ui.label(egui::RichText::new(super::ru("on the grid")).size(10.5).color(DIM()));
+                    for (t, n) in [(384u32, "every bar"), (192, "every 1/2 bar"), (96, "every beat"), (48, "every 1/8"), (24, "every 1/16")] {
+                        if ui.button(super::ru(n)).clicked() {
+                            msg = Some(slice_to_grid(project, &ids, t));
+                            ui.close_menu();
+                        }
+                    }
+                    if let Some(c) = msg {
+                        st.msg = format!("{c} cut(s)");
+                        st.sel.clear();
+                    }
+                });
+                ui.menu_button(super::ru("Repeat"), |ui| {
+                    let ids = st.selection();
+                    ui.label(egui::RichText::new(super::ru("the selected clips play longer: MIDI loops its notes, audio is copied (Ctrl+R = x2)")).size(10.5).color(DIM()));
+                    for n in [2u32, 3, 4, 8, 16] {
+                        if ui.button(format!("x {n}")).clicked() {
+                            let c = repeat_clips(project, &ids, n);
+                            st.msg = if ids.is_empty() { "Select a clip first".into() } else { format!("{c} clip(s) repeated") };
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(super::ru("Quantize starts to the grid  (Ctrl+Q)")).clicked() {
+                        let c = quantize_clips(project, &ids, st.snap);
+                        st.msg = format!("{c} clip(s) quantized");
+                        ui.close_menu();
+                    }
+                });
+                if ui.button(super::ru("Dup")).on_hover_text(super::ru("Duplicate the selected clips (Ctrl+D)")).clicked() {
+                    duplicate_selection(project, st);
+                }
+                if ui.button(super::ru("Del")).on_hover_text(super::ru("Delete the selected clips (Delete)")).clicked() {
+                    delete_selection(project, st);
+                }
+                ui.separator();
+                if ui.button(super::ru("Clear all clips")).on_hover_text(super::ru("Remove every clip from the Playlist")).clicked() {
+                    project.arrangement.clips.clear();
+                    ui.close_menu();
+                }
+}
+
 /// A new empty MIDI clip on the selected MIDI track (a new track when another kind is selected).
 pub fn new_midi_clip(project: &mut Project, st: &mut ArrState) {
     let lane = if st.sel_lane < project.arrangement.tracks.len() && project.arrangement.kind(st.sel_lane) == TrackKind::Midi {
@@ -1059,16 +1095,35 @@ pub fn new_midi_clip(project: &mut Project, st: &mut ArrState) {
         project.arrangement.add_track(TrackKind::Midi);
         project.arrangement.tracks.len() - 1
     };
-    let n = project.patterns.iter().filter(|p| p.clip_only).count() + 1;
-    let mut pat = crate::sequencer::Pattern::new(&format!("MIDI clip {n}"), 32);
-    pat.clip_only = true;
-    project.patterns.push(pat);
-    let pi = project.patterns.len() - 1;
     let start = project.arrangement.clips.iter().filter(|c| c.lane == lane).map(|c| c.end_tick()).max().unwrap_or(0);
-    project.arrangement.clips.push(Clip::new(pi, lane, start, 2 * TICKS_PER_BAR, false));
+    new_midi_clip_at(project, st, lane, start, 2 * TICKS_PER_BAR);
+}
+
+pub(super) fn new_midi_clip_at(project: &mut Project, st: &mut ArrState, lane: usize, start: u32, duration: u32) -> bool {
+    if !project.arrangement.tracks.get(lane).is_some_and(|track| track.kind == TrackKind::Midi) {
+        return false;
+    }
+    let next = project.arrangement.clips.iter().filter(|c| c.lane == lane && c.start >= start)
+        .map(|c| c.start - start).min().unwrap_or(duration);
+    let len = duration.min(next);
+    if len == 0 {
+        return false;
+    }
+    let pi = project.patterns.len();
+    let clip = Clip::new(pi, lane, start, len, false);
+    if !project.arrangement.can_place(&clip, None) {
+        return false;
+    }
+    let n = project.patterns.iter().filter(|p| p.clip_only).count() + 1;
+    let steps = len.div_ceil(crate::sequencer::TICKS_PER_STEP);
+    let mut pattern = crate::sequencer::Pattern::new(&format!("MIDI clip {n}"), steps);
+    pattern.clip_only = true;
+    project.patterns.push(pattern);
+    project.arrangement.clips.push(clip);
     st.sel_clip = Some(project.arrangement.clips.len() - 1);
     st.sel_lane = lane;
     project.current_pattern = pi;
+    true
 }
 
 /// Copy a clip right after itself (a MIDI clip with its own notes, a pattern clip keeps pointing at its pattern).
@@ -1586,7 +1641,7 @@ fn track_headers(ui: &mut Ui, project: &mut Project, st: &mut ArrState, dc: &mut
     }
     if let Some(l) = render_req {
         // the render itself runs a frame later (see `render_overlay` in ui/mod.rs), after the "please wait" screen is up
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("render_job"), (l, 0u8)));
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("render_job"), Some(l)));
         ui.ctx().request_repaint();
     }
 }
@@ -1781,152 +1836,7 @@ fn timeline(ui: &mut Ui, project: &mut Project, st: &mut ArrState, shared: &Shar
             }
             let px_t = st.bar_w / TICKS_PER_BAR as f32;
             let r = Rect::from_min_size(pos2(gx + c.start as f32 * px_t, gy + y_of(c.lane)), vec2(c.len as f32 * px_t, lane_h())).shrink2(vec2(1.0, 3.0));
-            let muted = project.arrangement.muted(c.lane) || c.mute;
-            let a = if muted { if is_dark() { 0.10 } else { 0.22 } } else if is_dark() { 0.22 } else { 0.55 };
-            let title_col = if muted { DIM() } else { TEXT() };
-            let clip_line = |col: Color32| Stroke::new(1.0, col.linear_multiply(if muted { 0.35 } else { 0.62 }));
-            if c.audio {
-                let col = lane_col(c.lane);
-                p.rect_filled(r, small(), col.linear_multiply(a));
-                clip_header(&p, r, col, muted);
-                p.rect_stroke(r, small(), clip_line(col));
-                if st.is_sel(ci) {
-                    p.rect_stroke(r, small(), Stroke::new(2.0, TEAL()));
-                }
-                // fades (Ableton): a dark wedge at the clip edges, and small tags for the clip's settings
-                {
-                    let px_t = st.bar_w / TICKS_PER_BAR as f32;
-                    let (fi, fo) = (c.fade_in as f32 * px_t, c.fade_out as f32 * px_t);
-                    let body = Rect::from_min_max(pos2(r.left(), r.top() + 15.0), pos2(r.right(), r.bottom()));
-                    if fi > 2.0 {
-                        p.add(egui::Shape::convex_polygon(vec![body.left_top(), pos2(body.left() + fi.min(body.width()), body.top()), body.left_bottom()], Color32::from_black_alpha(110), Stroke::NONE));
-                    }
-                    if fo > 2.0 {
-                        p.add(egui::Shape::convex_polygon(vec![body.right_top(), pos2(body.right() - fo.min(body.width()), body.top()), body.right_bottom()], Color32::from_black_alpha(110), Stroke::NONE));
-                    }
-                    if body.width() > 28.0 {
-                        let hot = st.is_sel(ci);
-                        let col = if hot { TEAL() } else { Color32::from_white_alpha(170) };
-                        for hx in [body.left() + 10.0 + fi.min(body.width() / 2.0), body.right() - 10.0 - fo.min(body.width() / 2.0)] {
-                            p.circle_filled(pos2(hx, body.top()), 3.5, Color32::from_black_alpha(140));
-                            p.circle_stroke(pos2(hx, body.top()), 3.5, Stroke::new(1.2, col));
-                        }
-                    }
-                    let mut tags = String::new();
-                    if c.reverse {
-                        tags.push_str("REV ");
-                    }
-                    if c.pitch != 0 {
-                        tags.push_str(&format!("{:+}st ", c.pitch));
-                    }
-                    if c.mute {
-                        tags.push_str("MUTE");
-                    }
-                    if !tags.is_empty() {
-                        p.with_clip_rect(r).text(r.right_top() + vec2(-4.0, 1.0), Align2::RIGHT_TOP, tags.trim(), FontId::proportional(9.5), Color32::WHITE);
-                    }
-                }
-                if let Some(s) = project.audio_pool.get(c.pattern) {
-                    p.with_clip_rect(r).text(r.left_top() + vec2(5.0, 1.0), Align2::LEFT_TOP, &s.name, FontId::proportional(11.0), title_col);
-                    if let Some(d) = &s.data {
-                        // waveform preview: peak per 2px column over the part of the file that plays inside the clip
-                        let body = Rect::from_min_max(pos2(r.left(), r.top() + 15.0), pos2(r.right(), r.bottom() - 1.0));
-                        // the picture shows the sound as laid out: at the tempo the clip was stamped with
-                        let cbpm = if c.warp > 0.0 { c.warp } else { bpm };
-                        let secs_per_px = 60.0 / bpm * 4.0 / st.bar_w;
-                        let off_secs = c.offset as f32 / PPQ as f32 * 60.0 / cbpm;
-                        let mut x = body.left();
-                        while x < body.right() {
-                            let clip_secs = c.len as f32 / PPQ as f32 * 60.0 / bpm;
-                            let (ta, tb) = if c.reverse { (off_secs + clip_secs - (x - body.left() + 2.0) * secs_per_px, off_secs + clip_secs - (x - body.left()) * secs_per_px) } else { (off_secs + (x - body.left()) * secs_per_px, off_secs + (x - body.left() + 2.0) * secs_per_px) };
-                            let a0 = (ta.max(0.0) * d.rate as f32) as usize;
-                            let a1 = (tb.max(0.0) * d.rate as f32) as usize;
-                            if a0 >= d.mono.len() {
-                                break;
-                            }
-                            let a1 = a1.min(d.mono.len()).max(a0 + 1);
-                            let stride = ((a1 - a0) / 24).max(1);
-                            let mut pk = 0.0f32;
-                            let mut i = a0;
-                            while i < a1 {
-                                pk = pk.max(d.mono[i].abs());
-                                i += stride;
-                            }
-                            let h = pk.min(1.0) * body.height() * 0.5;
-                            p.line_segment([pos2(x, body.center().y - h), pos2(x, body.center().y + h)], Stroke::new(1.5, DARK().linear_multiply(0.85)));
-                            x += 2.0;
-                        }
-                    }
-                }
-                continue;
-            }
-            // a clip wears the colour of its own track (the same as the track card)
-            let col = lane_col(c.lane);
-            p.rect_filled(r, small(), col.linear_multiply(a));
-            clip_header(&p, r, col, muted);
-            // only selected clips get the accent ring; the clips of the pattern being edited get a thin white one
-            p.rect_stroke(r, small(), if st.is_sel(ci) { Stroke::new(2.0, TEAL()) } else if project.current_pattern == c.pattern { Stroke::new(1.0, Color32::WHITE.linear_multiply(0.55)) } else { clip_line(col) });
-            if let Some(pat) = project.patterns.get(c.pattern) {
-                p.with_clip_rect(r).text(r.left_top() + vec2(5.0, 1.0), Align2::LEFT_TOP, &pat.name, FontId::proportional(11.0), title_col);
-                let plen = pat.len_ticks() as f32;
-                let px_per_tick = st.bar_w / TICKS_PER_BAR as f32;
-                let body = Rect::from_min_max(pos2(r.left(), r.top() + 16.0), pos2(r.right(), r.bottom() - 2.0));
-                let (lo, hi) = pat.notes.iter().fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
-                let span = (hi.saturating_sub(lo)).max(7) as f32;
-                let total = c.len as f32 + c.offset as f32;
-                let mut rep = -((c.offset as f32) % plen);
-                while rep < total {
-                    for n in &pat.notes {
-                        let x0 = r.left() + (rep + n.start as f32) * px_per_tick;
-                        if x0 >= r.right() {
-                            continue;
-                        }
-                        let x1 = (x0 + (n.len as f32 * px_per_tick).max(1.5)).min(r.right());
-                        if x1 <= r.left() {
-                            continue;
-                        }
-                        let x0 = x0.max(r.left());
-                        let y = body.bottom() - (n.pitch.saturating_sub(lo)) as f32 / span * (body.height() - 3.0) - 2.0;
-                        p.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(1.5, DARK().linear_multiply(0.85)));
-                    }
-                    rep += plen;
-                }
-                // drum hits as small ticks along the bottom edge
-                for lane in 0..pat.drums.len() {
-                    let mut rep = -((c.offset as f32) % plen);
-                    while rep < total {
-                        for (s, step) in pat.drums[lane].iter().take(pat.length_steps as usize).enumerate() {
-                            if step.on {
-                                let x = r.left() + (rep + (s as u32 * (PPQ / 4)) as f32) * px_per_tick;
-                                if x < r.right() && x >= r.left() {
-                                    p.line_segment([pos2(x, r.bottom() - 3.0 - lane as f32), pos2(x + 2.0, r.bottom() - 3.0 - lane as f32)], Stroke::new(1.0, DARK().linear_multiply(0.5)));
-                                }
-                            }
-                        }
-                        rep += plen;
-                    }
-                }
-            }
-        }
-        // fades of MIDI clips (they fade the velocity of the notes): wedges and round handles, drawn on top of the notes
-        for (ci, c) in project.arrangement.clips.iter().enumerate().filter(|(_, c)| !c.audio && !hid.get(c.lane).copied().unwrap_or(false)) {
-            let pxt = st.bar_w / TICKS_PER_BAR as f32;
-            let r = Rect::from_min_size(pos2(gx + c.start as f32 * pxt, gy + y_of(c.lane)), vec2(c.len as f32 * pxt, lane_h())).shrink2(vec2(1.0, 3.0));
-            let (fi, fo) = (c.fade_in as f32 * pxt, c.fade_out as f32 * pxt);
-            let body = Rect::from_min_max(pos2(r.left(), r.top() + 15.0), pos2(r.right(), r.bottom()));
-            if fi > 2.0 {
-                p.add(egui::Shape::convex_polygon(vec![body.left_top(), pos2(body.left() + fi.min(body.width()), body.top()), body.left_bottom()], Color32::from_black_alpha(90), Stroke::NONE));
-            }
-            if fo > 2.0 {
-                p.add(egui::Shape::convex_polygon(vec![body.right_top(), pos2(body.right() - fo.min(body.width()), body.top()), body.right_bottom()], Color32::from_black_alpha(90), Stroke::NONE));
-            }
-            if body.width() > 28.0 {
-                let col = if st.is_sel(ci) { TEAL() } else { Color32::from_white_alpha(200) };
-                for hx in [body.left() + 10.0 + fi.min(body.width() / 2.0), body.right() - 10.0 - fo.min(body.width() / 2.0)] {
-                    p.circle_filled(pos2(hx, body.top()), 3.5, Color32::from_black_alpha(160));
-                    p.circle_stroke(pos2(hx, body.top()), 3.5, Stroke::new(1.2, col));
-                }
-            }
+            paint_clip(&p, r, project, c, st.is_sel(ci), st.bar_w);
         }
         // lane names ride on the lanes (the track list itself lives in the Patterns panel on the left)
         for l in 0..lanes {
@@ -1936,10 +1846,7 @@ fn timeline(ui: &mut Ui, project: &mut Project, st: &mut ArrState, shared: &Shar
             let t = &project.arrangement.tracks[l];
             let col = lane_col(l);
             let lx = ui.clip_rect().left().max(rect.left()) + 4.0;
-            let chip = Rect::from_min_size(pos2(lx, gy + y_of(l) + 4.0), vec2(8.0 + t.name.chars().count() as f32 * 7.0 + 8.0, 16.0));
-            p.rect_filled(chip, small(), BG().linear_multiply(0.85));
-            p.rect_filled(Rect::from_min_size(chip.min + vec2(3.0, 3.0), vec2(3.0, 10.0)), 1.0, col);
-            p.text(chip.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, &t.name, FontId::proportional(11.0), TEXT());
+            paint_track_label(&p, pos2(lx, gy + y_of(l) + 4.0), &t.name, col);
         }
         if playing && project.song_mode {
             // Launchpad: every hit lights its pad exactly when the sound happens (the notes inside a MIDI clip, the start of an audio clip)
@@ -2011,14 +1918,7 @@ fn timeline(ui: &mut Ui, project: &mut Project, st: &mut ArrState, shared: &Shar
         {
             // playback position: a vertical line running down through every track + a marker in the ruler
             let x = gx + pos as f32 / TICKS_PER_BAR as f32 * st.bar_w;
-            // a fading trail behind the playhead
-            for i in 0..if playing { 14 } else { 0 } {
-                let w = 3.0;
-                let a = (1.0 - i as f32 / 14.0).powi(2) * 0.16;
-                p.rect_filled(Rect::from_min_max(pos2(x - (i as f32 + 1.0) * w, gy), pos2(x - i as f32 * w, rect.bottom())), 0.0, CYAN().gamma_multiply(a));
-            }
-            p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(4.0, alpha_c(CYAN(), 0.12)));
-            p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.5, CYAN()));
+            paint_playhead_line(&p, rect, x, gy, playing, CYAN());
             p.add(egui::Shape::convex_polygon(vec![pos2(x - 7.0, rect.top()), pos2(x + 7.0, rect.top()), pos2(x, rect.top() + 11.0)], CYAN(), Stroke::NONE));
         }
 
@@ -2524,11 +2424,217 @@ fn timeline(ui: &mut Ui, project: &mut Project, st: &mut ArrState, shared: &Shar
     });
 }
 
+/// Compact track chip pinned to the left edge of either desktop Playlist.
+pub(super) fn paint_track_label(p: &egui::Painter, at: egui::Pos2, name: &str, col: Color32) {
+    let chip = Rect::from_min_size(at, vec2(8.0 + name.chars().count() as f32 * 7.0 + 8.0, 16.0));
+    p.rect_filled(chip, small(), BG().linear_multiply(0.85));
+    p.rect_filled(Rect::from_min_size(chip.min + vec2(3.0, 3.0), vec2(3.0, 10.0)), 1.0, col);
+    p.text(chip.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(11.0), TEXT());
+}
+
+/// Shared classic playhead line, halo and short playback trail.
+pub(super) fn paint_playhead_line(p: &egui::Painter, rect: Rect, x: f32, trail_top: f32, playing: bool, color: Color32) {
+    // a fading trail behind the playhead
+    for i in 0..if playing { 14 } else { 0 } {
+        let w = 3.0;
+        let a = (1.0 - i as f32 / 14.0).powi(2) * 0.16;
+        p.rect_filled(Rect::from_min_max(pos2(x - (i as f32 + 1.0) * w, trail_top), pos2(x - i as f32 * w, rect.bottom())), 0.0, color.gamma_multiply(a));
+    }
+    p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(4.0, alpha_c(color, 0.12)));
+    p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.5, color));
+}
+
+/// The classic PC clip renderer, shared with the desktop Album Playlist.
+/// Geometry and interaction stay with each workspace; clip contents are identical.
+pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip, selected: bool, bar_w: f32) {
+    if !r.intersects(p.clip_rect()) { return; }
+    let album = landscape_ocean();
+    let view_left = p.clip_rect().left();
+    let p = p.with_clip_rect(r.intersect(p.clip_rect()));
+    let bpm = project.bpm;
+    let muted = project.arrangement.muted(c.lane) || c.mute;
+    let a = if muted { if is_dark() { 0.10 } else { 0.22 } } else if is_dark() { 0.22 } else { 0.55 };
+    let title_col = if muted { DIM() } else { TEXT() };
+    // waveforms and notes
+    let mark = if !album { DARK().linear_multiply(0.85) } else if muted { LIGHT() } else { TEXT() };
+    let clip_line = |col: Color32| Stroke::new(1.0, col.linear_multiply(if muted { 0.35 } else { 0.62 }));
+    if c.audio {
+        let col = lane_col(c.lane);
+        p.rect_filled(r, small(), if album { album_clip_fill(col, muted) } else { col.linear_multiply(a) });
+        clip_header(&p, r, col, muted);
+        p.rect_stroke(r, small(), clip_line(col));
+        if selected {
+            p.rect_stroke(r, small(), Stroke::new(2.0, TEAL()));
+        }
+        // fades (Ableton): a dark wedge at the clip edges, and small tags for the clip's settings
+        {
+            let px_t = bar_w / TICKS_PER_BAR as f32;
+            let (fi, fo) = (c.fade_in as f32 * px_t, c.fade_out as f32 * px_t);
+            let body = Rect::from_min_max(pos2(r.left(), r.top() + 15.0), pos2(r.right(), r.bottom()));
+            if fi > 2.0 {
+                p.add(egui::Shape::convex_polygon(vec![body.left_top(), pos2(body.left() + fi.min(body.width()), body.top()), body.left_bottom()], Color32::from_black_alpha(110), Stroke::NONE));
+            }
+            if fo > 2.0 {
+                p.add(egui::Shape::convex_polygon(vec![body.right_top(), pos2(body.right() - fo.min(body.width()), body.top()), body.right_bottom()], Color32::from_black_alpha(110), Stroke::NONE));
+            }
+            // the album shows the fade handles only where they can be dragged: on the selected clip
+            if body.width() > 28.0 && (!album || selected) {
+                let hot = selected;
+                let col = if hot { TEAL() } else { Color32::from_white_alpha(170) };
+                for hx in [body.left() + 10.0 + fi.min(body.width() / 2.0), body.right() - 10.0 - fo.min(body.width() / 2.0)] {
+                    p.circle_filled(pos2(hx, body.top()), 3.5, Color32::from_black_alpha(140));
+                    p.circle_stroke(pos2(hx, body.top()), 3.5, Stroke::new(1.2, col));
+                }
+            }
+            let mut tags = String::new();
+            if c.reverse {
+                tags.push_str("REV ");
+            }
+            if c.pitch != 0 {
+                tags.push_str(&format!("{:+}st ", c.pitch));
+            }
+            if c.mute {
+                tags.push_str("MUTE");
+            }
+            if !tags.is_empty() {
+                p.with_clip_rect(r).text(r.right_top() + vec2(-4.0, 1.0), Align2::RIGHT_TOP, tags.trim(), FontId::proportional(9.5), if album && !muted { DARK_INK() } else if album { TEXT() } else { Color32::WHITE });
+            }
+        }
+        if let Some(s) = project.audio_pool.get(c.pattern) {
+            if album { album_clip_title(&p, r, view_left, project, c, &s.name, muted); }
+            else { p.with_clip_rect(r).text(r.left_top() + vec2(5.0, 1.0), Align2::LEFT_TOP, &s.name, FontId::proportional(11.0), title_col); }
+            if let Some(d) = &s.data {
+                // waveform preview: peak per 2px column over the part of the file that plays inside the clip
+                let body = Rect::from_min_max(pos2(r.left(), r.top() + 15.0), pos2(r.right(), r.bottom() - 1.0));
+                // the picture shows the sound as laid out: at the tempo the clip was stamped with
+                let cbpm = if c.warp > 0.0 { c.warp } else { bpm };
+                let secs_per_px = 60.0 / bpm * 4.0 / bar_w;
+                let off_secs = c.offset as f32 / PPQ as f32 * 60.0 / cbpm;
+                let mut x = body.left();
+                while x < body.right() {
+                    let clip_secs = c.len as f32 / PPQ as f32 * 60.0 / bpm;
+                    let (ta, tb) = if c.reverse { (off_secs + clip_secs - (x - body.left() + 2.0) * secs_per_px, off_secs + clip_secs - (x - body.left()) * secs_per_px) } else { (off_secs + (x - body.left()) * secs_per_px, off_secs + (x - body.left() + 2.0) * secs_per_px) };
+                    let a0 = (ta.max(0.0) * d.rate as f32) as usize;
+                    let a1 = (tb.max(0.0) * d.rate as f32) as usize;
+                    if a0 >= d.mono.len() {
+                        break;
+                    }
+                    let a1 = a1.min(d.mono.len()).max(a0 + 1);
+                    let stride = ((a1 - a0) / 24).max(1);
+                    let mut pk = 0.0f32;
+                    let mut i = a0;
+                    while i < a1 {
+                        pk = pk.max(d.mono[i].abs());
+                        i += stride;
+                    }
+                    let h = pk.min(1.0) * body.height() * 0.5;
+                    p.line_segment([pos2(x, body.center().y - h), pos2(x, body.center().y + h)], Stroke::new(1.5, mark));
+                    x += 2.0;
+                }
+            }
+        }
+        return;
+    }
+    // a clip wears the colour of its own track (the same as the track card)
+    let col = lane_col(c.lane);
+    p.rect_filled(r, small(), if album { album_clip_fill(col, muted) } else { col.linear_multiply(a) });
+    clip_header(&p, r, col, muted);
+    // only selected clips get the accent ring; the clips of the pattern being edited get a thin white one
+    p.rect_stroke(r, small(), if selected { Stroke::new(2.0, TEAL()) } else if project.current_pattern == c.pattern { Stroke::new(1.0, Color32::WHITE.linear_multiply(0.55)) } else { clip_line(col) });
+    if let Some(pat) = project.patterns.get(c.pattern) {
+        if album { album_clip_title(&p, r, view_left, project, c, &pat.name, muted); }
+        else { p.with_clip_rect(r).text(r.left_top() + vec2(5.0, 1.0), Align2::LEFT_TOP, &pat.name, FontId::proportional(11.0), title_col); }
+        let plen = pat.len_ticks().max(1) as f32;
+        let px_per_tick = bar_w / TICKS_PER_BAR as f32;
+        let body = Rect::from_min_max(pos2(r.left(), r.top() + 16.0), pos2(r.right(), r.bottom() - 2.0));
+        let (lo, hi) = pat.notes.iter().fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
+        let span = (hi.saturating_sub(lo)).max(7) as f32;
+        let total = c.len as f32 + c.offset as f32;
+        let mut rep = -((c.offset as f32) % plen);
+        while rep < total {
+            for n in &pat.notes {
+                let x0 = r.left() + (rep + n.start as f32) * px_per_tick;
+                if x0 >= r.right() {
+                    continue;
+                }
+                let x1 = (x0 + (n.len as f32 * px_per_tick).max(1.5)).min(r.right());
+                if x1 <= r.left() {
+                    continue;
+                }
+                let x0 = x0.max(r.left());
+                let y = body.bottom() - (n.pitch.saturating_sub(lo)) as f32 / span * (body.height() - 3.0) - 2.0;
+                p.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(if album { 2.5 } else { 1.5 }, mark));
+            }
+            rep += plen;
+        }
+        // drum hits as small ticks along the bottom edge
+        for lane in 0..pat.drums.len() {
+            let mut rep = -((c.offset as f32) % plen);
+            while rep < total {
+                for (s, step) in pat.drums[lane].iter().take(pat.length_steps as usize).enumerate() {
+                    if step.on {
+                        let x = r.left() + (rep + (s as u32 * (PPQ / 4)) as f32) * px_per_tick;
+                        if x < r.right() && x >= r.left() {
+                            p.line_segment([pos2(x, r.bottom() - 3.0 - lane as f32), pos2(x + 2.0, r.bottom() - 3.0 - lane as f32)], Stroke::new(1.0, DARK().linear_multiply(0.5)));
+                        }
+                    }
+                }
+                rep += plen;
+            }
+        }
+    }
+    let pxt = bar_w / TICKS_PER_BAR as f32;
+    let (fi, fo) = (c.fade_in as f32 * pxt, c.fade_out as f32 * pxt);
+    let body = Rect::from_min_max(pos2(r.left(), r.top() + 15.0), pos2(r.right(), r.bottom()));
+    if fi > 2.0 {
+        p.add(egui::Shape::convex_polygon(vec![body.left_top(), pos2(body.left() + fi.min(body.width()), body.top()), body.left_bottom()], Color32::from_black_alpha(90), Stroke::NONE));
+    }
+    if fo > 2.0 {
+        p.add(egui::Shape::convex_polygon(vec![body.right_top(), pos2(body.right() - fo.min(body.width()), body.top()), body.right_bottom()], Color32::from_black_alpha(90), Stroke::NONE));
+    }
+    if body.width() > 28.0 && (!album || selected) {
+        let col = if selected { TEAL() } else { Color32::from_white_alpha(200) };
+        for hx in [body.left() + 10.0 + fi.min(body.width() / 2.0), body.right() - 10.0 - fo.min(body.width() / 2.0)] {
+            p.circle_filled(pos2(hx, body.top()), 3.5, Color32::from_black_alpha(160));
+            p.circle_stroke(pos2(hx, body.top()), 3.5, Stroke::new(1.2, col));
+        }
+    }
+}
+
+/// Clip name of the album Playlist: after the track label at the left edge, dark on the coloured bar, shortened with "…".
+/// A clip with no room for a readable piece of its name shows none.
+fn album_clip_title(p: &egui::Painter, r: Rect, view_left: f32, project: &Project, c: &Clip, name: &str, muted: bool) {
+    let font = FontId::proportional(11.0);
+    let label = project.arrangement.tracks.get(c.lane).map_or(0.0, |track|
+        p.layout_no_wrap(track.name.clone(), font.clone(), TEXT()).size().x + 14.0);
+    // the track label covers the first clip of the row; while scrolled, the name stays in the visible part
+    let left = (r.left() + 5.0).max(view_left + 2.0 + label + 5.0);
+    // the clip's own marks (REV, pitch, MUTE) keep the right end
+    let marks = if !c.audio { 0.0 } else {
+        (if c.reverse { 24.0 } else { 0.0 }) + (if c.pitch != 0 { 28.0 } else { 0.0 }) + (if c.mute { 30.0 } else { 0.0 })
+    };
+    let room = r.right() - 4.0 - marks - left;
+    if room < 12.0 { return; }
+    let color = if muted { TEXT() } else { DARK_INK() };
+    let mut text = p.layout_no_wrap(name.to_owned(), font.clone(), color);
+    if text.size().x > room {
+        if room < 40.0 { return; }
+        let mut job = egui::text::LayoutJob::single_section(name.to_owned(), egui::TextFormat::simple(font, color));
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+        text = p.layout_job(job);
+    }
+    p.galley(pos2(left, r.top() + 7.0 - text.size().y * 0.5), text, color);
+}
+
+/// Body of an album clip: solid, so the track's colour stays clean over the dark grid. A muted one is clearly darker.
+fn album_clip_fill(col: Color32, muted: bool) -> Color32 { tint(BG(), col, if muted { 0.20 } else { 0.46 }) }
+
 /// Coloured clip title bar: a flat soft fill whose top corners follow the clip's rounding.
 fn clip_header(p: &egui::Painter, r: Rect, col: Color32, muted: bool) {
     let hdr = Rect::from_min_size(r.min, vec2(r.width(), 14.0));
     let top = egui::Rounding { nw: small(), ne: small(), sw: 0.0, se: 0.0 };
-    p.rect_filled(hdr, top, col.linear_multiply(if muted { 0.20 } else { 0.55 }));
+    let fill = if landscape_ocean() { tint(BG(), col, if muted { 0.38 } else { 0.95 }) } else { col.linear_multiply(if muted { 0.20 } else { 0.55 }) };
+    p.rect_filled(hdr, top, fill);
 }
 
 /// Quiet dashed outline with rounded-looking corners (dashes stop one radius before each corner).
@@ -2558,7 +2664,7 @@ fn dashed_rect(p: &egui::Painter, r: Rect, vis: Rect, radius: f32, stroke: Strok
 }
 
 /// Put a browser item on the timeline; creates a new track when the hovered one does not fit.
-fn drop_item(project: &mut Project, lib: &mut Library, item: &DragItem, lane: usize, start: u32, bpm: f32) -> Option<usize> {
+pub(super) fn drop_item(project: &mut Project, lib: &mut Library, item: &DragItem, lane: usize, start: u32, bpm: f32) -> Option<usize> {
     let name = item.label(project);
     match item {
         DragItem::Pattern(i) if *i < project.patterns.len() => {
@@ -2573,6 +2679,7 @@ fn drop_item(project: &mut Project, lib: &mut Library, item: &DragItem, lane: us
         DragItem::Instrument(t) => {
             let lane = resolve_lane(project, lane, TrackKind::Midi, &name)?;
             project.arrangement.tracks[lane].instrument = Some(*t);
+            project.arrangement.tracks[lane].blank = false;
             Some(lane)
         }
         DragItem::Sample(path) => {
@@ -2640,25 +2747,37 @@ fn audio_lane_to_midi(project: &mut Project, lane: usize) -> Option<usize> {
 }
 
 fn place_audio(project: &mut Project, lib: &mut Library, path: &std::path::Path, lane: usize, start: u32, bpm: f32) {
-    match lib.get(path) {
-        Ok(data) => {
-            let secs = data.mono.len() as f32 / data.rate as f32;
-            let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            let idx = project.pool_index(&name, &path.to_string_lossy(), data);
-            let mut c = Clip::new(idx, lane, start, audio_ticks(secs, bpm), true);
-            // not enough room before the next clip: the new one is cut short to fit (like a MIDI clip), it was silently dropped before
-            if let Some(next) = project.arrangement.clips.iter().filter(|o| o.lane == lane && o.start >= c.start).map(|o| o.start).min() {
-                c.len = c.len.min(next.saturating_sub(c.start));
-            }
-            if c.len >= 6 && project.arrangement.can_place(&c, None) {
-                project.arrangement.clips.push(c);
-                project.song_mode = true;
-            } else {
-                lib.message = "No room for the sound here: it would overlap another clip".into();
-            }
+    let data = match lib.get(path) {
+        Ok(data) => data,
+        Err(error) => {
+            lib.message = format!("Load failed: {error}");
+            return;
         }
-        Err(e) => lib.message = format!("Load failed: {e}"),
+    };
+    let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let sample = project.pool_index(&name, &path.to_string_lossy(), data);
+    match place_audio_from_pool(project, sample, lane, start, bpm) {
+        Ok(_) => project.arrangement.tracks[lane].audio_brush = Some(sample),
+        Err(error) => lib.message = error.into(),
     }
+}
+
+pub(super) fn place_audio_from_pool(project: &mut Project, sample: usize, lane: usize, start: u32, bpm: f32) -> Result<usize, &'static str> {
+    let data = project.audio_pool.get(sample).and_then(|sample| sample.data.as_ref())
+        .ok_or("This sample could not be loaded.")?;
+    let secs = data.mono.len() as f32 / data.rate as f32;
+    let mut clip = Clip::new(sample, lane, start, audio_ticks(secs, bpm), true);
+    if let Some(next) = project.arrangement.clips.iter()
+        .filter(|other| other.lane == lane && other.start >= start).map(|other| other.start).min()
+    {
+        clip.len = clip.len.min(next - start);
+    }
+    if clip.len < 6 || !project.arrangement.can_place(&clip, None) {
+        return Err("No room for the sound here: it would overlap another clip");
+    }
+    project.arrangement.clips.push(clip);
+    project.song_mode = true;
+    Ok(project.arrangement.clips.len() - 1)
 }
 
 fn alpha_c(c: Color32, a: f32) -> Color32 {

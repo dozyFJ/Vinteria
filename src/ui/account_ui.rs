@@ -1,10 +1,10 @@
 //! Account panel: a left panel of its own (apart from the Browser) with the Google profile and the local storage of projects.
 use super::{theme::*, VinteriaApp};
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
+use crate::rfd;
 use crate::google_auth as g;
 use egui::{pos2, vec2, Align2, FontId, RichText, Sense, Stroke};
 use std::path::PathBuf;
-#[cfg(target_os = "android")]
-use crate::rfd;
 
 fn size_text(b: u64) -> String {
     if b >= 1 << 20 { format!("{:.1} MB", b as f64 / (1u64 << 20) as f64) } else { format!("{} KB", (b / 1024).max(1)) }
@@ -94,7 +94,7 @@ impl VinteriaApp {
                         ui.horizontal_wrapped(|ui| {
                             if ui.button("Open folder").clicked() { let _ = std::process::Command::new("explorer").arg(&dir).spawn(); }
                             if ui.button("Change...").on_hover_text("Pick another folder for the projects (e.g. a cloud drive folder)").clicked() {
-                                if let Some(d) = rfd::FileDialog::new().set_title("Folder for Vinteria Daw projects").pick_folder() {
+                                if let Some(d) = rfd::FileDialog::new().set_title("Folder for Winteria DAW projects").pick_folder() {
                                     set_folder = Some(Some(d));
                                 }
                             }

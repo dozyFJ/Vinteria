@@ -151,48 +151,295 @@ pub fn render_track_to_audio(project: &mut Project, lane: usize) -> Result<Optio
 }
 
 pub fn render_track_to_audio_in(project: &mut Project, lane: usize, dir: &Path) -> Result<Option<usize>, String> {
-    let Some(src) = project.arrangement.tracks.get(lane).cloned() else { return Ok(None) };
-    let clips: Vec<Clip> = project.arrangement.clips.iter().filter(|c| c.lane == lane).copied().collect();
-    if clips.is_empty() {
-        return Ok(None);
-    }
-    let first = clips.iter().map(|c| c.start).min().unwrap_or(0);
-    let end_tick = clips.iter().map(|c| c.end_tick()).max().unwrap_or(0);
-    let bars = ((end_tick + TICKS_PER_BAR - 1) / TICKS_PER_BAR).max(1);
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let settings = ExportSettings { sample_rate: 48000, depth: BitDepth::Pcm16, bars, tail_secs: 1.5 };
-    // the same project with only this track playing; the master chain is left out (the new audio track goes through it later)
+    render_to_audio_in(project, Some(lane), dir)
+}
+
+pub fn render_mix_to_audio(project: &mut Project) -> Result<Option<usize>, String> {
+    render_to_audio_in(project, None, Path::new("bounces"))
+}
+
+fn render_to_audio_in(project: &mut Project, lane: Option<usize>, dir: &Path) -> Result<Option<usize>, String> {
+    let name = match lane {
+        Some(lane) => match project.arrangement.tracks.get(lane) {
+            Some(track) => track.name.clone(),
+            None => return Ok(None),
+        },
+        None => "Playlist mix".to_owned(),
+    };
     let mut q = project.clone();
     q.song_mode = true;
     q.metronome = false;
     q.loop_on = false;
-    q.arrangement.clips.retain(|c| c.lane == lane);
+    if let Some(lane) = lane {
+        q.arrangement.clips.retain(|clip| clip.lane == lane);
+        for track in &mut q.arrangement.tracks {
+            track.solo = false;
+        }
+        q.arrangement.tracks[lane].mute = false;
+    }
+    if q.arrangement.clips.is_empty() {
+        return Ok(None);
+    }
+    q.arrangement.clips.retain(|clip| !clip.mute && (lane.is_some() || !project.arrangement.muted(clip.lane)));
+    if q.arrangement.clips.is_empty() {
+        return Ok(None);
+    }
+    let bars = export::default_bars(&q).max(1);
+    let settings = ExportSettings { sample_rate: 48000, depth: BitDepth::Pcm16, bars, tail_secs: 1.5 };
+    // The imported track runs through the project's master chain on playback.
     q.master_fx = crate::project::MasterFx::default();
     q.master_volume = 1.0;
+    q.master_chain.clear();
+    q.master_auto.clear();
     let data = export::render(&q, &settings);
     if data.iter().fold(0.0f32, |m, v| m.max(v.abs())) < 1e-4 {
         return Ok(None);
     }
+    let new_lane = store_render(project, dir, &name, &data, &settings, 0, None)?;
+    if let Some(lane) = lane {
+        project.arrangement.tracks[lane].mute = true;
+        if project.arrangement.tracks[lane].solo {
+            project.arrangement.tracks[lane].solo = false;
+            project.arrangement.tracks[new_lane].solo = true;
+        }
+    } else {
+        project.arrangement.tracks[new_lane].rendered_mix = true;
+        for track in &mut project.arrangement.tracks[..new_lane] {
+            track.mute = true;
+            track.solo = false;
+        }
+    }
+    project.song_mode = true;
+    Ok(Some(new_lane))
+}
+
+/// A new file for a rendered sound: existing ones are never overwritten.
+fn reserve_wav(project: &Project, dir: &Path, name: &str, suffix: &str) -> Result<(PathBuf, std::fs::File), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let clean = |s: &str| -> String { s.chars().map(|ch| if ch.is_alphanumeric() { ch } else { '_' }).collect() };
-    let file: PathBuf = dir.join(format!("{}_{}_render.wav", clean(&project.name), clean(&src.name)));
-    export::write_wav(&file, &data, &settings)?;
+    let base = format!("{}_{}_{suffix}", clean(&project.name), clean(name));
+    (1_u32..).find_map(|take| {
+        let name = if take == 1 { base.clone() } else { format!("{base}_{take}") };
+        let path = dir.join(format!("{name}.wav"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(writer) => Some(Ok((path, writer))),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+            Err(error) => Some(Err(format!("{}: {error}", path.display()))),
+        }
+    }).ok_or("Could not reserve a render file")?
+}
+
+/// The audio clips `indices` become one kit on a new MIDI track: every different sound gets its own key from C2 (36) up, and
+/// every clip becomes a note in its place, with its level, pitch, direction and fades. The audio clips are muted, not removed.
+/// Returns the new track and the number of notes.
+pub fn audio_clips_to_midi(project: &mut Project, indices: &[usize]) -> Result<(usize, usize), String> {
+    audio_clips_to_midi_in(project, indices, Path::new("bounces"))
+}
+
+pub fn audio_clips_to_midi_in(project: &mut Project, indices: &[usize], dir: &Path) -> Result<(usize, usize), String> {
+    use crate::instruments::sampler::{SamplerParams, MAX_SLICES};
+    use crate::mixer::{CH_AUDIO, CH_BASS};
+    const RATE: u32 = 48000;
+    const ROOT: u8 = 36;
+    if project.arrangement.tracks.len() >= crate::session::MAX_LANES {
+        return Err("Слишком много дорожек: новую добавить некуда".into());
+    }
+    let mut picked: Vec<(usize, Clip)> = Vec::new();
+    for &index in indices {
+        let Some(clip) = project.arrangement.clips.get(index).copied().filter(|clip| clip.audio && !clip.mute) else { continue };
+        let Some(track) = project.arrangement.tracks.get(clip.lane) else { continue };
+        if track.playlist_locked {
+            return Err("Сначала разблокируй выбранные дорожки".into());
+        }
+        if project.audio_pool.get(clip.pattern).is_some_and(|sound| sound.data.is_some()) {
+            picked.push((index, clip));
+        }
+    }
+    picked.sort_by_key(|(_, clip)| (clip.start, clip.lane));
+    if picked.is_empty() {
+        return Err("Выдели аудиоклипы, которые звучат".into());
+    }
+    let bpm = project.bpm.max(20.0) as f64;
+    let seconds = |ticks: u32, bpm: f64| ticks as f64 / PPQ as f64 * 60.0 / bpm;
+
+    // one key per sound as it is heard: the same file pitched or reversed differently is another sound
+    let shift = |project: &Project, clip: &Clip| project.arrangement.tracks[clip.lane].transpose + clip.pitch as i32;
+    let mut keys: Vec<(Clip, i32)> = Vec::new();
+    let mut key_of = Vec::new();
+    for (_, clip) in &picked {
+        let semis = shift(project, clip);
+        let same = |(other, other_semis): &(Clip, i32)| {
+            let whole = clip.reverse || clip.fade_out > 0; // these sound different when the length differs
+            other.pattern == clip.pattern && *other_semis == semis && other.offset == clip.offset && other.reverse == clip.reverse
+                && other.fade_in == clip.fade_in && other.fade_out == clip.fade_out
+                && (clip.offset == 0 || other.warp == clip.warp) && (!whole || other.len == clip.len)
+        };
+        let key = match keys.iter().position(same) {
+            Some(key) => key,
+            None => { keys.push((*clip, semis)); keys.len() - 1 }
+        };
+        keys[key].0.len = keys[key].0.len.max(clip.len);
+        key_of.push(key);
+    }
+    if keys.len() > MAX_SLICES {
+        return Err(format!("Слишком много разных звуков: {}, можно до {MAX_SLICES}", keys.len()));
+    }
+    let mut mono: Vec<f32> = Vec::new();
+    let mut slices = Vec::new();
+    for (clip, semis) in &keys {
+        slices.push(mono.len() as u32);
+        let Some(data) = project.audio_pool[clip.pattern].data.as_deref() else { continue };
+        let length = seconds(clip.len, bpm);
+        let offset = seconds(clip.offset, if clip.warp > 0.0 { clip.warp as f64 } else { bpm }) * data.rate as f64;
+        let last = (data.mono.len() as f64 - 2.0).max(0.0);
+        let start = if clip.reverse { (offset + length * data.rate as f64).min(last).max(offset) } else { offset };
+        let step = data.rate as f64 / RATE as f64 * 2f64.powf(*semis as f64 / 12.0) * if clip.reverse { -1.0 } else { 1.0 };
+        let (fade_in, fade_out) = (seconds(clip.fade_in, bpm), seconds(clip.fade_out, bpm));
+        for frame in 0..(length * RATE as f64) as usize {
+            let at = start + step * frame as f64;
+            if at < offset || at < 0.0 || at > last { break; }
+            let time = frame as f64 / RATE as f64;
+            let mut gain = 1.0f64;
+            if fade_in > 0.0 { gain = gain.min(time / fade_in); }
+            if fade_out > 0.0 { gain = gain.min(((length - time) / fade_out).clamp(0.0, 1.0)); }
+            mono.push(crate::audio_engine::dsp::hermite(&data.mono, at as usize, at.fract() as f32) * gain as f32);
+        }
+        mono.extend([0.0; 64]);
+        if mono.len() > RATE as usize * 58 {
+            return Err("Звуки слишком длинные: вместе должно быть меньше минуты".into());
+        }
+    }
+
+    // the sampler has its own mixer channel: take its level out, so the kit is as loud as the clips were
+    let level = |clip: &Clip| {
+        let track = &project.arrangement.tracks[clip.lane];
+        let channel = if track.rendered_mix && track.output.is_none() { 1.0 } else { project.channels[CH_AUDIO].volume };
+        clip.gain * track.volume * channel / project.channels[CH_BASS].volume.max(0.05)
+    };
+    let loudest = picked.iter().map(|(_, clip)| level(clip)).fold(0.0f32, f32::max).max(0.001);
+    let output = project.arrangement.tracks[picked[0].1.lane].output;
+    let output = output.filter(|_| picked.iter().all(|(_, clip)| project.arrangement.tracks[clip.lane].output == output));
+    let velocities: Vec<u8> = picked.iter().map(|(_, clip)| (level(clip) / loudest * 100.0).round().clamp(1.0, 100.0) as u8).collect();
+
+    let (file, writer) = reserve_wav(project, dir, "kit", "midi")?;
+    let spec = hound::WavSpec { channels: 1, sample_rate: RATE, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+    let written = (|| {
+        let mut wav = hound::WavWriter::new(std::io::BufWriter::new(writer), spec)?;
+        for value in &mono { wav.write_sample(*value)?; }
+        wav.finalize()
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&file);
+        return Err(format!("Не получилось записать звук: {error}"));
+    }
+
+    project.arrangement.add_track(TrackKind::Midi);
+    let lane = project.arrangement.tracks.len() - 1;
+    let solo = project.arrangement.tracks.iter().any(|track| track.solo);
+    let name = format!("Набор {}", project.arrangement.tracks.iter().filter(|track| track.sampler.poly).count() + 1);
+    {
+        let track = &mut project.arrangement.tracks[lane];
+        track.name.clone_from(&name);
+        track.instrument = Some(Track::Sampler);
+        track.blank = false;
+        track.output = output;
+        track.solo = solo;
+        track.sampler = SamplerParams {
+            sample: Some(crate::project::SampleRef { name: name.clone(), path: file.to_string_lossy().to_string(),
+                data: Some(Arc::new(SampleData { rate: RATE, mono })) }),
+            root: ROOT, volume: loudest * 1.27, release: 0.006, slice_mode: true, slices, poly: true,
+        };
+    }
+    // one clip holds up to 16 bars; a longer selection continues in the next clip of the same track
+    let most = MAX_STEPS as u32 * TICKS_PER_STEP;
+    let mut next = 0;
+    while next < picked.len() {
+        let base = picked[next].1.start / TICKS_PER_BAR * TICKS_PER_BAR;
+        let count = picked[next..].iter().take_while(|(_, clip)| clip.start < base + most).count();
+        let end = picked[next..next + count].iter().map(|(_, clip)| clip.end_tick() - base).max().unwrap_or(TICKS_PER_BAR);
+        let len = end.div_ceil(TICKS_PER_BAR).max(1).saturating_mul(TICKS_PER_BAR).min(most);
+        let mut pattern = Pattern::new(&name, len / TICKS_PER_STEP);
+        pattern.clip_only = true;
+        for at in next..next + count {
+            let clip = &picked[at].1;
+            let start = clip.start - base;
+            pattern.notes.push(crate::piano_roll::Note { start, len: clip.len.min(len - start).max(1), pitch: ROOT + key_of[at] as u8,
+                vel: velocities[at], track: Track::Sampler, slide: false, chance: 100, pan: 0, mute: false });
+        }
+        project.patterns.push(pattern);
+        project.arrangement.clips.push(Clip::new(project.patterns.len() - 1, lane, base, len, false));
+        next += count;
+    }
+    for (index, _) in &picked {
+        project.arrangement.clips[*index].mute = true;
+    }
+    project.song_mode = true;
+    Ok((lane, picked.len()))
+}
+
+fn store_render(project: &mut Project, dir: &Path, name: &str, data: &[f32], settings: &ExportSettings,
+    start: u32, duration: Option<u32>) -> Result<usize, String>
+{
+    let (file, writer) = reserve_wav(project, dir, name, "render")?;
+    if let Err(error) = export::write_wav_to(std::io::BufWriter::new(writer), data, settings) {
+        let _ = std::fs::remove_file(&file);
+        return Err(error);
+    }
     let mono: Vec<f32> = data.chunks(2).map(|f| (f[0] + f.get(1).copied().unwrap_or(f[0])) * 0.5).collect();
     let secs = mono.len() as f32 / settings.sample_rate as f32;
-    let idx = project.pool_index(&format!("{} (render)", src.name), &file.to_string_lossy(), Arc::new(SampleData { rate: settings.sample_rate, mono }));
+    let idx = project.pool_index(&format!("{name} (render)"), &file.to_string_lossy(), Arc::new(SampleData { rate: settings.sample_rate, mono }));
     project.arrangement.add_track(TrackKind::Audio);
     let new_lane = project.arrangement.tracks.len() - 1;
-    project.arrangement.tracks[new_lane].name = format!("{} (render)", src.name);
-    // the render starts at the beginning of the song, so the clip does too
-    let len = ((secs * project.bpm / 60.0 * PPQ as f32).floor() as u32).max(24);
-    let _ = first;
-    project.arrangement.clips.push(Clip::new(idx, new_lane, 0, len, true));
-    project.arrangement.tracks[lane].mute = true;
-    Ok(Some(new_lane))
+    project.arrangement.tracks[new_lane].name = format!("{name} (render)");
+    let len = duration.unwrap_or_else(|| ((secs * project.bpm / 60.0 * PPQ as f32).floor() as u32).max(24));
+    project.arrangement.clips.push(Clip::new(idx, new_lane, start, len, true));
+    project.arrangement.tracks[new_lane].audio_brush = Some(idx);
+    Ok(new_lane)
+}
+
+pub fn render_selection_to_audio(project: &mut Project, indices: &[usize]) -> Result<Option<usize>, String> {
+    let clips = &project.arrangement.clips;
+    let mut audible = Vec::new();
+    for &index in indices {
+        let Some(clip) = clips.get(index) else { continue; };
+        let Some(track) = project.arrangement.tracks.get(clip.lane) else { continue; };
+        if track.playlist_locked {
+            return Err("Unlock the selected tracks before rendering.".into());
+        }
+        if !clip.mute && (if clip.audio { !project.arrangement.muted(clip.lane) }
+            else { !project.arrangement.silent(clip.lane) })
+        {
+            audible.push(index);
+        }
+    }
+    let Some(start) = audible.iter().map(|&index| clips[index].start).min() else { return Ok(None); };
+    let end = audible.iter().map(|&index| clips[index].end_tick()).max().unwrap_or(start);
+    let mut source = project.clone();
+    source.arrangement.clips = audible.iter().map(|&index| clips[index]).collect();
+    source.master_fx = crate::project::MasterFx::default();
+    source.master_volume = 1.0;
+    source.master_chain.clear();
+    source.master_auto.clear();
+    let settings = ExportSettings { sample_rate: 48000, depth: BitDepth::Pcm16, bars: 1, tail_secs: 0.0 };
+    let data = export::render_range(&source, &settings, start, end)?;
+    if data.iter().all(|value| value.abs() < 1e-4) {
+        return Ok(None);
+    }
+    let lane = store_render(project, Path::new("bounces"), "Rendered selection", &data, &settings, start, Some(end - start))?;
+    let solo = project.arrangement.tracks.iter().any(|track| track.solo);
+    let rendered = &mut project.arrangement.tracks[lane];
+    rendered.rendered_mix = true;
+    rendered.solo = solo;
+    for index in audible {
+        project.arrangement.clips[index].mute = true;
+    }
+    project.song_mode = true;
+    Ok(Some(lane))
 }
 
 /// A fresh Beat track for a pattern: first in the list, plays whatever the pattern holds (drums and per-note instruments).
 pub fn beat_track(name: &str) -> ArrTrack {
-    ArrTrack { name: name.to_string(), kind: TrackKind::Midi, mute: false, instrument: None, output: None, transpose: 0, blank: false, sampler: Default::default(), snd: Default::default(), auto_vol: Vec::new(), sidechain_src: false, solo: false, arm: false, input: 0, volume: 1.0, group: 0 }
+    ArrTrack { name: name.to_string(), kind: TrackKind::Midi, mute: false, instrument: None, output: None, transpose: 0, blank: false, sampler: Default::default(), snd: Default::default(), auto_vol: Vec::new(), sidechain_src: false, audio_brush: None, rendered_mix: false, solo: false, arm: false, input: 0, volume: 1.0, group: 0, playlist_locked: false, fx_automation: Vec::new() }
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! VINTERIA design system, in the style of the AOS launcher.
+//! Winteria design system, in the style of the AOS launcher.
 //!
 //! One look in two modes (AOS Night / AOS Day): cool graphite surfaces, a bright cyan accent,
 //! big rounded pill controls, Segoe UI throughout. Everything in the UI reads its colours / radii from here, so a change in
@@ -21,10 +21,39 @@ static ACCENT: AtomicU8 = AtomicU8::new(0);
 static AUTO: AtomicBool = AtomicBool::new(false);
 /// 0 = the default AOS Night / AOS Day look, n = AOS_THEMES[n - 1]
 static THEME: AtomicU8 = AtomicU8::new(0);
+static LANDSCAPE_OCEAN: AtomicBool = AtomicBool::new(false);
+/// the light look of the PC album workspace
+static OCEAN_LIGHT: AtomicBool = AtomicBool::new(false);
+
+pub fn ocean_light() -> bool { landscape_ocean() && OCEAN_LIGHT.load(Ordering::Relaxed) }
+pub fn set_ocean_light(on: bool) {
+    OCEAN_LIGHT.store(on, Ordering::Relaxed);
+    save_prefs();
+}
+/// A colour of the album workspace: (dark, light) ocean.
+fn ocean(dark: u32, light: u32) -> Color32 { rgb(if ocean_light() { light } else { dark }) }
+/// Window title bar of the album workspace: fill, text, edge.
+pub fn title_bar() -> (u32, u32, u32) { if ocean_light() { (0xB9CDD9, 0x061722, 0x7495A8) } else { (0x111F2C, 0xF0F7FB, 0x33526A) } }
+/// Text and marks on the accent colour.
+pub fn ON_ACCENT() -> Color32 { if ocean_light() { Color32::WHITE } else { INSET() } }
+/// Dark ink for bright fills (clip headers, amber and red buttons) in both looks.
+pub fn DARK_INK() -> Color32 { rgb(0x08131D) }
+/// Warning and success text, readable on the light look too.
+pub fn WARN() -> Color32 { if ocean_light() { rgb(0x7A4500) } else { AMBER } }
+pub fn GOOD() -> Color32 { if ocean_light() { rgb(0x05563A) } else { GREEN } }
+/// Glow of hovered and selected clips.
+pub fn GLOW() -> Color32 { if ocean_light() { TEAL() } else { Color32::WHITE } }
+
+pub fn landscape_ocean() -> bool { LANDSCAPE_OCEAN.load(Ordering::Relaxed) }
+pub fn set_landscape_ocean(on: bool) {
+    LANDSCAPE_OCEAN.store(on, Ordering::Relaxed);
+    set_mobile_accent(None);
+}
 
 pub const ACCENTS: [&str; 6] = ["Cyan", "Mint", "Violet", "Blue", "Pink", "Orange"];
 
 pub fn is_dark() -> bool {
+    if landscape_ocean() { return !OCEAN_LIGHT.load(Ordering::Relaxed); }
     DARK_MODE.load(Ordering::Relaxed)
 }
 pub fn set_dark(on: bool) {
@@ -47,6 +76,7 @@ pub fn set_theme(n: u8) {
     save_prefs();
 }
 fn aos() -> Option<&'static AosTheme> {
+    if landscape_ocean() { return AOS_THEMES.iter().find(|t| t.id == "ocean"); }
     AOS_THEMES.get((theme_index() as usize).wrapping_sub(1))
 }
 /// follow the time of day: dark from 19:00 to 07:00
@@ -82,7 +112,7 @@ pub fn theme_name() -> &'static str {
 }
 
 pub fn save_prefs() {
-    let _ = std::fs::write("theme.txt", format!("v3,{},{},{},{},{}", is_dark() as u8, accent(), auto() as u8, ui_scale(), theme_index()));
+    let _ = std::fs::write("theme.txt", format!("v3,{},{},{},{},{},{}", DARK_MODE.load(Ordering::Relaxed) as u8, accent(), auto() as u8, ui_scale(), theme_index(), OCEAN_LIGHT.load(Ordering::Relaxed) as u8));
 }
 
 pub fn load_prefs() {
@@ -98,6 +128,7 @@ pub fn load_prefs() {
             if ver == Some("v3") && v.len() >= 5 && (v[4] as usize) <= AOS_THEMES.len() {
                 THEME.store(v[4], Ordering::Relaxed);
             }
+            if ver == Some("v3") && v.len() >= 6 { OCEAN_LIGHT.store(v[5] == 1, Ordering::Relaxed); }
             if v.len() >= 3 {
                 DARK_MODE.store(v[0] == 1, Ordering::Relaxed);
                 ACCENT.store(v[1].min(ACCENTS.len() as u8 - 1), Ordering::Relaxed);
@@ -172,6 +203,14 @@ fn pk(light: u32, dark: u32) -> Color32 {
     rgb(if is_dark() { dark } else { light })
 }
 
+fn mobile_day() -> bool {
+    cfg!(target_os = "android") && !is_dark()
+}
+
+fn surface(mobile: u32, light: u32, dark: u32) -> Color32 {
+    if mobile_day() { rgb(mobile) } else { pk(light, dark) }
+}
+
 /// Base surface colour of the chosen AOS theme in the current mode (night scene when dark, day scene when light).
 fn aos_base() -> Option<Color32> {
     let t = aos()?;
@@ -184,35 +223,54 @@ fn aos_base() -> Option<Color32> {
 }
 /// A token of the AOS theme: the base mixed towards white (t > 0) or black (t < 0), one amount per mode.
 fn aos_tok(dark_t: f32, light_t: f32) -> Option<Color32> {
+    if mobile_day() { return None; }
     let b = aos_base()?;
     let t = if is_dark() { dark_t } else { light_t };
     Some(if t >= 0.0 { lerp_rgb(b, Color32::WHITE, t) } else { lerp_rgb(b, Color32::BLACK, -t) })
 }
 
 /// work area behind everything
-pub fn BG() -> Color32 { aos_tok(-0.50, -0.05).unwrap_or_else(|| pk(0xE9EEF2, 0x14181C)) }
+pub fn BG() -> Color32 { if landscape_ocean() { return ocean(0x0B1520, 0xA6BECC); } aos_tok(-0.50, -0.05).unwrap_or_else(|| surface(0xB8C2C7, 0xE9EEF2, 0x14181C)) }
 /// side panels, header, bars
-pub fn SIDE() -> Color32 { aos_tok(-0.30, 0.30).unwrap_or_else(|| pk(0xF4F7FA, 0x1B2025)) }
+pub fn SIDE() -> Color32 { if landscape_ocean() { return ocean(0x111F2C, 0xB9CDD9); } aos_tok(-0.30, 0.30).unwrap_or_else(|| surface(0xC2CBCE, 0xF4F7FA, 0x1B2025)) }
 pub fn PANEL() -> Color32 { SIDE() }
 /// cards, inputs, raised surfaces
-pub fn PANEL2() -> Color32 { aos_tok(0.07, 0.65).unwrap_or_else(|| pk(0xFFFFFF, 0x222830)) }
+pub fn PANEL2() -> Color32 { if landscape_ocean() { return ocean(0x192D3E, 0xD3E1E9); } aos_tok(0.07, 0.65).unwrap_or_else(|| surface(0xCBD2D4, 0xFFFFFF, 0x222830)) }
 /// neutral controls (buttons, tracks of sliders)
-pub fn PANEL3() -> Color32 { aos_tok(0.15, -0.07).unwrap_or_else(|| pk(0xDDE4EA, 0x2B323A)) }
+pub fn PANEL3() -> Color32 { if landscape_ocean() { return ocean(0x25445A, 0x9DCCE4); } aos_tok(0.15, -0.07).unwrap_or_else(|| surface(0xB7C3C9, 0xDDE4EA, 0x2B323A)) }
 /// the standard thin outline
-pub fn border() -> Color32 { aos_tok(0.24, -0.17).unwrap_or_else(|| pk(0xC5CED7, 0x343C45)) }
+pub fn border() -> Color32 { if landscape_ocean() { return ocean(0x33526A, 0x7495A8); } aos_tok(0.24, -0.17).unwrap_or_else(|| surface(0x74858D, 0xC5CED7, 0x343C45)) }
 /// stronger line (disabled, off-state, grid beats)
-pub fn MID() -> Color32 { aos_tok(0.40, -0.40).unwrap_or_else(|| pk(0x8B97A3, 0x56606B)) }
+pub fn MID() -> Color32 { if landscape_ocean() { return ocean(0x52768D, 0x4C7186); } aos_tok(0.40, -0.40).unwrap_or_else(|| pk(0x8B97A3, 0x56606B)) }
 /// faint text, icons, hairlines on top of surfaces
-pub fn LIGHT() -> Color32 { aos_tok(0.55, -0.50).unwrap_or_else(|| pk(0x6B7783, 0x7E8995)) }
-pub fn TEXT() -> Color32 { aos_tok(0.92, -0.88).unwrap_or_else(|| pk(0x11181E, 0xEEF3F6)) }
-pub fn DIM() -> Color32 { aos_tok(0.68, -0.62).unwrap_or_else(|| pk(0x4A5560, 0xA3AEB8)) }
+pub fn LIGHT() -> Color32 { if landscape_ocean() { return ocean(0x8EABBD, 0x2E4C5E); } aos_tok(0.55, -0.50).unwrap_or_else(|| pk(0x6B7783, 0x7E8995)) }
+pub fn TEXT() -> Color32 { if landscape_ocean() { return ocean(0xF0F7FB, 0x061722); } aos_tok(0.92, -0.88).unwrap_or_else(|| pk(0x11181E, 0xEEF3F6)) }
+pub fn DIM() -> Color32 { if landscape_ocean() { return ocean(0xB6C9D5, 0x243F4F); } aos_tok(0.68, -0.62).unwrap_or_else(|| pk(0x4A5560, 0xA3AEB8)) }
 /// "ink": outlines and marks that must contrast with the surfaces
 pub fn DARK() -> Color32 { aos_tok(0.92, -0.80).unwrap_or_else(|| pk(0x11181E, 0xEEF3F6)) }
 /// dark display used for meters and scopes (both modes)
-pub fn INSET() -> Color32 { aos_tok(-0.70, -0.78).unwrap_or_else(|| pk(0x1B2127, 0x0C0F12)) }
+pub fn INSET() -> Color32 { if landscape_ocean() { return ocean(0x08131D, 0x9DB6C5); } aos_tok(-0.70, -0.78).unwrap_or_else(|| pk(0x1B2127, 0x0C0F12)) }
 
 /// accent colours: (light, dark) per accent set -> [primary, secondary, highlight / playhead]
+/// The phone UI's accent (0 = none): shared widgets (knobs, sliders) inside mobile sheets follow the mobile theme
+/// instead of the desktop accent. Set every frame by the mobile UI, cleared by the desktop one.
+static MOBILE_ACCENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_mobile_accent(color: Option<Color32>) {
+    let v = color.map_or(0, |c| 0xFF00_0000 | (u32::from(c.r()) << 16) | (u32::from(c.g()) << 8) | u32::from(c.b()));
+    MOBILE_ACCENT.store(v, Ordering::Relaxed);
+}
+
 fn acc(slot: usize) -> Color32 {
+    let mobile = MOBILE_ACCENT.load(Ordering::Relaxed);
+    if mobile != 0 {
+        let base = Color32::from_rgb((mobile >> 16) as u8, (mobile >> 8) as u8, mobile as u8);
+        return match slot {
+            0 => base,
+            1 => lerp_rgb(base, Color32::WHITE, 0.30),
+            _ => lerp_rgb(base, Color32::WHITE, 0.55),
+        };
+    }
     const SETS: [[(u32, u32); 3]; 6] = [
         [(0x0E9FC4, 0x4FD8F5), (0x1FA97A, 0x3DDC97), (0xE59A00, 0xFFB020)],
         [(0x1FA97A, 0x3DDC97), (0x0E9FC4, 0x4FD8F5), (0xE59A00, 0xFFB020)],
@@ -222,7 +280,7 @@ fn acc(slot: usize) -> Color32 {
         [(0xE0702A, 0xFF9A5C), (0x0E9FC4, 0x4FD8F5), (0x1FA97A, 0x3DDC97)],
     ];
     if let Some(t) = aos() {
-        let base = rgb(if is_dark() { t.accent_dark } else { t.accent_light });
+        let base = rgb(if ocean_light() { 0x05568A } else if is_dark() { t.accent_dark } else { t.accent_light });
         return match (slot, is_dark()) {
             (0, _) => base,
             (1, true) => lerp_rgb(base, Color32::WHITE, 0.30),
@@ -244,10 +302,10 @@ pub fn PURPLE() -> Color32 { TEAL_HI() }
 pub fn CYAN() -> Color32 { acc(2) }
 
 /// piano-roll surfaces
-pub fn ROLL_WHITE() -> Color32 { aos_tok(-0.12, 0.45).unwrap_or_else(|| pk(0xF1F5F8, 0x191E23)) }
-pub fn ROLL_BLACK() -> Color32 { aos_tok(-0.40, 0.25).unwrap_or_else(|| pk(0xE3E9EE, 0x12161A)) }
-pub fn ROLL_LINE() -> Color32 { aos_tok(0.10, -0.12).unwrap_or_else(|| pk(0xCBD4DC, 0x2A3139)) }
-pub fn KEY_WHITE() -> Color32 { pk(0xF4F7FA, 0xDDE4EA) }
+pub fn ROLL_WHITE() -> Color32 { if landscape_ocean() { return ocean(0x12283A, 0xC4D6E0); } aos_tok(-0.12, 0.45).unwrap_or_else(|| surface(0xC3CDD1, 0xF1F5F8, 0x191E23)) }
+pub fn ROLL_BLACK() -> Color32 { if landscape_ocean() { return ocean(0x0E2130, 0xB1C7D3); } aos_tok(-0.40, 0.25).unwrap_or_else(|| surface(0xB2BFC5, 0xE3E9EE, 0x12161A)) }
+pub fn ROLL_LINE() -> Color32 { if landscape_ocean() { return ocean(0x2A465A, 0x88A5B6); } aos_tok(0.10, -0.12).unwrap_or_else(|| pk(0xCBD4DC, 0x2A3139)) }
+pub fn KEY_WHITE() -> Color32 { surface(0xD2D8D8, 0xF4F7FA, 0xDDE4EA) }
 pub fn KEY_BLACK() -> Color32 { pk(0x1B2127, 0x0C0F12) }
 
 /// bar / panel gradients (kept almost flat on purpose)
@@ -265,7 +323,7 @@ pub const SKY: Color32 = Color32::from_rgb(0x4F, 0xD8, 0xF5);
 pub fn lane_col(i: usize) -> Color32 {
     let base = LANE_COLORS[i % LANE_COLORS.len()];
     match aos() {
-        Some(t) => lerp_rgb(base, rgb(if is_dark() { t.accent_dark } else { t.accent_light }), 0.33),
+        Some(t) => lerp_rgb(base, rgb(if is_dark() { t.accent_dark } else { t.accent_light }), if landscape_ocean() { 0.08 } else { 0.33 }),
         None => base,
     }
 }
@@ -308,6 +366,36 @@ pub fn apply(ctx: &Context) {
     apply_visuals(ctx);
 }
 
+pub fn paint_glass_background(ctx: &Context) {
+    let rect = ctx.screen_rect();
+    let base = BG();
+    let accent = TEAL();
+    let violet = if is_dark() { Color32::from_rgb(90, 62, 155) } else { Color32::from_rgb(165, 144, 225) };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), lerp_rgb(base, accent, if is_dark() { 0.23 } else { 0.18 }));
+    mesh.colored_vertex(rect.right_top(), lerp_rgb(base, violet, 0.37));
+    mesh.colored_vertex(rect.right_bottom(), lerp_rgb(base, accent, if is_dark() { 0.10 } else { 0.12 }));
+    mesh.colored_vertex(rect.left_bottom(), base);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ctx.layer_painter(egui::LayerId::background()).add(egui::Shape::mesh(mesh));
+}
+
+pub fn glass_frame() -> egui::Frame {
+    let surface = SIDE();
+    let line = if is_dark() {
+        Color32::from_white_alpha(50)
+    } else if mobile_day() {
+        border()
+    } else {
+        Color32::from_white_alpha(170)
+    };
+    egui::Frame::none()
+        .fill(Color32::from_rgba_unmultiplied(surface.r(), surface.g(), surface.b(), 192))
+        .stroke(Stroke::new(1.0, line))
+        .rounding(12.0)
+}
+
 pub fn apply_visuals(ctx: &Context) {
     apply_scale(ctx);
     let dark = is_dark();
@@ -318,7 +406,7 @@ pub fn apply_visuals(ctx: &Context) {
     v.window_stroke = Stroke::new(border_w(), border());
     v.window_rounding = Rounding::same(card() + 2.0);
     v.menu_rounding = Rounding::same(corner() + 2.0);
-    v.extreme_bg_color = aos_tok(-0.65, -0.12).unwrap_or_else(|| pk(0xDCE3E9, 0x0F1316));
+    v.extreme_bg_color = aos_tok(-0.65, -0.12).unwrap_or_else(|| surface(0xACB9BF, 0xDCE3E9, 0x0F1316));
     v.faint_bg_color = PANEL3().linear_multiply(0.5);
     v.override_text_color = Some(TEXT());
     v.selection.bg_fill = if dark { TEAL() } else { lerp_rgb(TEAL(), Color32::BLACK, 0.12) };
@@ -356,6 +444,28 @@ pub fn apply_visuals(ctx: &Context) {
     w.open.bg_fill = PANEL3();
     w.open.weak_bg_fill = PANEL3();
     w.open.bg_stroke = Stroke::new(1.0, border());
+    if landscape_ocean() {
+        // the same colours as the album panels: menus, tooltips, lists and windows take this style, not the panels' own
+        v.window_fill = SIDE();
+        v.extreme_bg_color = INSET();
+        v.selection.bg_fill = PANEL3();
+        v.selection.stroke = Stroke::new(1.0, TEAL());
+        for (widget, fill) in [
+            (&mut v.widgets.inactive, PANEL2()),
+            (&mut v.widgets.hovered, ocean(0x1F384B, 0xC3DAE6)),
+            (&mut v.widgets.active, PANEL3()),
+            (&mut v.widgets.open, PANEL3()),
+        ] {
+            widget.bg_fill = fill;
+            widget.weak_bg_fill = fill;
+            // flat, like every other control of the album
+            widget.bg_stroke = Stroke::NONE;
+            widget.fg_stroke = Stroke::new(1.5, TEXT());
+            widget.rounding = Rounding::same(super::rr(10.0));
+        }
+        v.menu_rounding = Rounding::same(super::rr(10.0));
+        v.window_rounding = Rounding::same(super::rr(14.0));
+    }
     ctx.set_visuals(v);
 
     let mut s = (*ctx.style()).clone();
@@ -370,7 +480,7 @@ pub fn apply_visuals(ctx: &Context) {
     s.text_styles.insert(TextStyle::Body, FontId::proportional(14.5));
     s.text_styles.insert(TextStyle::Button, FontId::proportional(14.5));
     s.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));
-    s.text_styles.insert(TextStyle::Heading, FontId::proportional(21.0));
+    s.text_styles.insert(TextStyle::Heading, FontId::proportional(if landscape_ocean() { 16.0 } else { 21.0 }));
     s.text_styles.insert(TextStyle::Monospace, FontId::monospace(12.5));
     ctx.set_style(s);
 }

@@ -12,7 +12,7 @@ use egui::{pos2, vec2, Align2, Color32, FontId, RichText, Sense, Stroke, Ui};
 
 const CARD_W: f32 = 158.0;
 const CARD_H: f32 = 74.0;
-const MAX_SLOTS: usize = 10;
+pub(super) const MAX_SLOTS: usize = 10;
 
 #[derive(Clone, PartialEq)]
 enum Pick {
@@ -54,10 +54,12 @@ fn cat_color(cat: &str) -> Color32 {
 pub fn add_to_insert(project: &mut Project, insert: usize, slot: &FxSlot) -> bool {
     project.insert_fx.resize_with(NUM_INSERTS, Vec::new);
     let chain = if insert == NUM_INSERTS { &mut project.master_chain } else if let Some(c) = project.insert_fx.get_mut(insert) { c } else { return false };
+    let mut copy = slot.clone();
+    copy.automation_key = 0;
     if let Some(k) = chain.iter().position(|s| s.empty) {
-        chain[k] = slot.clone();
+        chain[k] = copy;
     } else if chain.len() < MAX_SLOTS {
-        chain.push(slot.clone());
+        chain.push(copy);
     } else {
         return false;
     }
@@ -65,9 +67,12 @@ pub fn add_to_insert(project: &mut Project, insert: usize, slot: &FxSlot) -> boo
 }
 
 /// add the plugin to the effects of a track: the track plays through an insert, a track without one gets a free insert
-fn add_to_track(project: &mut Project, lane: usize, slot: &FxSlot) -> Result<usize, &'static str> {
+pub(super) fn add_to_track(project: &mut Project, lane: usize, slot: &FxSlot) -> Result<usize, &'static str> {
     project.insert_fx.resize_with(NUM_INSERTS, Vec::new);
-    let used: Vec<usize> = project.arrangement.tracks.iter().filter_map(|t| t.output).collect();
+    let used: Vec<usize> = project.arrangement.tracks.iter().filter_map(|t| t.output)
+        .chain(project.channels.iter().take(NUM_CH).filter_map(|channel| channel.output))
+        .chain(project.scenes.iter().flat_map(|scene| scene.arrangement.tracks.iter().filter_map(|track| track.output)))
+        .collect();
     let out = match project.arrangement.tracks.get(lane).ok_or("No such track")?.output {
         Some(o) => o.min(NUM_INSERTS - 1),
         None => {
@@ -219,7 +224,7 @@ pub fn show(ui: &mut Ui, project: &mut Project, live_track: &mut Track, roll_tra
             // instruments
             let insts: Vec<(Track, &str, &str, usize)> = vec![
                 (Track::Drums, "Drums (MIDI)", "Kick, Snare, Clap, Hi-Hat, Perc", 0),
-                (Track::Wavetable, "Vinteria Synth", "one synth, many presets", 7),
+                (Track::Wavetable, "Winteria Synth", "one synth, many presets", 7),
                 (Track::Sampler, "808 Sampler", "play any WAV on the keys", 9),
             ];
             let shown_i: Vec<_> = insts.iter().filter(|i| (st.cat == 0 || st.cat == 1) && matches_q(&q, i.1, "Instruments")).collect();
@@ -256,7 +261,7 @@ pub fn show(ui: &mut Ui, project: &mut Project, live_track: &mut Track, roll_tra
                     let n_k = kinds.len();
                     grid(ui, |ui| section_title(ui, cat, n_k), |ui| {
                         for k in kinds {
-                            let r = card(ui, k.name(), cat, if k.is_signature() { CYAN() } else { cat_color(cat) }, st.pick == Some(Pick::Fx(k)), if k.is_signature() { Some("VINTERIA") } else { Some("EFFECT") });
+                            let r = card(ui, k.name(), cat, if k.is_signature() { CYAN() } else { cat_color(cat) }, st.pick == Some(Pick::Fx(k)), if k.is_signature() { Some("WINTERIA") } else { Some("EFFECT") });
                             if r.clicked() {
                                 st.pick = Some(Pick::Fx(k));
                                 if !st.slots.iter().any(|s| s.kind == k) {

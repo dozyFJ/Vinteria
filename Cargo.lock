@@ -2849,10 +2849,12 @@ dependencies = [
  "eframe",
  "egui",
  "hound",
+ "jni 0.21.1",
  "midir",
  "rfd",
  "serde",
  "serde_json",
+ "web-time",
  "winit",
 ]
 

@@ -3,9 +3,7 @@ use super::{Cmd, Engine};
 use crate::mixer::NUM_STRIPS;
 use crate::project::Project;
 use arc_swap::ArcSwap;
-#[cfg(not(target_os = "android"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-#[cfg(not(target_os = "android"))]
 use cpal::{BufferSize, SampleFormat, SampleRate, StreamConfig};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -92,7 +90,6 @@ impl Shared {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 mod io {
     use super::*;
 
@@ -106,6 +103,17 @@ mod io {
         pub buffer_frames: u32,
         pub error: Option<String>,
         err_flag: Arc<AtomicBool>,
+        /// phone watchdog: reopen the output by itself when the stream errors out or stops calling back
+        pub auto_reopen: bool,
+        /// buffer size the phone asked for (frames); reused when the stream is reopened
+        pub buffer_pref: u32,
+        last_callbacks: u64,
+        last_progress: web_time::Instant,
+        last_reopen: Option<web_time::Instant>,
+        pub reopens: u32,
+        /// device the user picked by hand (PC settings); None = follow the system default output
+        pub pinned: Option<String>,
+        last_default_check: web_time::Instant,
     }
 
     impl AudioIo {
@@ -120,18 +128,58 @@ mod io {
                 buffer_frames: 0,
                 error: None,
                 err_flag: Arc::new(AtomicBool::new(false)),
+                // PC too: a device that was not ready at start-up, unplugged or switched must come back by itself
+                auto_reopen: true,
+                buffer_pref: if cfg!(target_os = "android") { 1024 } else { 512 },
+                last_callbacks: 0,
+                last_progress: web_time::Instant::now(),
+                last_reopen: None,
+                reopens: 0,
+                pinned: None,
+                last_default_check: web_time::Instant::now(),
             };
             a.refresh_devices();
             let default = cpal::default_host().default_output_device().and_then(|d| d.name().ok());
             let name = default.or_else(|| a.devices.first().cloned()).unwrap_or_default();
-            // 512 frames: a safe margin so other programs / a busy window do not starve the callback (crackling)
-            a.open(&name, 0, 512);
+            // 512 frames on a PC; 1024 (~21 ms) on a phone, where a cheap CPU starved 512 and crackled
+            let preferred_rate = if cfg!(target_os = "android") { 48000 } else { 0 };
+            crate::boot_log(&format!("audio device '{name}'"));
+            a.open(&name, preferred_rate, a.buffer_pref);
             a
+        }
+
+        /// No audio device at all (phone safe mode after a crash at start-up).
+        pub fn silent(shared: Arc<Shared>) -> Self {
+            AudioIo {
+                shared,
+                stream: None,
+                devices: vec![],
+                device_name: String::new(),
+                sample_rate: 48000,
+                rates: vec![],
+                buffer_frames: 0,
+                error: Some("Safe mode: sound is off".into()),
+                err_flag: Arc::new(AtomicBool::new(false)),
+                auto_reopen: false,
+                buffer_pref: 0,
+                last_callbacks: 0,
+                last_progress: web_time::Instant::now(),
+                last_reopen: None,
+                reopens: 0,
+                pinned: None,
+                last_default_check: web_time::Instant::now(),
+            }
         }
 
         pub fn refresh_devices(&mut self) {
             let host = cpal::default_host();
             self.devices = host.output_devices().map(|it| it.filter_map(|d| d.name().ok()).collect()).unwrap_or_default();
+            #[cfg(target_os = "android")]
+            if let Some(name) = host.default_output_device().and_then(|device| device.name().ok()) {
+                if !self.devices.contains(&name) {
+                    self.devices.insert(0, name);
+                }
+            }
         }
 
         pub fn has_stream(&self) -> bool {
@@ -146,9 +194,87 @@ mod io {
             }
         }
 
+        /// Phone watchdog, called every frame: when the stream reported an error (audio focus lost, Bluetooth / headphone
+        /// switch, the app was in the background) or has stopped calling back, open the default output again, at most
+        /// every 2 s. Without it the phone stayed silent until the app restarted, and Play flipped back because the
+        /// engine never received it.
+        pub fn keep_alive(&mut self) {
+            if !self.auto_reopen {
+                self.poll_error();
+                return;
+            }
+            let now = web_time::Instant::now();
+            let callbacks = self.shared.callbacks.load(Ordering::Relaxed);
+            if callbacks != self.last_callbacks {
+                self.last_callbacks = callbacks;
+                self.last_progress = now;
+            }
+            let errored = self.err_flag.swap(false, Ordering::Relaxed);
+            let stalled = self.stream.is_some() && now.duration_since(self.last_progress).as_secs_f32() > 1.5;
+            let missing = self.stream.is_none();
+            // PC: the system default output changed (headphones / USB interface plugged in, Windows switched the device):
+            // the old stream keeps "playing" into the previous device, so follow the new default
+            let mut default_moved = false;
+            if !cfg!(target_os = "android") && self.pinned.is_none() && now.duration_since(self.last_default_check).as_secs_f32() > 1.5 {
+                self.last_default_check = now;
+                if let Some(def) = cpal::default_host().default_output_device().and_then(|d| d.name().ok()) {
+                    default_moved = !def.is_empty() && def != self.device_name;
+                }
+            }
+            let due = self.last_reopen.map_or(true, |at| now.duration_since(at).as_secs_f32() > 2.0);
+            if (errored || stalled || missing || default_moved) && due {
+                self.last_reopen = Some(now);
+                self.last_progress = now;
+                self.reopens += 1;
+                let playing = self.shared.playing.load(Ordering::Relaxed);
+                let position = self.shared.position.load(Ordering::Relaxed);
+                self.refresh_devices();
+                let pinned = self.pinned.clone().filter(|p| self.devices.contains(p));
+                let name = pinned.or_else(|| cpal::default_host().default_output_device().and_then(|d| d.name().ok()))
+                    .or_else(|| self.devices.first().cloned()).unwrap_or_else(|| self.device_name.clone());
+                // PC: keep the chosen rate only when the new device supports it (open() falls back to its default)
+                let rate = self.sample_rate;
+                self.open(&name, rate, self.buffer_pref);
+                crate::boot_log(&format!("audio reopened ({}): errored={errored} stalled={stalled} default_moved={default_moved} -> {:?}", self.reopens, self.error));
+                if playing {
+                    // the new engine starts stopped at 0: carry on where the old one was
+                    self.shared.send(Cmd::PlayFrom(position));
+                }
+            }
+        }
+
+        /// Open the default output again now, with `buffer` frames (the phone's "Restart audio").
+        pub fn reopen_now(&mut self, buffer: u32) {
+            self.buffer_pref = buffer;
+            self.last_reopen = None;
+            self.stream = None;
+            self.keep_alive();
+            if !self.auto_reopen && !self.device_name.is_empty() {
+                let name = self.device_name.clone();
+                let rate = self.sample_rate;
+                self.open(&name, rate, buffer);
+            }
+        }
+
         fn find_device(name: &str) -> Option<cpal::Device> {
             let host = cpal::default_host();
+            #[cfg(target_os = "android")]
+            if let Some(device) = host.default_output_device().filter(|device| device.name().is_ok_and(|default| default == name)) {
+                return Some(device);
+            }
             host.output_devices().ok()?.find(|d| d.name().map(|n| n == name).unwrap_or(false))
+        }
+
+        /// The user picked an output device by hand: keep it (and come back to it when it is plugged in again).
+        pub fn open_pinned(&mut self, name: &str, want_rate: u32, buffer_frames: u32) {
+            let default = cpal::default_host().default_output_device().and_then(|d| d.name().ok());
+            self.pinned = if default.as_deref() == Some(name) { None } else { Some(name.to_string()) };
+            if buffer_frames > 0 {
+                self.buffer_pref = buffer_frames;
+            }
+            self.last_reopen = Some(web_time::Instant::now());
+            self.last_progress = web_time::Instant::now();
+            self.open(name, want_rate, buffer_frames);
         }
 
         /// Open `name` with preferred sample rate (0 = auto) and buffer size in frames (0 = driver default).
@@ -278,7 +404,13 @@ mod io {
     impl CallbackCore {
         fn new(shared: Arc<Shared>, sr: f32) -> Self {
             let mut engine = Engine::new(sr);
-            engine.live_loop = true;
+            // Android songs play once unless the user enables a loop.
+            engine.live_loop = !cfg!(target_os = "android");
+            #[cfg(target_os = "android")]
+            {
+                // +3 dB on Android playback, before the master limiter.
+                engine.output_gain = 1.412_537_6;
+            }
             let p = shared.project.load_full();
             let old = engine.set_project(p);
             drop(old); // initial placeholder, still on the UI thread
@@ -286,7 +418,7 @@ mod io {
         }
 
         fn fill<T: Copy>(&mut self, out: &mut [T], channels: usize, conv: impl Fn(f32) -> T) {
-            let started = std::time::Instant::now();
+            let started = web_time::Instant::now();
             if !self.prio_set {
                 self.prio_set = true;
                 raise_audio_thread_priority();
@@ -361,30 +493,4 @@ mod io {
     }
 
 }
-#[cfg(not(target_os = "android"))]
 pub use io::AudioIo;
-
-/// Android: no audio device in the first beta (the interface works, nothing is played).
-#[cfg(target_os = "android")]
-pub struct AudioIo {
-    pub shared: Arc<Shared>,
-    pub devices: Vec<String>,
-    pub device_name: String,
-    pub sample_rate: u32,
-    pub rates: Vec<u32>,
-    pub buffer_frames: u32,
-    pub error: Option<String>,
-}
-
-#[cfg(target_os = "android")]
-impl AudioIo {
-    pub fn new(shared: Arc<Shared>) -> Self {
-        AudioIo { shared, devices: vec![], device_name: String::new(), sample_rate: 48000, rates: vec![], buffer_frames: 0, error: Some("Audio is not available in the first Android beta".into()) }
-    }
-    pub fn refresh_devices(&mut self) {}
-    pub fn has_stream(&self) -> bool {
-        false
-    }
-    pub fn poll_error(&mut self) {}
-    pub fn open(&mut self, _name: &str, _want_rate: u32, _buffer_frames: u32) {}
-}

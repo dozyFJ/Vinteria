@@ -1,4 +1,4 @@
-//! Project Manager: the project data model, default project, save/load (.synthesia JSON), WAV sample loading.
+//! Project Manager: the project data model, default project, save/load (Winteria .wd JSON), WAV sample loading.
 use crate::arrangement::{Arrangement, Clip};
 use crate::instruments::{AnalogParams, Bass808Params, SynthParams, WavetableParams};
 use crate::mixer::{default_channels, Channel, NUM_INSERTS, NUM_STRIPS};
@@ -100,10 +100,25 @@ impl PartialEq for SampleRef {
 }
 
 pub fn load_wav(path: &Path) -> Result<SampleData, String> {
-    let mut r = hound::WavReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(target_arch = "wasm32")]
+    if let Some(bytes) = crate::web::sample_bytes(path) {
+        return decode_wav(std::io::Cursor::new(bytes));
+    }
+    let input = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    decode_wav(std::io::BufReader::new(input))
+}
+
+pub(crate) fn decode_wav(input: impl std::io::Read) -> Result<SampleData, String> {
+    decode_wav_with_limit(input, Some(60))
+}
+
+fn decode_wav_with_limit(input: impl std::io::Read, seconds: Option<usize>) -> Result<SampleData, String> {
+    let mut r = hound::WavReader::new(input).map_err(|e| format!("invalid WAV: {e}"))?;
     let spec = r.spec();
     let ch = spec.channels.max(1) as usize;
-    let max_samples = (spec.sample_rate as usize).saturating_mul(60).saturating_mul(ch);
+    let max_samples = seconds.map_or(usize::MAX, |seconds| {
+        (spec.sample_rate as usize).saturating_mul(seconds).saturating_mul(ch)
+    });
     let raw: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => r.samples::<f32>().take(max_samples).collect::<Result<Vec<_>, _>>().map_err(|e| format!("invalid WAV data: {e}"))?,
         hound::SampleFormat::Int => {
@@ -114,8 +129,7 @@ pub fn load_wav(path: &Path) -> Result<SampleData, String> {
     if raw.iter().any(|v| !v.is_finite()) {
         return Err("invalid WAV data: non-finite sample".into());
     }
-    let mut mono: Vec<f32> = raw.chunks(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect();
-    mono.truncate(spec.sample_rate as usize * 60);
+    let mono: Vec<f32> = raw.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect();
     if mono.len() < 2 {
         return Err("sample is empty".into());
     }
@@ -134,7 +148,39 @@ fn resolve_sample_path(dir: &Path, stored: &str) -> PathBuf {
     if beside.is_file() {
         return beside;
     }
+    if !path.is_file() {
+        if let Some(found) = find_in_library(Path::new("samples"), stored) {
+            return found;
+        }
+    }
     path.to_path_buf()
+}
+
+/// A sample whose original folder is gone, looked up in the program's own library. The file name and at least its
+/// parent folder must match: packs reuse names such as "HIHAT (2).wav" for different sounds. A tie finds nothing.
+fn find_in_library(root: &Path, stored: &str) -> Option<PathBuf> {
+    fn walk(dir: &Path, wanted: &[String], tail: &mut Vec<String>, best: &mut (usize, Option<PathBuf>)) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            tail.push(entry.file_name().to_string_lossy().to_lowercase());
+            if kind.is_dir() && tail.len() < 8 {
+                walk(&entry.path(), wanted, tail, best);
+            } else if kind.is_file() {
+                let score = tail.iter().rev().zip(wanted.iter().rev()).take_while(|(a, b)| a == b).count();
+                if score > best.0 {
+                    *best = (score, Some(entry.path()));
+                } else if score == best.0 {
+                    best.1 = None;
+                }
+            }
+            tail.pop();
+        }
+    }
+    let wanted: Vec<String> = stored.split(['/', '\\']).filter(|part| !part.is_empty()).map(str::to_lowercase).collect();
+    let mut best = (1, None);
+    walk(root, &wanted, &mut vec![], &mut best);
+    best.1
 }
 
 /// Master bus: glue compressor and a two-band tone control, in front of the limiter.
@@ -182,6 +228,8 @@ pub struct Project {
     pub swing: f32,
     pub metronome: bool,
     pub master_volume: f32,
+    /// master "Punch" (psychoacoustic bass, mono low end, soft clip): 0 = off, 0.6 = on, 1 = max
+    pub punch: f32,
     /// automation of the master level (multiplier of `master_volume`)
     pub master_auto: Vec<crate::arrangement::AutoPoint>,
     /// per insert: how far (0..1) the sidechain sources push its level down on every hit
@@ -192,6 +240,9 @@ pub struct Project {
     pub loop_start: u32,
     /// Song mode loops only the range loop_start..loop_start+loop_bars when on; off = the whole arrangement plays to its end
     pub loop_on: bool,
+    /// exact (start, end) of the loop in ticks, when it is finer than bars; see `loop_range`
+    #[serde(default)]
+    pub loop_ticks: (u32, u32),
     pub current_pattern: usize,
     pub patterns: Vec<Pattern>,
     pub arrangement: Arrangement,
@@ -230,11 +281,13 @@ impl Default for Project {
             swing: 0.0,
             metronome: false,
             master_volume: 0.65,
+            punch: 0.6,
             master_auto: Vec::new(),
             duck: vec![0.0; crate::mixer::NUM_INSERTS],
             song_mode: false,
             loop_bars: 8,
             loop_start: 0,
+            loop_ticks: (0, 0),
             loop_on: false,
             current_pattern: 0,
             patterns: vec![Pattern::new("Pattern 1", 32)],
@@ -269,6 +322,15 @@ struct FileWrapper {
 }
 
 impl Project {
+    /// Track-local effect automation needs a mixer insert dedicated to that track.
+    pub fn track_automation_insert(&self, lane: usize) -> Option<usize> {
+        let insert = self.arrangement.tracks.get(lane)?.output.filter(|&out| out < crate::mixer::NUM_INSERTS)?;
+        let shared = self.arrangement.tracks.iter().enumerate()
+            .any(|(index, track)| index != lane && track.output == Some(insert))
+            || self.channels.iter().take(crate::mixer::NUM_CH).any(|channel| channel.output == Some(insert));
+        (!shared).then_some(insert)
+    }
+
     /// A ready-to-play trap beat so that Play makes sound immediately.
     pub fn demo() -> Self {
         let mut p = Project { name: "Demo Trap".into(), ..Default::default() };
@@ -423,10 +485,7 @@ impl Project {
             self.patterns.push(Pattern::new("Pattern 1", 16));
         }
         for p in &mut self.patterns {
-            p.length_steps = match p.length_steps {
-                16 | 32 | 64 | 128 | 256 => p.length_steps,
-                _ => 16,
-            };
+            p.length_steps = if p.length_steps == 0 { 16 } else { p.length_steps.min(MAX_STEPS as u32) };
             p.drums.resize(NUM_DRUMS, vec![]);
             for l in &mut p.drums {
                 l.resize(MAX_STEPS, Step::default());
@@ -880,9 +939,34 @@ impl Project {
         self.current_pattern = d.min(self.patterns.len() - 1);
     }
 
+    /// The loop in ticks: (start, end). The exact range counts only while `loop_start` and `loop_bars` are the bars it lies in,
+    /// so code (and older versions of the program) that sets just the bars still gets those bars.
+    pub fn loop_range(&self) -> (u32, u32) {
+        use crate::sequencer::TICKS_PER_BAR;
+        let (start, end) = self.loop_ticks;
+        let bars = self.loop_bars.max(1);
+        if end > start && start / TICKS_PER_BAR == self.loop_start && end.div_ceil(TICKS_PER_BAR) == self.loop_start.saturating_add(bars) {
+            return (start, end);
+        }
+        (self.loop_start.saturating_mul(TICKS_PER_BAR), self.loop_start.saturating_add(bars).saturating_mul(TICKS_PER_BAR))
+    }
+
+    /// Loop the ticks `start..end`; the bars around them are kept for everything that works in bars.
+    pub fn set_loop_range(&mut self, start: u32, end: u32) {
+        use crate::sequencer::TICKS_PER_BAR;
+        let end = end.max(start + 1).min((start / TICKS_PER_BAR + 256) * TICKS_PER_BAR);
+        self.loop_on = true;
+        self.loop_ticks = (start, end);
+        self.loop_start = start / TICKS_PER_BAR;
+        self.loop_bars = end.div_ceil(TICKS_PER_BAR) - self.loop_start;
+    }
+
     /// Index of `path` in the audio pool, adding it if needed.
     pub fn pool_index(&mut self, name: &str, path: &str, data: Arc<SampleData>) -> usize {
         if let Some(i) = self.audio_pool.iter().position(|s| s.path == path) {
+            if self.audio_pool[i].data.is_none() {
+                self.audio_pool[i].data = Some(data);
+            }
             return i;
         }
         self.audio_pool.push(SampleRef { name: name.to_string(), path: path.to_string(), data: Some(data) });
@@ -890,8 +974,15 @@ impl Project {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let w = FileWrapper { app: "SYNTHESIA".into(), version: FILE_VERSION, project: self.clone() };
+        let legacy_extension = path.extension().is_some_and(|ext|
+            ext.eq_ignore_ascii_case("synthesia") || ext.eq_ignore_ascii_case("vpd"));
+        let app = if legacy_extension { "SYNTHESIA" } else { "WINTERIA" };
+        let w = FileWrapper { app: app.into(), version: FILE_VERSION, project: self.clone() };
         let json = serde_json::to_string_pretty(&w).map_err(|e| e.to_string())?;
+        #[cfg(target_arch = "wasm32")]
+        return crate::web::save_project(path, &json);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         // write beside the file and swap it in: a crash or a full disk in the middle never destroys the old project
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
@@ -901,14 +992,18 @@ impl Project {
             let _ = std::fs::remove_file(&tmp);
             format!("{}: {e}", path.display())
         })
+        }
     }
 
     /// Returns the project and a list of warnings (e.g. missing sample files).
     pub fn load(path: &Path) -> Result<(Project, Vec<String>), String> {
+        #[cfg(target_arch = "wasm32")]
+        let text = crate::web::read_project(path)?;
+        #[cfg(not(target_arch = "wasm32"))]
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let w: FileWrapper = serde_json::from_str(&text).map_err(|e| format!("invalid project file: {e}"))?;
-        if w.app != "SYNTHESIA" {
-            return Err("not a SYNTHESIA project".into());
+        if !matches!(w.app.as_str(), "WINTERIA" | "SYNTHESIA") {
+            return Err("not a Winteria project".into());
         }
         if w.version > FILE_VERSION {
             return Err(format!("project version {} is newer than supported {}", w.version, FILE_VERSION));
@@ -982,7 +1077,15 @@ impl Project {
         }
         for r in p.audio_pool.iter_mut() {
             let cand = resolve_sample_path(&dir, &r.path);
-            match load_wav(&cand) {
+            let stored = Path::new(&r.path);
+            let bounced = stored.parent() == Some(Path::new("bounces"));
+            let audio = if bounced {
+                std::fs::File::open(&cand).map_err(|error| error.to_string())
+                    .and_then(|file| decode_wav_with_limit(std::io::BufReader::new(file), None))
+            } else {
+                load_wav(&cand)
+            };
+            match audio {
                 Ok(d) => r.data = Some(Arc::new(d)),
                 Err(e) => {
                     warnings.push(format!("audio '{}' not loaded: {e}", r.name));
@@ -1020,10 +1123,15 @@ mod tests {
         p.swing = 0.3;
         p.synth.lp_cutoff = 1234.0;
         p.bass.glide_ms = 77.0;
-        let path = std::env::temp_dir().join("synthesia_roundtrip_test.synthesia");
+        let path = std::env::temp_dir().join("winteria_roundtrip_test.wd");
         p.save(&path).unwrap();
         let (q, warns) = Project::load(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""app": "WINTERIA""#));
+        std::fs::write(&path, text.replacen(r#""app": "WINTERIA""#, r#""app": "SYNTHESIA""#, 1)).unwrap();
+        let (legacy, _) = Project::load(&path).unwrap();
         let _ = std::fs::remove_file(&path);
+        assert!(p == legacy);
         assert!(warns.is_empty());
         assert!(p == q, "loaded project differs from saved project");
     }

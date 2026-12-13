@@ -72,10 +72,48 @@ pub fn auto_at(points: &[AutoPoint], tick: u32) -> Option<f32> {
     points.last().map(|p| p.v)
 }
 
+/// A time-bounded envelope for one parameter of a track's insert effect.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct FxAutomationClip {
+    pub effect: u64,
+    pub param: usize,
+    pub label: String,
+    pub start: u32,
+    pub len: u32,
+    pub min: f32,
+    pub max: f32,
+    pub points: Vec<AutoPoint>,
+}
+
+impl FxAutomationClip {
+    pub fn end(&self) -> u32 {
+        self.start.saturating_add(self.len)
+    }
+
+    pub fn value_at(&self, tick: u32) -> Option<f32> {
+        if !(self.start..self.end()).contains(&tick) {
+            return None;
+        }
+        let level = auto_at(&self.points, tick - self.start)?;
+        level.is_finite().then(|| self.min + (self.max - self.min) * level.clamp(0.0, 1.0))
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.effect == other.effect && self.param == other.param
+            && self.start < other.end() && other.start < self.end()
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArrTrack {
     pub name: String,
     pub kind: TrackKind,
+    /// Sample pool entry used when tapping an empty cell on this audio track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_brush: Option<usize>,
+    /// An imported Playlist mix already contains the audio-channel mix.
+    #[serde(default)]
+    pub rendered_mix: bool,
     pub mute: bool,
     /// MIDI tracks: every note plays this instrument (None = the instrument stored in each note)
     #[serde(default)]
@@ -116,6 +154,10 @@ pub struct ArrTrack {
     /// folder this track belongs to (0 = none, otherwise a `TrackGroup::id`)
     #[serde(default)]
     pub group: u16,
+    #[serde(default)]
+    pub playlist_locked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fx_automation: Vec<FxAutomationClip>,
 }
 
 /// A folder of tracks in the Playlist: collapsed, only its first track shows (the others are hidden but still play).
@@ -166,7 +208,7 @@ pub struct Clip {
     /// semitones: audio clips are resampled (pitch and speed move together, like FL), MIDI clips transpose their notes
     #[serde(default)]
     pub pitch: i8,
-    /// audio clips: volume of this clip
+    /// Volume multiplier for MIDI and audio clips.
     #[serde(default = "unit_gain")]
     pub gain: f32,
     /// audio clips: the project tempo the clip was laid out at; a different tempo now speeds the sound up or slows it down
@@ -218,10 +260,10 @@ impl Arrangement {
     pub fn starter_tracks() -> Vec<ArrTrack> {
         let mut t = vec![];
         for i in 1..=3 {
-            t.push(ArrTrack { name: format!("MIDI {i}"), kind: TrackKind::Midi, mute: false, instrument: None, output: None, transpose: 0, blank: true, sampler: Default::default(), snd: Default::default(), auto_vol: Vec::new(), sidechain_src: false, solo: false, arm: false, input: 0, volume: 1.0, group: 0 });
+            t.push(ArrTrack { name: format!("MIDI {i}"), kind: TrackKind::Midi, mute: false, instrument: None, output: None, transpose: 0, blank: true, sampler: Default::default(), snd: Default::default(), auto_vol: Vec::new(), sidechain_src: false, audio_brush: None, rendered_mix: false, solo: false, arm: false, input: 0, volume: 1.0, group: 0, playlist_locked: false, fx_automation: Vec::new() });
         }
         for i in 1..=3 {
-            t.push(ArrTrack { name: format!("Audio {i}"), kind: TrackKind::Audio, mute: false, instrument: None, output: None, transpose: 0, blank: false, sampler: Default::default(), snd: Default::default(), auto_vol: Vec::new(), sidechain_src: false, solo: false, arm: false, input: 0, volume: 1.0, group: 0 });
+            t.push(ArrTrack { name: format!("Audio {i}"), kind: TrackKind::Audio, mute: false, instrument: None, output: None, transpose: 0, blank: false, sampler: Default::default(), snd: Default::default(), auto_vol: Vec::new(), sidechain_src: false, audio_brush: None, rendered_mix: false, solo: false, arm: false, input: 0, volume: 1.0, group: 0, playlist_locked: false, fx_automation: Vec::new() });
         }
         t
     }
@@ -229,10 +271,10 @@ impl Arrangement {
     pub fn default_tracks() -> Vec<ArrTrack> {
         let mut t = vec![];
         for i in 1..=4 {
-            t.push(ArrTrack { name: format!("MIDI {i}"), kind: TrackKind::Midi, mute: false, instrument: None, output: None, transpose: 0, blank: false, sampler: Default::default(), snd: Default::default(), auto_vol: Vec::new(), sidechain_src: false, solo: false, arm: false, input: 0, volume: 1.0, group: 0 });
+            t.push(ArrTrack { name: format!("MIDI {i}"), kind: TrackKind::Midi, mute: false, instrument: None, output: None, transpose: 0, blank: false, sampler: Default::default(), snd: Default::default(), auto_vol: Vec::new(), sidechain_src: false, audio_brush: None, rendered_mix: false, solo: false, arm: false, input: 0, volume: 1.0, group: 0, playlist_locked: false, fx_automation: Vec::new() });
         }
         for i in 1..=4 {
-            t.push(ArrTrack { name: format!("Audio {i}"), kind: TrackKind::Audio, mute: false, instrument: None, output: None, transpose: 0, blank: false, sampler: Default::default(), snd: Default::default(), auto_vol: Vec::new(), sidechain_src: false, solo: false, arm: false, input: 0, volume: 1.0, group: 0 });
+            t.push(ArrTrack { name: format!("Audio {i}"), kind: TrackKind::Audio, mute: false, instrument: None, output: None, transpose: 0, blank: false, sampler: Default::default(), snd: Default::default(), auto_vol: Vec::new(), sidechain_src: false, audio_brush: None, rendered_mix: false, solo: false, arm: false, input: 0, volume: 1.0, group: 0, playlist_locked: false, fx_automation: Vec::new() });
         }
         t
     }
@@ -255,7 +297,7 @@ impl Arrangement {
             TrackKind::Midi => format!("MIDI {n}"),
             TrackKind::Audio => format!("Audio {n}"),
         };
-        self.tracks.push(ArrTrack { name, kind, mute: false, instrument: None, output: None, transpose: 0, blank: kind == TrackKind::Midi, sampler: Default::default(), snd: Default::default(), auto_vol: Vec::new(), sidechain_src: false, solo: false, arm: false, input: 0, volume: 1.0, group: 0 });
+        self.tracks.push(ArrTrack { name, kind, mute: false, instrument: None, output: None, transpose: 0, blank: kind == TrackKind::Midi, sampler: Default::default(), snd: Default::default(), auto_vol: Vec::new(), sidechain_src: false, audio_brush: None, rendered_mix: false, solo: false, arm: false, input: 0, volume: 1.0, group: 0, playlist_locked: false, fx_automation: Vec::new() });
     }
 
     /// a track inside a collapsed folder that is not the folder's first track: not drawn in the Playlist
@@ -269,13 +311,46 @@ impl Arrangement {
         self.tracks.iter().filter(|t| t.group == g).count()
     }
 
+    pub fn group_playlist_track(&mut self, source: usize, target: Option<usize>, folder: Option<u16>) {
+        if source >= self.tracks.len() || target == Some(source) {
+            return;
+        }
+        let id = if let Some(target) = target.filter(|&lane| lane < self.tracks.len()) {
+            let existing = self.tracks[target].group;
+            if existing != 0 && self.groups.iter().any(|group| group.id == existing) {
+                existing
+            } else {
+                let Some(id) = (1..=u16::MAX).find(|id| !self.groups.iter().any(|group| group.id == *id)) else { return; };
+                self.groups.push(TrackGroup { id, name: format!("Group {id}"), collapsed: false });
+                self.tracks[target].group = id;
+                id
+            }
+        } else if let Some(id) = folder.filter(|id| *id != 0 && self.groups.iter().any(|group| group.id == *id)) {
+            id
+        } else {
+            return;
+        };
+        self.tracks[source].group = id;
+        self.prune_empty_groups();
+    }
+
+    pub fn ungroup_playlist_track(&mut self, lane: usize) {
+        if let Some(track) = self.tracks.get_mut(lane) {
+            track.group = 0;
+        }
+        self.prune_empty_groups();
+    }
+
+    fn prune_empty_groups(&mut self) {
+        self.groups.retain(|group| self.tracks.iter().any(|track| track.group == group.id));
+    }
+
     pub fn remove_track(&mut self, lane: usize) {
         if lane >= self.tracks.len() || self.tracks.len() <= 1 {
             return;
         }
         self.tracks.remove(lane);
-        let live: Vec<u16> = self.tracks.iter().map(|t| t.group).collect();
-        self.groups.retain(|g| live.contains(&g.id));
+        self.prune_empty_groups();
         self.clips.retain(|c| c.lane != lane);
         for c in self.clips.iter_mut() {
             if c.lane > lane {
