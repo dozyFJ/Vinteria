@@ -732,14 +732,16 @@ impl VinteriaApp {
     /// Hand edits to the audio thread (lock-free snapshot swap) and keep the undo history.
     fn publish_edits(&mut self) {
         if self.project != *self.published {
-            if !self.undo_skip && self.last_undo.elapsed() > std::time::Duration::from_millis(400) {
+            // Play and a click on a clip change the mode and the selection only: the audio thread needs them, undo does not
+            let view = only_view_changed(&self.published, &self.project);
+            if !view && !self.undo_skip && self.last_undo.elapsed() > std::time::Duration::from_millis(400) {
                 self.undo.push(Arc::clone(&self.published));
                 if self.undo.len() > 100 {
                     self.undo.remove(0);
                 }
                 self.redo.clear();
             }
-            if !self.undo_skip {
+            if !self.undo_skip && !view {
                 self.last_undo = web_time::Instant::now();
             }
             self.undo_skip = false;
@@ -3356,4 +3358,15 @@ impl eframe::App for VinteriaApp {
         };
         ctx.request_repaint_after(std::time::Duration::from_millis(ms));
     }
+}
+
+/// Playback mode and what is being looked at travel with the project but are not edits of the song.
+fn only_view_changed(old: &Project, new: &Project) -> bool {
+    let brushes = old.arrangement.tracks.iter().zip(&new.arrangement.tracks).any(|(a, b)| a.audio_brush != b.audio_brush);
+    if old.song_mode == new.song_mode && old.current_pattern == new.current_pattern && !brushes { return false; }
+    let mut same = new.clone();
+    same.song_mode = old.song_mode;
+    same.current_pattern = old.current_pattern;
+    for (track, before) in same.arrangement.tracks.iter_mut().zip(&old.arrangement.tracks) { track.audio_brush = before.audio_brush; }
+    same == *old
 }

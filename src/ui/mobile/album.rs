@@ -194,7 +194,8 @@ impl VinteriaApp {
                 select = !select; self.arr.tool = 0; self.arr.auto_edit = false;
             }
             let before = self.arr.snap;
-            egui::ComboBox::from_id_salt("album_playlist_snap").height(320.0).selected_text(format!("{} · {}", ru("Grid"), ru(grid_label(self.arr.snap))))
+            egui::ComboBox::from_id_salt("album_playlist_snap").height(320.0).selected_text(if ui.data(|d| d.get_temp::<bool>(egui::Id::new("album_compact_tools"))).unwrap_or(false) {
+                    ru(grid_label(self.arr.snap)).to_string() } else { format!("{} · {}", ru("Grid"), ru(grid_label(self.arr.snap))) })
                 .show_ui(ui, |ui| {
                     for (step, name) in GRID_VALUES.into_iter().chain([(1, "Off")]) { ui.selectable_value(&mut self.arr.snap, step, ru(name)); }
                 }).response.on_hover_text("Сетка плейлиста: по ней встают, режутся и тянутся клипы.\nВыделенные клипы подгоняют под неё свой размер");
@@ -339,6 +340,7 @@ impl VinteriaApp {
                 let end=right.min_rect().left()-right.spacing().item_spacing.x;
 
                 let middle=Rect::from_min_max(pos2(start,line.top()),pos2(end.max(start+40.0),line.bottom()));
+                ctx.data_mut(|d|d.insert_temp(egui::Id::new("album_compact_tools"),line.width()<1280.0));
                 let mut area=ui.new_child(egui::UiBuilder::new().id_salt("album_header_tools").max_rect(middle));
                 let mut scroll=egui::ScrollArea::horizontal().id_salt("album_header_scroll").auto_shrink([false,true])
                     .max_height(34.0).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
@@ -1241,10 +1243,15 @@ fn panel_title(ui:&mut Ui,title:&str) {
 
 /// Playlist mode: an icon and its name.
 fn mode_button(ui:&mut Ui,symbol:Icon,label:&str,on:bool)->Response {
-    let width=ui.painter().layout_no_wrap(label.to_owned(),egui::TextStyle::Button.resolve(ui.style()),ink()).size().x+50.0;
+    let compact=ui.data(|d|d.get_temp::<bool>(egui::Id::new("album_compact_tools"))).unwrap_or(false);
+    let width=if compact {38.0} else {ui.painter().layout_no_wrap(label.to_owned(),egui::TextStyle::Button.resolve(ui.style()),ink()).size().x+50.0};
     let hit=ui.add(state_button("",on).min_size(vec2(width,ui.spacing().interact_size.y)));
     let color=ui.style().interact_selectable(&hit,on).text_color();
     let center=hit.rect.center().y;
+    if compact {
+        icon(ui.painter(),symbol,pos2(hit.rect.center().x,center),color);
+        return hit.on_hover_ui(|ui| {ui.label(label);});
+    }
     icon(ui.painter(),symbol,pos2(hit.rect.left()+22.0,center),color);
     ui.painter().text(pos2(hit.rect.left()+38.0,center),egui::Align2::LEFT_CENTER,label,egui::TextStyle::Button.resolve(ui.style()),color);
     hit

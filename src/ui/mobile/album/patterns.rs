@@ -11,6 +11,20 @@ impl VinteriaApp {
         let mut folded = ctx.data(|d| d.get_temp::<bool>(folded_id)).unwrap_or(false);
         let mut renaming = ctx.data(|d| d.get_temp::<usize>(rename_id));
         let mut action = None;
+        // until it is chosen by hand, a narrow window starts with the sidebar folded so the top bar keeps its tools
+        let hidden_id = egui::Id::new("album_patterns_hidden");
+        let hidden = ctx.data(|d| d.get_temp::<bool>(hidden_id)).unwrap_or(ctx.screen_rect().width() < 1400.0);
+        if hidden {
+            egui::SidePanel::right("album_patterns_strip").exact_width(34.0).resizable(false)
+                .frame(Frame::none().fill(surface_fill()).inner_margin(Margin::symmetric(3.0, 10.0))).show(ctx, |ui| {
+                    mobile_visuals(ui);
+                    if ui.add(egui::Button::new(RichText::new("‹").size(fs(18.0))).min_size(vec2(28.0, 30.0)))
+                        .on_hover_text("Показать паттерны и историю").clicked() {
+                        ctx.data_mut(|d| d.insert_temp(hidden_id, false));
+                    }
+                });
+            return;
+        }
         egui::SidePanel::right("album_patterns_panel").exact_width(250.0).resizable(false)
             .frame(Frame::none().fill(surface_fill()).inner_margin(10.0)).show(ctx, |ui| {
                 mobile_visuals(ui);
@@ -19,6 +33,12 @@ impl VinteriaApp {
                 let top = ui.cursor().top();
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.label(RichText::new("Паттерны").size(fs(18.0)).strong().color(ink()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("›").size(fs(18.0))).min_size(vec2(28.0, 28.0)))
+                            .on_hover_text("Свернуть панель").clicked() {
+                            ctx.data_mut(|d| d.insert_temp(hidden_id, true));
+                        }
+                    });
                 });
                 ui.painter().hline(ui.clip_rect().x_range(), top + 39.5, Stroke::new(1.0, surface_edge()));
                 ui.add_space(12.0);
