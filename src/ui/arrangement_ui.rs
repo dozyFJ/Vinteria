@@ -2564,7 +2564,7 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
                 if x0 >= r.right() {
                     continue;
                 }
-                let x1 = (x0 + (n.len as f32 * px_per_tick).max(1.5)).min(r.right());
+                let x1 = (x0 + (n.len as f32 * px_per_tick).max(if album { 3.0 } else { 1.5 })).min(r.right());
                 if x1 <= r.left() {
                     continue;
                 }
@@ -2574,8 +2574,30 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
             }
             rep += plen;
         }
-        // drum hits as small ticks along the bottom edge
-        for lane in 0..pat.drums.len() {
+        // a drum clip with no notes: its hits fill the body, one row per drum in use
+        let used: Vec<usize> = (0..pat.drums.len())
+            .filter(|&lane| pat.drums[lane].iter().take(pat.length_steps as usize).any(|step| step.on)).collect();
+        let big = album && pat.notes.is_empty() && !used.is_empty();
+        if big {
+            let row_h = body.height() / used.len() as f32;
+            let tall = (row_h - 1.0).clamp(2.0, body.height() * 0.6);
+            let wide = (px_per_tick * (PPQ / 4) as f32 * 0.6).clamp(2.0, 4.0);
+            for (row, &lane) in used.iter().enumerate() {
+                let y = body.top() + row_h * (row as f32 + 0.5);
+                let mut rep = -((c.offset as f32) % plen);
+                while rep < total {
+                    for (s, step) in pat.drums[lane].iter().take(pat.length_steps as usize).enumerate() {
+                        let x = r.left() + (rep + (s as u32 * (PPQ / 4)) as f32) * px_per_tick;
+                        if step.on && x < r.right() && x >= r.left() {
+                            p.rect_filled(Rect::from_min_size(pos2(x + 1.0, y - tall * 0.5), vec2(wide, tall)), 1.0, mark);
+                        }
+                    }
+                    rep += plen;
+                }
+            }
+        }
+        // otherwise drum hits are small ticks along the bottom edge
+        for lane in 0..if big { 0 } else { pat.drums.len() } {
             let mut rep = -((c.offset as f32) % plen);
             while rep < total {
                 for (s, step) in pat.drums[lane].iter().take(pat.length_steps as usize).enumerate() {
@@ -2608,14 +2630,69 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
     }
 }
 
+/// "OG Buda Groove - Kick" on the Kick track belongs to the part "OG Buda Groove".
+fn clip_section<'a>(track: &str, name: &'a str) -> Option<&'a str> { name.strip_suffix(track)?.strip_suffix(" - ") }
+
+/// Leading words that all parts share ("OG Buda"): they tell the parts apart from nothing, so they are not shown.
+fn shared_words(project: &Project) -> usize {
+    let mut shared: Option<(Vec<&str>, usize)> = None;
+    for c in project.arrangement.clips.iter().filter(|c| !c.audio) {
+        let Some(track) = project.arrangement.tracks.get(c.lane) else { continue; };
+        let Some(section) = project.patterns.get(c.pattern).and_then(|p| clip_section(&track.name, &p.name)) else { continue; };
+        let words: Vec<&str> = section.split(' ').collect();
+        let keep = words.len() - 1;
+        shared = Some(match shared {
+            None => (words, keep),
+            Some((first, count)) => {
+                let same = first.iter().zip(&words).take_while(|(a, b)| a == b).count();
+                (first, count.min(same).min(keep))
+            }
+        });
+    }
+    shared.map_or(0, |(_, count)| count)
+}
+
+fn skip_words(text: &str, count: usize) -> &str { text.splitn(count + 1, ' ').last().unwrap_or(text) }
+
+/// Parts of the song for the ruler: (start tick, name), one entry where the part changes.
+pub(super) fn song_sections(project: &Project) -> Vec<(u32, String)> {
+    let skip = shared_words(project);
+    let mut starts: std::collections::BTreeMap<u32, Vec<&str>> = Default::default();
+    for c in project.arrangement.clips.iter().filter(|c| !c.audio) {
+        let Some(track) = project.arrangement.tracks.get(c.lane) else { continue; };
+        if let Some(section) = project.patterns.get(c.pattern).and_then(|p| clip_section(&track.name, &p.name)) {
+            starts.entry(c.start).or_default().push(skip_words(section, skip));
+        }
+    }
+    let mut out: Vec<(u32, String)> = Vec::new();
+    for (start, names) in starts {
+        let Some(name) = names.iter().max_by_key(|name| names.iter().filter(|other| other == name).count()) else { continue; };
+        if out.last().map_or(true, |(_, last)| last != name) { out.push((start, (*name).to_owned())); }
+    }
+    out
+}
+
 /// Clip name of the album Playlist: after the track label at the left edge, dark on the coloured bar, shortened with "…".
 /// A clip with no room for a readable piece of its name shows none.
 fn album_clip_title(p: &egui::Painter, r: Rect, view_left: f32, project: &Project, c: &Clip, name: &str, muted: bool) {
     let font = FontId::proportional(11.0);
-    let label = project.arrangement.tracks.get(c.lane).map_or(0.0, |track|
-        p.layout_no_wrap(track.name.clone(), font.clone(), TEXT()).size().x + 14.0);
-    // the track label covers the first clip of the row; while scrolled, the name stays in the visible part
-    let left = (r.left() + 5.0).max(view_left + 2.0 + label + 5.0);
+    // the track is named on the left of the lane: the clip shows only its part of the song
+    let name = match project.arrangement.tracks.get(c.lane).and_then(|track| clip_section(&track.name, name)) {
+        Some(section) if !c.audio => {
+            let (ctx, id) = (p.ctx(), egui::Id::new("album_shared_words"));
+            let frame = ctx.cumulative_pass_nr();
+            let cached = ctx.data(|d| d.get_temp::<(u64, usize)>(id)).filter(|(at, _)| *at == frame);
+            let skip = cached.map_or_else(|| {
+                let skip = shared_words(project);
+                ctx.data_mut(|d| d.insert_temp(id, (frame, skip)));
+                skip
+            }, |(_, skip)| skip);
+            skip_words(section, skip)
+        }
+        _ => name,
+    };
+    // while scrolled, the name stays in the visible part
+    let left = (r.left() + 5.0).max(view_left + 5.0);
     // the clip's own marks (REV, pitch, MUTE) keep the right end
     let marks = if !c.audio { 0.0 } else {
         (if c.reverse { 24.0 } else { 0.0 }) + (if c.pitch != 0 { 28.0 } else { 0.0 }) + (if c.mute { 30.0 } else { 0.0 })

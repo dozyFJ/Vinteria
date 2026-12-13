@@ -7660,6 +7660,8 @@ impl VinteriaApp {
                 painter.line_segment([range.left_bottom(), range.right_bottom()], Stroke::new(3.0, p_accent()));
             }
         }
+        let sections = if tracks_on_left { arrangement_ui::song_sections(&self.project) } else { Vec::new() };
+        let number_drop = if sections.is_empty() { 0.0 } else { 7.0 };
         for bar in 0..bars {
             let x = scroll.inner.x + bar as f32 * bar_w;
             if !timeline.x_range().contains(x) {
@@ -7671,9 +7673,24 @@ impl VinteriaApp {
             let name = painter.layout_no_wrap((bar + 1).to_string(),
                 FontId::proportional(if strong { 13.0 } else { 11.0 }), if strong { ink() } else { muted() });
             if x + 5.0 + name.size().x <= (x + bar_w - 2.0).min(timeline.right()) {
-                let at = pos2(x + 5.0, timeline.center().y - name.size().y * 0.5);
+                let at = pos2(x + 5.0, timeline.center().y + number_drop - name.size().y * 0.5);
                 painter.galley(at, name, ink());
             }
+        }
+        for (index, (start, name)) in sections.iter().enumerate() {
+            let at = |tick: u32| scroll.inner.x + tick as f32 / TICKS_PER_BAR as f32 * bar_w;
+            let x = at(*start);
+            let end = sections.get(index + 1).map_or(timeline.right(), |next| at(next.0));
+            let span = Rect::from_min_max(pos2(x, timeline.top() + 2.0), pos2(end - 2.0, timeline.top() + 16.0));
+            let visible = span.intersect(timeline);
+            if !visible.is_positive() { continue; }
+            painter.rect_filled(visible, 3.0, p_accent().gamma_multiply(0.22));
+            if timeline.x_range().contains(x) {
+                painter.rect_filled(Rect::from_min_size(span.min, vec2(3.0, span.height())), 0.0, p_accent());
+            }
+            // while the start of a part is scrolled away, its name stays at the left edge
+            painter.with_clip_rect(visible).text(pos2(visible.left() + 7.0, span.center().y), Align2::LEFT_CENTER,
+                name, FontId::proportional(11.0), ink());
         }
         if let Some(tick) = seek_tick.filter(|&tick| tick != pos) {
             self.m_seek(ui.ctx(), tick);
@@ -7832,15 +7849,27 @@ impl VinteriaApp {
                 if tracks_on_left {
                     let mut mute=track.mute;let mut solo=track.solo;let mut volume=track.volume;
                     let controls=Rect::from_min_max(pos2(row.left()+18.0,row.bottom()-28.0),pos2(row.right()-8.0,row.bottom()-3.0));
-                    let mut child=ui.new_child(egui::UiBuilder::new().id_salt(("album_track_controls",lane)).max_rect(controls));
-                    child.set_clip_rect(controls.intersect(names));
-                    child.spacing_mut().slider_width = (controls.width() - 72.0).max(40.0);
-                    child.spacing_mut().interact_size.y = 20.0;
-                    child.horizontal(|ui| {
-                        let mute_hit=ui.selectable_label(mute,"M");if mute_hit.clicked(){mute=!mute;}
-                        let solo_hit=ui.selectable_label(solo,"S");if solo_hit.clicked(){solo=!solo;}
-                        ui.add(egui::Slider::new(&mut volume,0.0..=1.5).show_value(false)).on_hover_text("Track volume");
-                    });
+                    let id=panel_id.with(("track_controls",lane));
+                    let paint=labels.with_clip_rect(controls.intersect(names).intersect(ui.clip_rect()));
+                    for (index,label,state,color,hint) in [(0,"M",&mut mute,RED,"Выключить дорожку"),(1,"S",&mut solo,AMBER,"Соло: слышно только эту дорожку")] {
+                        let r=Rect::from_min_size(pos2(controls.left()+index as f32*27.0,controls.center().y-10.0),vec2(24.0,20.0));
+                        let button=ui.interact(r.intersect(names),id.with(label),Sense::click()).on_hover_text(hint);
+                        if button.clicked(){*state=!*state;}
+                        paint.rect_filled(r,rr(5.0),if *state{color}else{theme::INSET().gamma_multiply(0.75)});
+                        paint.rect_stroke(r,rr(5.0),Stroke::new(1.0,if button.hovered(){ink()}else{theme::MID()}));
+                        paint.text(r.center(),Align2::CENTER_CENTER,label,FontId::proportional(fs(11.0)),if *state{theme::DARK_INK()}else{ink()});
+                    }
+                    let area=Rect::from_min_max(pos2(controls.left()+60.0,controls.center().y-10.0),pos2(controls.right()-4.0,controls.center().y+10.0));
+                    let slider=ui.interact(area.intersect(names),id.with("volume"),Sense::click_and_drag()).on_hover_text("Track volume");
+                    let rail=Rect::from_center_size(area.center(),vec2(area.width()-10.0,6.0));
+                    if let Some(point)=slider.interact_pointer_pos().filter(|_|slider.dragged()||slider.clicked()) {
+                        volume=((point.x-rail.left())/rail.width()).clamp(0.0,1.0)*1.5;
+                    }
+                    let knob=pos2(rail.left()+rail.width()*(volume/1.5).clamp(0.0,1.0),rail.center().y);
+                    paint.rect_filled(rail,3.0,theme::INSET());
+                    paint.rect_stroke(rail,3.0,Stroke::new(1.0,theme::MID()));
+                    paint.rect_filled(Rect::from_min_max(rail.min,pos2(knob.x,rail.bottom())),3.0,lane_col(lane));
+                    paint.circle_filled(knob,6.0,ink());
                     if (mute,solo,volume)!=(track.mute,track.solo,track.volume){track_updates.push((lane,mute,solo,volume));}
                     label_rect.max.y=label_rect.max.y.min(row.top()+29.0);
                 }
