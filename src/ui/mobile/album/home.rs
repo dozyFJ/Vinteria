@@ -103,11 +103,139 @@ fn ago(time: std::time::SystemTime) -> String {
     }
 }
 
+// ── pinned and liked projects ──
+
+/// Projects the user pinned or liked, kept beside the list of recent projects.
+#[derive(Default)]
+struct Marks { pins: Vec<PathBuf>, likes: Vec<PathBuf> }
+
+const MARKS_FILE: &str = "gallery_marks.txt";
+
+fn marks() -> &'static Mutex<Marks> {
+    static MARKS: OnceLock<Mutex<Marks>> = OnceLock::new();
+    MARKS.get_or_init(|| {
+        let mut marks = Marks::default();
+        for line in std::fs::read_to_string(MARKS_FILE).unwrap_or_default().lines() {
+            match line.split_once('\t') {
+                Some(("pin", path)) => marks.pins.push(path.into()),
+                Some(("like", path)) => marks.likes.push(path.into()),
+                _ => {}
+            }
+        }
+        Mutex::new(marks)
+    })
+}
+
+fn toggle_mark(path: &Path, pin: bool) {
+    let Ok(mut marks) = marks().lock() else { return };
+    let list = if pin { &mut marks.pins } else { &mut marks.likes };
+    match list.iter().position(|other| other == path) {
+        Some(at) => { list.remove(at); }
+        None => list.push(path.to_path_buf()),
+    }
+    let lines = |kind: &str, list: &[PathBuf]| list.iter().map(|path| format!("{kind}\t{}\n", path.display())).collect::<String>();
+    let _ = std::fs::write(MARKS_FILE, lines("pin", &marks.pins) + &lines("like", &marks.likes));
+}
+
+// ── listening to a project on its card ──
+
+/// Rate and longest length of the sound rendered for a card.
+const PLAYER_RATE: u32 = 22050;
+const PLAYER_SECONDS: f32 = 120.0;
+
+#[derive(Default)]
+struct Player {
+    path: Option<PathBuf>,
+    /// grows with every start and stop, so that a late render is dropped
+    ticket: u64,
+    rendered: Option<Result<Arc<crate::project::SampleData>, String>>,
+    /// set once the sound is handed to the audio engine
+    sent: Option<std::time::Instant>,
+    heard: bool,
+    seconds: f32,
+    progress: f32,
+}
+
+fn player() -> &'static Mutex<Player> {
+    static PLAYER: OnceLock<Mutex<Player>> = OnceLock::new();
+    PLAYER.get_or_init(Default::default)
+}
+
+/// Renders the song of a project file without opening it.
+fn render_preview(path: &Path) -> Result<crate::project::SampleData, String> {
+    let (mut project, _) = crate::project::Project::load(path)?;
+    project.song_mode = true;
+    project.metronome = false;
+    let bars = project.arrangement.song_end_bar();
+    if bars == 0 { return Err("в проекте нет клипов".into()); }
+    let bpm = project.bpm.clamp(20.0, 400.0);
+    let longest = (PLAYER_SECONDS * bpm / 240.0) as u32;
+    let settings = crate::audio_engine::export::ExportSettings {
+        sample_rate: PLAYER_RATE, depth: crate::audio_engine::export::BitDepth::Pcm16, bars: bars.min(longest.max(1)), tail_secs: 0.0,
+    };
+    let sound = crate::audio_engine::export::render(&project, &settings);
+    Ok(crate::project::SampleData::from_frames(PLAYER_RATE, 2, &sound))
+}
+
 enum Pick { Project(PathBuf), Backup(PathBuf), Template(usize) }
 
 struct Card { name: String, time: Option<std::time::SystemTime>, pick: Pick, accent: usize }
 
 impl VinteriaApp {
+    /// Silences the card that is playing.
+    pub(super) fn album_stop_preview(&mut self) {
+        let Ok(mut player) = player().lock() else { return };
+        if player.path.is_none() { return; }
+        if player.sent.is_some() { self.shared.send(Cmd::PreviewStop); }
+        let ticket = player.ticket + 1;
+        *player = Player { ticket, ..Default::default() };
+    }
+
+    fn album_toggle_preview(&mut self, ctx: &egui::Context, path: &Path) {
+        let same = player().lock().is_ok_and(|player| player.path.as_deref() == Some(path));
+        self.album_stop_preview();
+        if same { return; }
+        let Ok(mut state) = player().lock() else { return };
+        state.path = Some(path.to_path_buf());
+        let (ticket, path, ctx) = (state.ticket, path.to_path_buf(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| render_preview(&path))
+                .unwrap_or_else(|_| Err("не получилось отрендерить".into())).map(Arc::new);
+            if let Ok(mut state) = player().lock() {
+                if state.ticket == ticket { state.rendered = Some(result); }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Hands a finished render to the audio engine and follows it to its end.
+    fn album_follow_preview(&mut self, ctx: &egui::Context) {
+        let mut stop = false;
+        if let Ok(mut state) = player().lock() {
+            match state.rendered.take() {
+                Some(Ok(sound)) => {
+                    state.seconds = sound.mono.len() as f32 / sound.rate as f32;
+                    state.sent = Some(std::time::Instant::now());
+                    self.shared.send(Cmd::Preview(sound));
+                }
+                Some(Err(error)) => { self.status = format!("Не играет: {error}"); stop = true; }
+                None => {}
+            }
+            if let Some(sent) = state.sent {
+                let progress = f32::from_bits(self.shared.preview_pos.load(Ordering::Relaxed));
+                if (0.0..=1.0).contains(&progress) {
+                    state.heard = true;
+                    state.progress = progress;
+                } else if state.heard || sent.elapsed().as_secs() >= 2 {
+                    // the end of the song, or no sound card to play it
+                    stop = true;
+                }
+            }
+            if state.path.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(50)); }
+        }
+        if stop { self.album_stop_preview(); }
+    }
+
     pub(in crate::ui) fn album_home(&mut self, ctx: &egui::Context) {
         let error_id = egui::Id::new("m_project_save_error");
         let search_id = egui::Id::new("album_home_search");
@@ -141,6 +269,7 @@ impl VinteriaApp {
                         if self.path.is_some() || !self.project.arrangement.clips.is_empty() {
                             let label = format!("← {}", self.project.name);
                             if ui.add(egui::Button::new(label).truncate()).on_hover_text("Вернуться в открытый проект").clicked() {
+                                self.album_stop_preview();
                                 self.m_open_studio(SEC_PLAYLIST);
                             }
                         }
@@ -148,6 +277,24 @@ impl VinteriaApp {
                 });
             });
         ctx.data_mut(|d| d.insert_temp(search_id, search.clone()));
+
+        self.album_follow_preview(ctx);
+        let projects = !matches!(self.m_sec, SEC_TEMPLATES | SEC_BACKUPS);
+        let tab_id = egui::Id::new("album_home_tab");
+        let mut tab = ctx.data(|d| d.get_temp::<u8>(tab_id)).unwrap_or(0);
+        if projects {
+            egui::TopBottomPanel::top("album_home_tabs").exact_height(52.0).show_separator_line(false)
+                .frame(Frame::none().fill(p_bg()).inner_margin(Margin { left: 16.0, right: 16.0, top: 12.0, bottom: 0.0 })).show(ctx, |ui| {
+                    mobile_visuals(ui);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (index, label) in [(0, "Недавние"), (1, "Закреплённые"), (2, "Избранные")] {
+                            if ui.add(state_button(label, tab == index).min_size(vec2(160.0, 36.0))).clicked() { tab = index; }
+                        }
+                    });
+                });
+            ctx.data_mut(|d| d.insert_temp(tab_id, tab));
+        }
 
         let wanted = search.trim().to_lowercase();
         let name_of = |path: &Path| path.file_stem().map_or_else(|| "Проект".to_owned(), |name| name.to_string_lossy().into_owned());
@@ -169,6 +316,15 @@ impl VinteriaApp {
             _ => self.hub_cache.get_or_insert_with(|| hub_projects(&self.recent)).iter().enumerate()
                 .map(|(index, (path, time, _))| Card { name: name_of(path), time: Some(*time), pick: Pick::Project(path.clone()), accent: index }).collect(),
         };
+        // a search looks through every project; without one each tab shows its own
+        if projects && (wanted.is_empty() || tab != 0) {
+            if let Ok(marks) = marks().lock() {
+                cards.retain(|card| match &card.pick {
+                    Pick::Project(path) => match tab { 1 => marks.pins.contains(path), 2 => marks.likes.contains(path), _ => !marks.pins.contains(path) },
+                    _ => true,
+                });
+            }
+        }
         if !wanted.is_empty() { cards.retain(|card| card.name.to_lowercase().contains(&wanted)); }
         let files: Vec<_> = cards.iter().filter_map(|card| match &card.pick {
             Pick::Project(path) | Pick::Backup(path) => card.time.map(|time| (path.clone(), time)),
@@ -177,34 +333,56 @@ impl VinteriaApp {
         request_thumbs(ctx, &files);
 
         let mut picked = None;
+        let mut action = None;
         egui::CentralPanel::default().frame(Frame::none().fill(p_bg()).inner_margin(Margin { left: 16.0, right: 8.0, top: 14.0, bottom: 0.0 })).show(ctx, |ui| {
             mobile_visuals(ui);
             if let Some(error) = ui.data(|d| d.get_temp::<String>(error_id)) {
                 ui.colored_label(RED, lang::ru_message(&error));
             }
+            if !self.status.is_empty() && self.status.starts_with("Не играет") {
+                ui.colored_label(RED, &self.status);
+            }
             if cards.is_empty() {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| ui.label(RichText::new(if !wanted.is_empty() { "Ничего не найдено" }
-                    else if self.m_sec == SEC_BACKUPS { "Резервных копий пока нет" } else { "Проектов пока нет. Нажми «Новый проект»" }).size(fs(16.0)).color(muted())));
+                    else if self.m_sec == SEC_BACKUPS { "Резервных копий пока нет" }
+                    else if projects && tab == 1 { "Пока ничего не закреплено. Нажми на булавку на карточке" }
+                    else if projects && tab == 2 { "Пока нет избранного. Нажми на сердечко на карточке" }
+                    else { "Проектов пока нет. Нажми «Новый проект»" }).size(fs(16.0)).color(muted())));
                 return;
             }
             const GAP: f32 = 14.0;
             let full = ui.available_width() - 16.0;
             let columns = ((full + GAP) / (250.0 + GAP)).floor().max(1.0) as usize;
             let width = ((full - GAP * (columns - 1) as f32) / columns as f32).floor();
-            let height = (width * 0.46).round() + 56.0;
-            ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-            egui::ScrollArea::vertical().id_salt(("album_home_grid", self.m_sec)).auto_shrink([false, false])
-                .show_rows(ui, height, cards.len().div_ceil(columns), |ui, rows| {
-                    for row in rows {
-                        ui.horizontal(|ui| {
-                            for card in cards.iter().skip(row * columns).take(columns) {
-                                if project_card(ui, vec2(width, height), card).clicked() { picked = Some(card); }
-                            }
-                        });
+            let height = (width * 0.80).round();
+            // bento: the newest project is big, two more are wide
+            let spans: Vec<(usize, usize)> = (0..cards.len()).map(|index| match index {
+                0 if projects && columns >= 3 => (2, 2),
+                1 | 7 if projects && columns >= 4 => (2, 1),
+                _ => (1, 1),
+            }).collect();
+            let (places, rows) = bento(&spans, columns);
+            egui::ScrollArea::vertical().id_salt(("album_home_grid", self.m_sec, tab)).auto_shrink([false, false]).show(ui, |ui| {
+                let (area, _) = ui.allocate_exact_size(vec2(full, rows as f32 * (height + GAP)), Sense::hover());
+                for ((card, &(column, row)), &(wide, tall)) in cards.iter().zip(&places).zip(&spans) {
+                    let rect = Rect::from_min_size(area.min + vec2(column as f32 * (width + GAP), row as f32 * (height + GAP)),
+                        vec2(wide as f32 * (width + GAP) - GAP, tall as f32 * (height + GAP) - GAP));
+                    if !ui.is_rect_visible(rect) { continue; }
+                    match project_card(ui, rect, card) {
+                        Some(Act::Open) => picked = Some(card),
+                        Some(other) => if let Pick::Project(path) | Pick::Backup(path) = &card.pick { action = Some((other, path.clone())); },
+                        None => {}
                     }
-                });
+                }
+            });
         });
+        match action {
+            Some((Act::Pin, path)) => toggle_mark(&path, true),
+            Some((Act::Like, path)) => toggle_mark(&path, false),
+            Some((Act::Listen, path)) => { self.status.clear(); self.album_toggle_preview(ctx, &path); }
+            _ => {}
+        }
 
         if create && self.m_save_pending_project(ctx) {
             self.new_project();
@@ -221,12 +399,62 @@ impl VinteriaApp {
     }
 }
 
-fn project_card(ui: &mut Ui, size: egui::Vec2, card: &Card) -> Response {
-    let (rect, hit) = ui.allocate_exact_size(size, Sense::click());
+/// What was pressed on a card.
+enum Act { Open, Pin, Like, Listen }
+
+/// Where each card goes: every one takes the first free place from the top. Returns the places and the rows used.
+fn bento(spans: &[(usize, usize)], columns: usize) -> (Vec<(usize, usize)>, usize) {
+    let mut taken: Vec<Vec<bool>> = Vec::new();
+    let mut places = Vec::with_capacity(spans.len());
+    let mut first_free_row = 0;
+    for &(wide, tall) in spans {
+        let wide = wide.min(columns);
+        let mut row = first_free_row;
+        let column = loop {
+            while taken.len() < row + tall { taken.push(vec![false; columns]); }
+            let free = (0..=columns - wide).find(|&column| (row..row + tall).all(|y| (column..column + wide).all(|x| !taken[y][x])));
+            match free { Some(column) => break column, None => row += 1 }
+        };
+        for line in &mut taken[row..row + tall] { line[column..column + wide].fill(true); }
+        places.push((column, row));
+        while taken.get(first_free_row).is_some_and(|line| line.iter().all(|&cell| cell)) { first_free_row += 1; }
+    }
+    (places, taken.len())
+}
+
+fn card_button(ui: &mut Ui, id: egui::Id, rect: Rect, hint: &str) -> (Response, egui::Painter) {
+    let hit = ui.interact(rect, id, Sense::click()).on_hover_text(hint);
+    let p = ui.painter().clone();
+    p.rect_filled(rect, rr(8.0), if hit.hovered() { selected_fill() } else { card_fill() });
+    (hit, p)
+}
+
+fn draw_heart(p: &egui::Painter, c: Pos2, color: Color32) {
+    for x in [-3.6, 3.6] { p.circle_filled(c + vec2(x, -2.2), 4.2, color); }
+    p.add(Shape::convex_polygon(vec![c + vec2(-7.4, -0.4), c + vec2(7.4, -0.4), c + vec2(0.0, 7.6)], color, Stroke::NONE));
+}
+
+fn draw_pin(p: &egui::Painter, c: Pos2, color: Color32) {
+    p.rect_filled(Rect::from_center_size(c + vec2(0.0, -4.0), vec2(8.0, 9.0)), 1.5, color);
+    p.rect_filled(Rect::from_center_size(c + vec2(0.0, 1.5), vec2(14.0, 3.0)), 1.0, color);
+    p.line_segment([c + vec2(0.0, 2.0), c + vec2(0.0, 9.0)], Stroke::new(2.0_f32, color));
+}
+
+fn clock(seconds: f32) -> String {
+    let seconds = seconds.max(0.0) as u32;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn project_card(ui: &mut Ui, rect: Rect, card: &Card) -> Option<Act> {
+    let id = ui.id().with(("card", &card.name, card.accent));
+    let hit = ui.interact(rect, id, Sense::click());
+    let mut act = None;
+    let project = matches!(card.pick, Pick::Project(_));
+    let listen = !matches!(card.pick, Pick::Template(_));
     let hover = ui.ctx().animate_bool_with_time(hit.id.with("hover"), hit.hovered(), 0.10);
     let p = ui.painter_at(rect.expand(1.0));
     p.rect_filled(rect, rr(11.0), tint(card_fill(), selected_fill(), hover * 0.6));
-    let picture = Rect::from_min_max(rect.min + vec2(6.0, 6.0), pos2(rect.right() - 6.0, rect.bottom() - 50.0));
+    let picture = Rect::from_min_max(rect.min + vec2(6.0, 6.0), pos2(rect.right() - 6.0, rect.bottom() - if listen { 94.0 } else { 50.0 }));
     p.rect_filled(picture, rr(8.0), theme::ROLL_BLACK());
     let file = match &card.pick { Pick::Project(path) | Pick::Backup(path) => Some(path), Pick::Template(_) => None };
     let ready = file.and_then(|path| thumbs().lock().ok().and_then(|state| state.ready.get(path).map(|entry| entry.1.clone())));
@@ -234,7 +462,8 @@ fn project_card(ui: &mut Ui, size: egui::Vec2, card: &Card) -> Response {
     match &ready {
         Some(Some(thumb)) if thumb.rows > 0 => {
             // few tracks keep a normal height instead of filling the picture
-            let area = picture.shrink(7.0);
+            let mut area = picture.shrink(7.0);
+            area.min.y += 36.0;
             let step = area.height() / f32::from(thumb.rows.max(5));
             for &(row, start, end) in &thumb.clips {
                 let top = area.top() + f32::from(row) * step;
@@ -256,9 +485,49 @@ fn project_card(ui: &mut Ui, size: egui::Vec2, card: &Card) -> Response {
         None => {}
     }
     if hover > 0.0 { p.rect_stroke(rect, rr(11.0), Stroke::new(1.5, p_accent().gamma_multiply(hover))); }
-    let text = Rect::from_min_max(pos2(rect.left() + 12.0, picture.bottom()), pos2(rect.right() - 10.0, rect.bottom()));
-    fit_label(&p, text, picture.bottom() + 16.0, &card.name, ink(), fs(14.0));
+    let text = Rect::from_min_max(pos2(rect.left() + 12.0, rect.bottom() - 50.0), pos2(rect.right() - 10.0, rect.bottom()));
+    fit_label(&p, text, text.top() + 16.0, &card.name, ink(), fs(14.0));
     info.push_str(&card.time.map_or_else(|| "Шаблон".to_owned(), ago));
-    fit_label(&p, text, picture.bottom() + 35.0, &info, muted(), fs(12.0));
-    hit.on_hover_text(&card.name)
+    fit_label(&p, text, text.top() + 35.0, &info, muted(), fs(12.0));
+    let clicked = hit.on_hover_text(&card.name).clicked();
+    if let Some(path) = file {
+        let size = vec2(34.0, 34.0);
+        let edit = Rect::from_min_size(picture.min + vec2(6.0, 6.0), size);
+        let (button, p) = card_button(ui, id.with("edit"), edit, "Редактировать");
+        icon(&p, Icon::Pencil, edit.center(), p_accent());
+        if button.clicked() { act = Some(Act::Open); }
+        if project {
+            let (pinned, liked) = marks().lock().map_or((false, false), |marks| (marks.pins.contains(path), marks.likes.contains(path)));
+            let pin = Rect::from_min_size(pos2(picture.right() - 40.0, picture.top() + 6.0), size);
+            let (button, p) = card_button(ui, id.with("pin"), pin, if pinned { "Открепить" } else { "Закрепить" });
+            draw_pin(&p, pin.center(), if pinned { theme::lane_col(1) } else { muted() });
+            if button.clicked() { act = Some(Act::Pin); }
+            let like = pin.translate(vec2(-40.0, 0.0));
+            let (button, p) = card_button(ui, id.with("like"), like, if liked { "Убрать из избранного" } else { "В избранное" });
+            draw_heart(&p, like.center(), if liked { theme::lane_col(0) } else { muted() });
+            if button.clicked() { act = Some(Act::Like); }
+        }
+        // the player row
+        let (playing, loading, seconds, progress) = player().lock().map_or((false, false, 0.0, 0.0), |player| {
+            let this = player.path.as_ref() == Some(path);
+            (this, this && player.sent.is_none(), if this { player.seconds } else { 0.0 }, if this { player.progress } else { 0.0 })
+        });
+        let total = if seconds > 0.0 { seconds } else {
+            ready.as_ref().and_then(|thumb| thumb.as_ref()).map_or(0.0, |thumb| thumb.bars as f32 * 240.0 / thumb.bpm.max(20.0))
+        };
+        let row = Rect::from_min_max(pos2(rect.left() + 8.0, picture.bottom() + 6.0), pos2(rect.right() - 10.0, picture.bottom() + 40.0));
+        let play = Rect::from_min_size(row.min, size);
+        let button = ui.interact(play, id.with("listen"), Sense::click()).on_hover_text(if playing { "Остановить" } else { "Слушать" });
+        let p = ui.painter();
+        p.circle_filled(play.center(), if button.hovered() { 17.0 } else { 16.0 }, p_accent());
+        icon(p, if playing { Icon::Pause } else { Icon::Play }, play.center(), on_accent());
+        if button.clicked() { act = Some(Act::Listen); }
+        let label = if loading { "готовлю…".to_owned() } else { format!("{} / {}", clock(progress * total), clock(total)) };
+        let shown = p.text(pos2(row.right(), play.center().y), Align2::RIGHT_CENTER, label, FontId::proportional(fs(11.0)), muted());
+        let bar = Rect::from_min_max(pos2(play.right() + 10.0, play.center().y - 2.0), pos2((shown.left() - 10.0).max(play.right() + 11.0), play.center().y + 2.0));
+        p.rect_filled(bar, 2.0, theme::INSET());
+        p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * progress, bar.height())), 2.0, p_accent());
+    }
+    if clicked && act.is_none() { act = Some(Act::Open); }
+    act
 }

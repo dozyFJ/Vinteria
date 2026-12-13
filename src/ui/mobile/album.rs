@@ -81,6 +81,8 @@ fn side_panel_body(ui:&Ui)->f32 { (ui.ctx().screen_rect().bottom()-12.0-ui.curso
 impl VinteriaApp {
     pub(super) fn album_workspace(&mut self, ctx: &egui::Context) {
         esc_begin(ctx);
+        // a card of the start screen may still be playing
+        self.album_stop_preview();
         if toolbar_requested(ctx,"Metronome"){self.project.metronome=!self.project.metronome;}
         if toolbar_requested(ctx,"Record microphone to audio track"){self.m_voice_record();}
         if toolbar_requested(ctx,"Record notes in Piano Roll"){self.rec_mode=0;self.m_toggle_studio_record(ctx);}
