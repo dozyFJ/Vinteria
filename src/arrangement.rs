@@ -211,10 +211,12 @@ pub struct Clip {
     /// Volume multiplier for MIDI and audio clips.
     #[serde(default = "unit_gain")]
     pub gain: f32,
-    /// audio clips: the project tempo the clip was laid out at; a different tempo now speeds the sound up or slows it down
-    /// so that the clip keeps filling the same musical length (0 = not stamped yet)
+    /// audio clips: the project tempo the clip was laid out at, which is also the tempo of its sound (0 = not stamped yet)
     #[serde(default)]
     pub warp: f32,
+    /// audio clips: the sound follows the tempo of the project and its pitch can change without changing its speed
+    #[serde(default)]
+    pub keep: bool,
 }
 
 fn unit_gain() -> f32 {
@@ -223,7 +225,7 @@ fn unit_gain() -> f32 {
 
 impl Clip {
     pub fn new(pattern: usize, lane: usize, start: u32, len: u32, audio: bool) -> Clip {
-        Clip { pattern, lane, start, len: len.max(1), audio, offset: 0, gain: 1.0, mute: false, reverse: false, fade_in: 0, fade_out: 0, pitch: 0, warp: 0.0 }
+        Clip { pattern, lane, start, len: len.max(1), audio, offset: 0, gain: 1.0, mute: false, reverse: false, fade_in: 0, fade_out: 0, pitch: 0, warp: 0.0, keep: false }
     }
     /// a clip `bars` bars long that starts on bar `start_bar`
     pub fn bars(pattern: usize, lane: usize, start_bar: u32, bars: u32, audio: bool) -> Clip {

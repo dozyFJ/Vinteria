@@ -1119,8 +1119,9 @@ impl VinteriaApp {
                         let stretch=devices_ui::album_audio_clip(ui,&mut self.project,&mut self.arr,&mut self.lib,&self.shared,index,&mut bars);
                         ui.data_mut(|d|d.insert_temp(length_id,(index,clip.len,bars)));
                         if stretch {
-                            match self.album_apply_stretch(index,(bars*TICKS_PER_BAR as f32).round().max(1.0)as u32){
-                                Ok(())=>self.status="Audio stretched into a new sample; original file preserved".into(),
+                            self.m_playlist_undo_step();
+                            match self.project.stretch_clip(index,(bars*TICKS_PER_BAR as f32).round().max(1.0)as u32){
+                                Ok(())=>self.status="Звук растянут, высота прежняя. Файл не изменён".into(),
                                 Err(error)=>self.status=error,
                             }
                         }
@@ -1128,30 +1129,6 @@ impl VinteriaApp {
                 });
             });
         close || esc_layer(ctx,id)
-    }
-
-    fn album_apply_stretch(&mut self,index:usize,len:u32)->Result<(),String>{
-        let clip=*self.project.arrangement.clips.get(index).ok_or("Clip no longer exists")?;
-        let edited=crate::arrangement::Clip{len,offset:0,warp:self.project.bpm,..clip};
-        if !self.project.arrangement.can_place(&edited,Some(index)){return Err("Not enough room: move the next clip first".into());}
-        let source=self.project.audio_pool.get(clip.pattern).and_then(|s|s.data.as_ref()).ok_or("Sample is not loaded")?;
-        let ref_bpm=if clip.warp>0.0{clip.warp}else{self.project.bpm};
-        let offset=(clip.offset as f64/crate::sequencer::PPQ as f64*60.0/ref_bpm as f64*source.rate as f64).round()as usize;
-        let frames=(clip.len as f64/crate::sequencer::PPQ as f64*60.0/self.project.bpm as f64*source.rate as f64).round()as usize;
-        let target=(len as f64/crate::sequencer::PPQ as f64*60.0/self.project.bpm as f64*source.rate as f64).round()as usize;
-        let data=stretch_pcm(source,offset,frames,target)?;
-        let dir=std::env::current_dir().map_err(|e|e.to_string())?.join("samples").join("Edits");
-        std::fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
-        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
-        let path=dir.join(format!("Stretch-{stamp}.wav"));
-        let spec=hound::WavSpec{channels:1,sample_rate:data.rate,bits_per_sample:32,sample_format:hound::SampleFormat::Float};
-        let mut writer=hound::WavWriter::create(&path,spec).map_err(|e|e.to_string())?;
-        for &sample in &data.mono{writer.write_sample(sample).map_err(|e|e.to_string())?;}
-        writer.finalize().map_err(|e|e.to_string())?;
-        self.m_playlist_undo_step();
-        let pool=self.project.pool_index("Stretched audio",&path.to_string_lossy(),std::sync::Arc::new(data));
-        self.project.arrangement.clips[index]=crate::arrangement::Clip{pattern:pool,fade_in:clip.fade_in.min(len),fade_out:clip.fade_out.min(len),..edited};
-        Ok(())
     }
 
     /// The mixer (left), the Piano Roll (right) and the Drum Rack are too wide to be open together: the one opened last replaces the others.
@@ -1282,35 +1259,6 @@ impl VinteriaApp {
                 });
             });
         tapped
-    }
-}
-
-fn stretch_pcm(source:&crate::project::SampleData,offset:usize,frames:usize,target:usize)->Result<crate::project::SampleData,String>{
-    if frames==0 || target==0 || target>12_000_000 || offset>=source.mono.len(){return Err("Invalid or excessively long stretch range".into());}
-    let available=frames.min(source.mono.len()-offset);
-    let mono=(0..target).map(|i|{
-        let x=i as f64/target as f64*frames as f64;
-        let a=x.floor()as usize;
-        if a>=available{return 0.0;}
-        let b=(a+1).min(available-1);
-        let t=(x-a as f64)as f32;
-        source.mono[offset+a]*(1.0-t)+source.mono[offset+b]*t
-    }).collect();
-    Ok(crate::project::SampleData{rate:source.rate,mono})
-}
-
-#[cfg(test)]
-mod tests{
-    use super::*;
-    #[test]
-    fn stretch_preserves_source_and_resamples_the_selected_range(){
-        let src=crate::project::SampleData{rate:8,mono:vec![0.0,0.25,0.5,0.75,1.0,0.75,0.5,0.25]};
-        let out=stretch_pcm(&src,2,4,8).unwrap();
-        assert_eq!(out.rate,8);assert_eq!(out.mono.len(),8);
-        assert_eq!(out.mono[0],0.5);assert_eq!(out.mono[2],0.75);
-        assert_eq!(src.mono.len(),8);
-        assert!(stretch_pcm(&src,9,4,8).is_err());
-        assert!(stretch_pcm(&src,0,4,12_000_001).is_err());
     }
 }
 

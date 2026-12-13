@@ -5,6 +5,7 @@ pub mod dsp;
 pub mod fastmath;
 pub mod export;
 pub mod monitor;
+pub mod stretch;
 
 use crate::effects::{Biquad, Compressor, Delay, Limiter};
 use crate::instruments::bass808::Bass808;
@@ -193,9 +194,11 @@ impl LaneSyn {
 }
 
 /// Playback of one audio-track clip.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct AudioVoice {
     active: bool,
+    /// the stretched sound of a clip that keeps its tempo; None: the sound of the pool as it is
+    sound: Option<Arc<SampleData>>,
     pool: usize,
     lane: usize,
     pos: f64,
@@ -223,6 +226,7 @@ struct ClipFx {
     pitch: i8,
     len: u32,
     warp: f32,
+    keep: bool,
 }
 
 impl Engine {
@@ -660,7 +664,7 @@ impl Engine {
                     let inside = seek && st > start && st < end;
                     if (st == start || inside) && !proj.arrangement.muted(clip.lane) && !clip.mute {
                         let sample_rate = self.sr;
-                        let voice = self.start_audio(clip.pattern, clip.lane, abs + (end - st) as u64, clip.offset, clip.gain, ClipFx { reverse: clip.reverse, fade_in: clip.fade_in, fade_out: clip.fade_out, pitch: clip.pitch, len: clip.len, warp: clip.warp });
+                        let voice = self.start_audio(clip.pattern, clip.lane, abs + (end - st) as u64, clip.offset, clip.gain, ClipFx { reverse: clip.reverse, fade_in: clip.fade_in, fade_out: clip.fade_out, pitch: clip.pitch, len: clip.len, warp: clip.warp, keep: clip.keep });
                         if inside {
                             let rate = proj.audio_pool.get(clip.pattern).and_then(|sample| sample.data.as_ref())
                                 .map_or(0.0, |sample| sample.rate as f64);
@@ -747,27 +751,25 @@ impl Engine {
         let idx = self.audio.iter().position(|v| !v.active).unwrap_or(0);
         // a clip that was cut in two starts playing its sample where the first half ended
         let ref_bpm = if fx.warp > 0.0 { fx.warp as f64 } else { self.project.bpm.max(20.0) as f64 };
-        // the project tempo does not change how fast or how high a recorded sound plays
-        let warp_ratio = 1.0f64;
-        let start = if offset_ticks > 0 {
-            let rate = self.project.audio_pool.get(pool).and_then(|r| r.data.as_deref()).map_or(0.0, |d| d.rate as f64);
-            offset_ticks as f64 / PPQ as f64 * 60.0 / ref_bpm * rate
-        } else {
-            0.0
-        };
         let tr = self.project.arrangement.tracks.get(lane).map_or(0, |t| t.transpose) + fx.pitch as i32;
+        let source = self.project.audio_pool.get(pool).and_then(|r| r.data.as_ref());
+        // a clip that keeps its tempo plays a sound that was made longer (or shorter) beforehand; until that is ready, the plain one
+        let factor = if fx.keep { stretch::factor_of(fx.warp, self.project.bpm, tr) } else { None };
+        let sound = source.zip(factor).and_then(|(source, factor)| stretch::ready(source, factor));
+        let longer = if sound.is_some() { factor.unwrap_or(1.0) } else { 1.0 };
+        let (rate, frames) = sound.as_ref().or(source).map_or((0.0, 0.0), |d| (d.rate as f64, d.mono.len() as f64));
+        let start = offset_ticks as f64 / PPQ as f64 * 60.0 / ref_bpm * rate * longer;
         let spt = 60.0 / (self.project.bpm.max(20.0) as f64 * PPQ as f64) * self.sr as f64;
-        let rate = self.project.audio_pool.get(pool).and_then(|r| r.data.as_deref()).map_or(0.0, |d| d.rate as f64);
         let len_s = if fx.len > 0 { fx.len as f64 * spt } else { f64::MAX };
         // a reversed clip plays the stretch of the sound that the clip covers, from its end back to its start
         let (pos, rev) = if fx.reverse && fx.len > 0 {
             let secs = fx.len as f64 / PPQ as f64 * 60.0 / self.project.bpm.max(20.0) as f64 * 2f64.powf(tr as f64 / 12.0);
-            let end = (start + secs * rate).min(self.project.audio_pool.get(pool).and_then(|r| r.data.as_deref()).map_or(0.0, |d| d.mono.len() as f64 - 2.0));
+            let end = (start + secs * rate).min(frames - 2.0);
             (end.max(start), true)
         } else {
             (start, false)
         };
-        self.audio[idx] = AudioVoice { active: true, pool, lane, pos, end_abs, fade: 1.0, mul: 2f64.powf(tr as f64 / 12.0) * warp_ratio, gain: gain * self.project.arrangement.tracks.get(lane).map_or(1.0, |t| t.volume), rev, start_pos: start, elapsed: 0.0, len_s, fade_in_s: fx.fade_in as f64 * spt, fade_out_s: fx.fade_out as f64 * spt };
+        self.audio[idx] = AudioVoice { active: true, sound, pool, lane, pos, end_abs, fade: 1.0, mul: 2f64.powf(tr as f64 / 12.0), gain: gain * self.project.arrangement.tracks.get(lane).map_or(1.0, |t| t.volume), rev, start_pos: start, elapsed: 0.0, len_s, fade_in_s: fx.fade_in as f64 * spt, fade_out_s: fx.fade_out as f64 * spt };
         &mut self.audio[idx]
     }
 
@@ -964,11 +966,12 @@ impl Engine {
             }
             let mut au = 0.0;
             let mut rendered_mix = 0.0f32;
+            let (mut au_side, mut rendered_side, mut ins_side) = (0.0f32, 0.0f32, [0.0f32; NUM_INSERTS]);
             for v in self.audio.iter_mut() {
                 if !v.active || self.paused {
                     continue;
                 }
-                let Some(sd) = proj.audio_pool.get(v.pool).and_then(|r| r.data.as_deref()) else {
+                let Some(sd) = v.sound.as_deref().or_else(|| proj.audio_pool.get(v.pool).and_then(|r| r.data.as_deref())) else {
                     v.active = false;
                     continue;
                 };
@@ -987,12 +990,24 @@ impl Engine {
                     cg = cg.min(((v.len_s - v.elapsed) / v.fade_out_s).clamp(0.0, 1.0) as f32);
                 }
                 v.elapsed += 1.0;
-                let x = dsp::hermite(&sd.mono, i, fr) * v.fade * v.gain * cg * self.lane_auto.get(v.lane).copied().unwrap_or(1.0);
+                let level = v.fade * v.gain * cg * self.lane_auto.get(v.lane).copied().unwrap_or(1.0);
+                let x = dsp::hermite(&sd.mono, i, fr) * level;
+                // what the left side has more than the middle, and the right one less
+                let wide = sd.side.as_ref().map_or(0.0, |side| dsp::hermite(side, i, fr) * level);
                 let track = proj.arrangement.tracks.get(v.lane);
                 match track.and_then(|track| track.output) {
-                    Some(o) => ins_mono[o.min(NUM_INSERTS - 1)] += x * proj.channels[crate::mixer::CH_AUDIO].volume,
-                    None if track.is_some_and(|track| track.rendered_mix) => rendered_mix += x,
-                    None => au += x,
+                    Some(o) => {
+                        ins_mono[o.min(NUM_INSERTS - 1)] += x * proj.channels[crate::mixer::CH_AUDIO].volume;
+                        ins_side[o.min(NUM_INSERTS - 1)] += wide * proj.channels[crate::mixer::CH_AUDIO].volume;
+                    }
+                    None if track.is_some_and(|track| track.rendered_mix) => {
+                        rendered_mix += x;
+                        rendered_side += wide;
+                    }
+                    None => {
+                        au += x;
+                        au_side += wide;
+                    }
                 }
                 let step = sd.rate as f64 / sr as f64 * if v.mul > 0.0 { v.mul } else { 1.0 };
                 if v.rev {
@@ -1008,19 +1023,20 @@ impl Engine {
                 }
             }
             raw[crate::mixer::CH_AUDIO] = au;
-            let (mut ml, mut mr, mut sl, mut sr_) = (rendered_mix, rendered_mix, 0.0f32, 0.0f32);
+            let (mut ml, mut mr, mut sl, mut sr_) = (rendered_mix + rendered_side, rendered_mix - rendered_side, 0.0f32, 0.0f32);
             // the envelope falls back in about 0.22 s
             self.duck_env *= 1.0 - 4.5 / sr;
             let mut ins_l = [0.0f32; NUM_INSERTS];
             let mut ins_r = [0.0f32; NUM_INSERTS];
             for i in 0..NUM_INSERTS {
-                ins_l[i] = ins_mono[i] * std::f32::consts::FRAC_1_SQRT_2;
-                ins_r[i] = ins_mono[i] * std::f32::consts::FRAC_1_SQRT_2;
+                ins_l[i] = (ins_mono[i] + ins_side[i]) * std::f32::consts::FRAC_1_SQRT_2;
+                ins_r[i] = (ins_mono[i] - ins_side[i]) * std::f32::consts::FRAC_1_SQRT_2;
             }
             for c in 0..NUM_CH {
                 self.gain_s[c] += (gains[c] - self.gain_s[c]) * 0.003;
                 let s = raw[c] * self.gain_s[c];
-                let (l, r) = (s * pan_l[c], s * pan_r[c]);
+                let wide = if c == crate::mixer::CH_AUDIO { au_side * self.gain_s[c] } else { 0.0 };
+                let (l, r) = ((s + wide) * pan_l[c], (s - wide) * pan_r[c]);
                 match route[c] {
                     Some(i) => {
                         ins_l[i] += l;
@@ -1067,9 +1083,9 @@ impl Engine {
                 if *active {
                     let i = *pos as usize;
                     if i + 1 < s.mono.len() {
-                        let v = s.mono[i] * 0.8 * self.preview_gain;
-                        ml += v;
-                        mr += v;
+                        let wide = s.side.as_ref().map_or(0.0, |side| side[i]);
+                        ml += (s.mono[i] + wide) * 0.8 * self.preview_gain;
+                        mr += (s.mono[i] - wide) * 0.8 * self.preview_gain;
                         *pos += s.rate as f64 / sr as f64;
                     } else {
                         *active = false;
@@ -1167,7 +1183,7 @@ mod tests {
         project.song_mode = true;
         project.audio_pool.push(crate::project::SampleRef {
             name: "pause test".into(), path: "pause-test.wav".into(),
-            data: Some(Arc::new(crate::project::SampleData { rate: 48000, mono: vec![0.25; 48000] })),
+            data: Some(Arc::new(crate::project::SampleData { rate: 48000, mono: vec![0.25; 48000], side: None })),
         });
         let mut engine = Engine::new(48000.0);
         engine.set_project(Arc::new(project));
@@ -1184,7 +1200,7 @@ mod tests {
         engine.apply(Cmd::Play);
         engine.render(&mut out);
         assert!(engine.audio[0].pos > at);
-        engine.apply(Cmd::Preview(Arc::new(crate::project::SampleData { rate: 48000, mono: vec![0.25; 48000] })));
+        engine.apply(Cmd::Preview(Arc::new(crate::project::SampleData { rate: 48000, mono: vec![0.25; 48000], side: None })));
         engine.apply(Cmd::Stop);
         assert!(engine.preview.is_none(), "Stop also silences the browser preview");
         for _ in 0..4 { engine.render(&mut out); }
@@ -1215,7 +1231,7 @@ mod tests {
         let mut e = Engine::new(48000.0);
         e.set_project(Arc::new(Project::default()));
         let mono: Vec<f32> = (0..48000).map(|i| (i as f32 * 0.05).sin() * 0.8).collect();
-        let data = Arc::new(crate::project::SampleData { rate: 48000, mono });
+        let data = Arc::new(crate::project::SampleData { rate: 48000, mono, side: None });
         assert!(e.preview_progress().is_none());
         e.apply(Cmd::Preview(data.clone()));
         let mut buf = vec![0.0f32; 4800 * 2];
@@ -1604,7 +1620,7 @@ mod tests {
         let mono: Vec<f32> = (0..n).map(|i| (i as f32 * 0.05).sin() * 0.9 * (1.0 - i as f32 / n as f32)).collect();
         let mut p = Project::default();
         p.arrangement.tracks = Arrangement::default_tracks();
-        p.audio_pool = vec![SampleRef { name: "t".into(), path: String::new(), data: Some(std::sync::Arc::new(SampleData { rate: 48000, mono })) }];
+        p.audio_pool = vec![SampleRef { name: "t".into(), path: String::new(), data: Some(std::sync::Arc::new(SampleData { rate: 48000, mono, side: None })) }];
         let lane = p.arrangement.tracks.iter().position(|t| t.kind == crate::arrangement::TrackKind::Audio).unwrap();
         let mut c = Clip::new(0, lane, 0, 96, true); // a quarter bar: 0.43 s at 140 bpm
         edit(&mut c);
@@ -1703,7 +1719,7 @@ mod tests {
             let t = &mut p.arrangement.tracks[0];
             t.instrument = Some(Track::Sampler);
             t.blank = false;
-            t.sampler.sample = Some(SampleRef { name: "t".into(), path: String::new(), data: Some(std::sync::Arc::new(SampleData { rate: 48000, mono })) });
+            t.sampler.sample = Some(SampleRef { name: "t".into(), path: String::new(), data: Some(std::sync::Arc::new(SampleData { rate: 48000, mono, side: None })) });
         }
         assert!(p.sampler.sample.is_none(), "the shared sample is empty: the sound must come from the track");
         let mut pat = Pattern::new("x", 16);
@@ -1755,7 +1771,7 @@ mod tests {
         use crate::project::{SampleData, SampleRef};
         let mut p = Project::default();
         let mono: Vec<f32> = (0..96000).map(|i| (i as f32 * 0.05).sin() * 0.8).collect();
-        p.audio_pool.push(SampleRef { name: "tone".into(), path: "tone.wav".into(), data: Some(Arc::new(SampleData { rate: 48000, mono })) });
+        p.audio_pool.push(SampleRef { name: "tone".into(), path: "tone.wav".into(), data: Some(Arc::new(SampleData { rate: 48000, mono, side: None })) });
         p.arrangement.tracks = crate::arrangement::Arrangement::default_tracks();
         p.arrangement.clips.push(Clip::bars(0, 4, 0, 1, true));
         p.song_mode = true;
@@ -1769,7 +1785,7 @@ mod tests {
         use crate::arrangement::Clip;
         use crate::project::{SampleData, SampleRef};
         let mut p = Project::default();
-        p.audio_pool.push(SampleRef { name: "tone".into(), path: "t.wav".into(), data: Some(Arc::new(SampleData { rate: 48000, mono: vec![0.5; 96000] })) });
+        p.audio_pool.push(SampleRef { name: "tone".into(), path: "t.wav".into(), data: Some(Arc::new(SampleData { rate: 48000, mono: vec![0.5; 96000], side: None })) });
         p.arrangement.tracks = crate::arrangement::Arrangement::default_tracks();
         p.arrangement.tracks[4].mute = true;
         p.arrangement.clips.push(Clip::bars(0, 4, 0, 1, true));
@@ -1803,7 +1819,7 @@ mod tests {
         use crate::arrangement::Clip;
         use crate::project::{SampleData, SampleRef};
         let mut p = Project::default();
-        p.audio_pool.push(SampleRef { name: "t".into(), path: "t.wav".into(), data: Some(Arc::new(SampleData { rate: 48000, mono: vec![0.5; 96000] })) });
+        p.audio_pool.push(SampleRef { name: "t".into(), path: "t.wav".into(), data: Some(Arc::new(SampleData { rate: 48000, mono: vec![0.5; 96000], side: None })) });
         p.arrangement.tracks = crate::arrangement::Arrangement::default_tracks();
         p.arrangement.tracks[4].output = Some(0);
         p.arrangement.clips.push(Clip::bars(0, 4, 0, 1, true));

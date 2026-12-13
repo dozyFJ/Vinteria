@@ -690,10 +690,7 @@ fn make_clip_unique(project: &mut Project, index: usize) -> Result<String, Strin
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let stamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
     let path = dir.join(format!("Unique-{stamp}.wav"));
-    let spec = hound::WavSpec { channels: 1, sample_rate: data.rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
-    let mut writer = hound::WavWriter::create(&path, spec).map_err(|e| e.to_string())?;
-    for &value in &data.mono { writer.write_sample(value).map_err(|e| e.to_string())?; }
-    writer.finalize().map_err(|e| e.to_string())?;
+    data.write(&path)?;
     project.arrangement.clips[index].pattern = project.pool_index(&name, &path.to_string_lossy(), data);
     Ok(name)
 }
@@ -782,9 +779,37 @@ pub(super) fn album_audio_clip(ui: &mut Ui, project: &mut Project, state: &mut A
             super::toggle_button(ui, &mut clip.mute, "Без звука");
             let changed = (*bars * crate::sequencer::TICKS_PER_BAR as f32).round().max(1.0) as u32 != clip.len;
             stretch = ui.add_enabled(changed, egui::Button::new(ru("Apply stretch")))
-                .on_hover_text(ru("Resampling stretch changes pitch and duration together. Pitch can also be adjusted below."))
+                .on_hover_text("Звук станет этой длины, высота останется прежней")
                 .on_disabled_hover_text("Сначала поверни «Длина»").clicked();
         });
+        let clip = project.arrangement.clips[index];
+        ui.horizontal_wrapped(|ui| {
+            let mut keep = clip.keep;
+            if super::toggle_button(ui, &mut keep, "Держать темп").on_hover_text("Звук идёт за темпом проекта, а «Высота» меняет только высоту").changed() {
+                project.set_clip_keep(index, keep);
+            }
+            if keep && crate::audio_engine::stretch::working() {
+                ui.label(RichText::new("Готовлю звук…").color(DIM()));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+            }
+        });
+        if clip.keep {
+            setting_row(ui, "Темп звука", |ui| {
+                let mut tempo = if clip.warp > 0.0 { clip.warp } else { project.bpm };
+                let value = egui::DragValue::new(&mut tempo).range(20.0..=400.0).speed(0.25).max_decimals(2).suffix(" BPM");
+                if ui.add_sized([VALUE_W, ui.spacing().interact_size.y], value)
+                    .on_hover_text("В каком темпе записан звук: по нему клип ложится в такты проекта").changed() {
+                    project.set_clip_tempo(index, tempo);
+                }
+                if ui.button("Угадать").on_hover_text("Найти темп по названию файла или по ударам").clicked() {
+                    let found = project.audio_pool.get(clip.pattern).and_then(|sound| crate::audio_engine::stretch::tempo(&sound.name, sound.data.as_deref()?));
+                    match found {
+                        Some(tempo) => { project.set_clip_tempo(index, tempo); state.msg = format!("Темп звука: {tempo:.1} BPM"); }
+                        None => state.msg = "Ударов не слышно: поставь темп сам".into(),
+                    }
+                }
+            });
+        }
         let (root, scale) = (project.key_root, project.key_scale);
         let target = crate::theory::pc_name(root, scale, root);
         setting_row(ui, "Тональность клипа", |ui| {

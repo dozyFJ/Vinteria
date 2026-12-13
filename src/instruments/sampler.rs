@@ -217,7 +217,7 @@ mod tests {
 
     fn params() -> SamplerParams {
         let mono: Vec<f32> = (0..24000).map(|i| (i as f32 * 0.05).sin() * 0.8).collect();
-        SamplerParams { sample: Some(SampleRef { name: "t".into(), path: String::new(), data: Some(Arc::new(SampleData { rate: 48000, mono })) }), ..SamplerParams::default() }
+        SamplerParams { sample: Some(SampleRef { name: "t".into(), path: String::new(), data: Some(Arc::new(SampleData { rate: 48000, mono, side: None })) }), ..SamplerParams::default() }
     }
 
     fn length(note: u8) -> usize {

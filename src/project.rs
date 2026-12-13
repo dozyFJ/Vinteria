@@ -10,10 +10,35 @@ use std::sync::Arc;
 
 pub const FILE_VERSION: u32 = 2;
 
-/// Decoded mono sample (shared, immutable).
+/// Decoded sample (shared, immutable).
 pub struct SampleData {
     pub rate: u32,
+    /// the middle of a stereo sound: (left + right) / 2
     pub mono: Vec<f32>,
+    /// (left - right) / 2; None: the sound is the same on both sides
+    pub side: Option<Vec<f32>>,
+}
+
+impl SampleData {
+    /// From frames of `channels` values; a file with the same sound on both sides becomes a mono one.
+    pub fn from_frames(rate: u32, channels: usize, data: &[f32]) -> SampleData {
+        let frames = || data.chunks_exact(channels.max(1));
+        let side = (channels == 2 && frames().any(|f| (f[0] - f[1]).abs() > 1e-5)).then(|| frames().map(|f| (f[0] - f[1]) * 0.5).collect());
+        SampleData { rate, mono: frames().map(|f| f.iter().sum::<f32>() / channels.max(1) as f32).collect(), side }
+    }
+
+    /// Writes the sound as it is into a new 32-bit float WAV.
+    pub fn write(&self, path: &Path) -> Result<(), String> {
+        let spec = hound::WavSpec { channels: if self.side.is_some() { 2 } else { 1 }, sample_rate: self.rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let mut writer = hound::WavWriter::create(path, spec).map_err(|e| e.to_string())?;
+        for (i, &middle) in self.mono.iter().enumerate() {
+            match &self.side {
+                Some(side) => for value in [middle + side[i], middle - side[i]] { writer.write_sample(value).map_err(|e| e.to_string())?; },
+                None => writer.write_sample(middle).map_err(|e| e.to_string())?,
+            }
+        }
+        writer.finalize().map_err(|e| e.to_string())
+    }
 }
 
 /// FL-style "precomputed effects" and playback range of a channel's sample. They are applied to the loaded sound itself
@@ -48,34 +73,42 @@ impl SampleFx {
         let a = (self.start.clamp(0.0, 1.0) * n as f32) as usize;
         let b = ((self.end.clamp(0.0, 1.0) * n as f32) as usize).min(n);
         let (a, b) = if b > a + 1 { (a, b) } else { (a.min(n.saturating_sub(2)), (a + 2).min(n)) };
-        let mut v: Vec<f32> = src.mono[a..b].to_vec();
-        if self.remove_dc && !v.is_empty() {
-            let mean = v.iter().sum::<f32>() / v.len() as f32;
-            for x in v.iter_mut() {
-                *x -= mean;
-            }
-        }
-        if self.reverse {
-            v.reverse();
-        }
-        let len = v.len();
-        let fi = (self.fade_in.clamp(0.0, 1.0) * len as f32) as usize;
-        for i in 0..fi.min(len) {
-            v[i] *= i as f32 / fi as f32;
-        }
-        let fo = (self.fade_out.clamp(0.0, 1.0) * len as f32) as usize;
-        for i in 0..fo.min(len) {
-            v[len - 1 - i] *= i as f32 / fo as f32;
-        }
-        if self.normalize {
-            let peak = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-            if peak > 1e-6 {
+        let process = |channel: &[f32]| {
+            let mut v: Vec<f32> = channel[a..b].to_vec();
+            if self.remove_dc && !v.is_empty() {
+                let mean = v.iter().sum::<f32>() / v.len() as f32;
                 for x in v.iter_mut() {
+                    *x -= mean;
+                }
+            }
+            if self.reverse {
+                v.reverse();
+            }
+            let len = v.len();
+            let fi = (self.fade_in.clamp(0.0, 1.0) * len as f32) as usize;
+            for i in 0..fi.min(len) {
+                v[i] *= i as f32 / fi as f32;
+            }
+            let fo = (self.fade_out.clamp(0.0, 1.0) * len as f32) as usize;
+            for i in 0..fo.min(len) {
+                v[len - 1 - i] *= i as f32 / fo as f32;
+            }
+            v
+        };
+        let mut v = process(&src.mono);
+        let mut side = src.side.as_deref().map(process);
+        if self.normalize {
+            let peak = match &side {
+                Some(side) => v.iter().zip(side).fold(0.0f32, |m, (x, s)| m.max(x.abs() + s.abs())),
+                None => v.iter().fold(0.0f32, |m, x| m.max(x.abs())),
+            };
+            if peak > 1e-6 {
+                for x in v.iter_mut().chain(side.iter_mut().flatten()) {
                     *x /= peak;
                 }
             }
         }
-        SampleData { rate: src.rate, mono: v }
+        SampleData { rate: src.rate, mono: v, side }
     }
 }
 
@@ -109,7 +142,8 @@ pub fn load_wav(path: &Path) -> Result<SampleData, String> {
 }
 
 pub(crate) fn decode_wav(input: impl std::io::Read) -> Result<SampleData, String> {
-    decode_wav_with_limit(input, Some(60))
+    // long enough for a whole vocal take or a finished song
+    decode_wav_with_limit(input, Some(600))
 }
 
 fn decode_wav_with_limit(input: impl std::io::Read, seconds: Option<usize>) -> Result<SampleData, String> {
@@ -129,11 +163,11 @@ fn decode_wav_with_limit(input: impl std::io::Read, seconds: Option<usize>) -> R
     if raw.iter().any(|v| !v.is_finite()) {
         return Err("invalid WAV data: non-finite sample".into());
     }
-    let mono: Vec<f32> = raw.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect();
-    if mono.len() < 2 {
+    let sample = SampleData::from_frames(spec.sample_rate, ch, &raw);
+    if sample.mono.len() < 2 {
         return Err("sample is empty".into());
     }
-    Ok(SampleData { rate: spec.sample_rate, mono })
+    Ok(sample)
 }
 
 /// Relative sample paths belong to the project, with a basename fallback for
@@ -462,6 +496,8 @@ impl Project {
         let tempo = if clip.warp > 0.0 { clip.warp } else { self.bpm }.max(20.0) as f64;
         let skipped = clip.offset as f64 / PPQ as f64 * 60.0 / tempo;
         let seconds = (data.mono.len() as f64 / data.rate.max(1) as f64 - skipped).max(0.0);
+        // a clip that keeps its tempo lasts as many beats as its sound has, at any pitch and tempo
+        if clip.keep { return Some(seconds * tempo / 60.0 * PPQ as f64); }
         let semis = self.arrangement.tracks.get(clip.lane).map_or(0, |track| track.transpose) + pitch as i32;
         Some(seconds / 2f64.powf(semis as f64 / 12.0) * self.bpm.max(20.0) as f64 / 60.0 * PPQ as f64)
     }
@@ -482,7 +518,7 @@ impl Project {
         let Some(clip) = self.arrangement.clips.get(index).copied() else { return };
         if clip.pitch == pitch { return; }
         self.arrangement.clips[index].pitch = pitch;
-        if !clip.audio { return; }
+        if !clip.audio || clip.keep { return; }
         let mut touched = TOUCHED.lock().unwrap_or_else(|broken| broken.into_inner());
         let first = touched.filter(|(_, last)| *last == clip).map_or(clip, |(first, _)| first);
         let Some(whole) = self.sound_ticks(&first, first.pitch) else { return };
@@ -494,6 +530,55 @@ impl Project {
         }
         self.arrangement.clips[index].len = self.free_length(index, len).max(1);
         *touched = Some((first, self.arrangement.clips[index]));
+    }
+
+    /// Seconds of the sound that pass while one second of the song does. With a kept tempo the pitch has no part in it.
+    pub fn clip_speed(&self, clip: &Clip) -> f64 {
+        if clip.keep { return if clip.warp > 0.0 { self.bpm.max(20.0) as f64 / clip.warp as f64 } else { 1.0 }; }
+        let track = self.arrangement.tracks.get(clip.lane).map_or(0, |track| track.transpose);
+        2f64.powf((track + clip.pitch as i32) as f64 / 12.0)
+    }
+
+    /// How far a clip gets in its content (in ticks of `offset`) during one tick of the song.
+    pub fn content_per_tick(&self, clip: &Clip) -> f64 {
+        if !clip.audio || clip.keep { return 1.0; }
+        let tempo = if clip.warp > 0.0 { clip.warp as f64 / self.bpm.max(20.0) as f64 } else { 1.0 };
+        tempo * self.clip_speed(clip)
+    }
+
+    /// Switches a clip between "pitch and speed move together" and "the tempo stays"; it goes on playing the same part of its sound.
+    pub fn set_clip_keep(&mut self, index: usize, keep: bool) {
+        self.stamp_warp();
+        let Some(clip) = self.arrangement.clips.get(index).copied().filter(|clip| clip.audio && clip.keep != keep) else { return };
+        let heard = clip.len as f64 * self.clip_speed(&clip);
+        let speed = self.clip_speed(&Clip { keep, ..clip });
+        self.arrangement.clips[index].keep = keep;
+        self.arrangement.clips[index].len = self.free_length(index, (heard / speed).round().max(1.0) as u32);
+    }
+
+    /// Says which tempo the sound of a clip was made at. From now on it follows the tempo of the project.
+    pub fn set_clip_tempo(&mut self, index: usize, tempo: f32) {
+        self.set_clip_keep(index, true);
+        let Some(clip) = self.arrangement.clips.get(index).copied().filter(|clip| clip.audio) else { return };
+        let tempo = tempo.clamp(20.0, 400.0);
+        let ratio = tempo as f64 / clip.warp.max(1.0) as f64;
+        self.arrangement.clips[index].warp = tempo;
+        self.arrangement.clips[index].offset = (clip.offset as f64 * ratio).round() as u32;
+        self.arrangement.clips[index].len = self.free_length(index, (clip.len as f64 * ratio).round().max(1.0) as u32);
+    }
+
+    /// Makes a clip `len` ticks long with the same part of its sound in it: the sound gets slower or faster, its pitch stays.
+    pub fn stretch_clip(&mut self, index: usize, len: u32) -> Result<(), String> {
+        self.stamp_warp();
+        let clip = self.arrangement.clips.get(index).copied().filter(|clip| clip.audio).ok_or("Клипа больше нет")?;
+        let edited = Clip { len: len.max(1), ..clip };
+        if !self.arrangement.can_place(&edited, Some(index)) { return Err("Не хватает места: сначала подвинь следующий клип".into()); }
+        let speed = clip.len as f64 * self.clip_speed(&clip) / edited.len as f64;
+        if !(0.125..=8.0).contains(&speed) { return Err("Слишком сильно: звук растягивается и сжимается не больше чем в 8 раз".into()); }
+        let tempo = self.bpm.max(20.0) as f64 / speed;
+        self.arrangement.clips[index] = Clip { keep: true, warp: tempo as f32, offset: (clip.offset as f64 * tempo / clip.warp.max(1.0) as f64).round() as u32,
+            fade_in: clip.fade_in.min(len), fade_out: clip.fade_out.min(len), ..edited };
+        Ok(())
     }
 
     /// The length at which an audio clip plays its sound to the end; None when it already does or there is no room.

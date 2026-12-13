@@ -71,7 +71,7 @@ pub fn split_clip_midi(project: &mut Project, ci: usize) -> usize {
         project.patterns.push(pat);
         let pi = project.patterns.len() - 1;
         let lane = lane_named(project, &name, TrackKind::Midi, inst);
-        let clip = Clip { pattern: pi, lane, start: c.start, len: c.len, audio: false, offset: c.offset, gain: 1.0, mute: false, reverse: false, fade_in: 0, fade_out: 0, pitch: 0, warp: 0.0 };
+        let clip = Clip { pattern: pi, lane, start: c.start, len: c.len, audio: false, offset: c.offset, gain: 1.0, mute: false, reverse: false, fade_in: 0, fade_out: 0, pitch: 0, warp: 0.0, keep: false };
         if project.arrangement.can_place(&clip, None) {
             project.arrangement.clips.push(clip);
             count += 1;
@@ -118,8 +118,7 @@ pub fn split_clip_audio_in(project: &mut Project, ci: usize, dir: &Path) -> Resu
         }
         let file: PathBuf = dir.join(format!("{}_{}_{}.wav", clean(&project.name), clean(&src.name), clean(&name)));
         export::write_wav(&file, &data, &settings)?;
-        let mono: Vec<f32> = data.chunks(2).map(|f| (f[0] + f.get(1).copied().unwrap_or(f[0])) * 0.5).collect();
-        let idx = project.pool_index(&format!("{} - {}", src.name, name), &file.to_string_lossy(), Arc::new(SampleData { rate: settings.sample_rate, mono }));
+        let idx = project.pool_index(&format!("{} - {}", src.name, name), &file.to_string_lossy(), Arc::new(SampleData::from_frames(settings.sample_rate, 2, &data)));
         rendered.push((name, idx));
     }
     if rendered.is_empty() {
@@ -272,7 +271,7 @@ pub fn audio_clips_to_midi_in(project: &mut Project, indices: &[usize], dir: &Pa
             let whole = clip.reverse || clip.fade_out > 0; // these sound different when the length differs
             other.pattern == clip.pattern && *other_semis == semis && other.offset == clip.offset && other.reverse == clip.reverse
                 && other.fade_in == clip.fade_in && other.fade_out == clip.fade_out
-                && (clip.offset == 0 || other.warp == clip.warp) && (!whole || other.len == clip.len)
+                && other.keep == clip.keep && ((clip.offset == 0 && !clip.keep) || other.warp == clip.warp) && (!whole || other.len == clip.len)
         };
         let key = match keys.iter().position(same) {
             Some(key) => key,
@@ -288,9 +287,9 @@ pub fn audio_clips_to_midi_in(project: &mut Project, indices: &[usize], dir: &Pa
     let mut slices = Vec::new();
     for (clip, semis) in &keys {
         slices.push(mono.len() as u32);
-        let Some(data) = project.audio_pool[clip.pattern].data.as_deref() else { continue };
+        let Some((data, longer)) = crate::audio_engine::stretch::sound_of(project, clip) else { continue };
         let length = seconds(clip.len, bpm);
-        let offset = seconds(clip.offset, if clip.warp > 0.0 { clip.warp as f64 } else { bpm }) * data.rate as f64;
+        let offset = seconds(clip.offset, if clip.warp > 0.0 { clip.warp as f64 } else { bpm }) * data.rate as f64 * longer;
         let last = (data.mono.len() as f64 - 2.0).max(0.0);
         let start = if clip.reverse { (offset + length * 2f64.powf(*semis as f64 / 12.0) * data.rate as f64).min(last).max(offset) } else { offset };
         let step = data.rate as f64 / RATE as f64 * 2f64.powf(*semis as f64 / 12.0) * if clip.reverse { -1.0 } else { 1.0 };
@@ -346,7 +345,7 @@ pub fn audio_clips_to_midi_in(project: &mut Project, indices: &[usize], dir: &Pa
         track.solo = solo;
         track.sampler = SamplerParams {
             sample: Some(crate::project::SampleRef { name: name.clone(), path: file.to_string_lossy().to_string(),
-                data: Some(Arc::new(SampleData { rate: RATE, mono })) }),
+                data: Some(Arc::new(SampleData { rate: RATE, mono, side: None })) }),
             root: ROOT, volume: loudest * 1.27, release: 0.006, slice_mode: true, slices, poly: true,
         };
     }
@@ -385,9 +384,9 @@ fn store_render(project: &mut Project, dir: &Path, name: &str, data: &[f32], set
         let _ = std::fs::remove_file(&file);
         return Err(error);
     }
-    let mono: Vec<f32> = data.chunks(2).map(|f| (f[0] + f.get(1).copied().unwrap_or(f[0])) * 0.5).collect();
-    let secs = mono.len() as f32 / settings.sample_rate as f32;
-    let idx = project.pool_index(&format!("{name} (render)"), &file.to_string_lossy(), Arc::new(SampleData { rate: settings.sample_rate, mono }));
+    let sound = SampleData::from_frames(settings.sample_rate, 2, data);
+    let secs = sound.mono.len() as f32 / settings.sample_rate as f32;
+    let idx = project.pool_index(&format!("{name} (render)"), &file.to_string_lossy(), Arc::new(sound));
     project.arrangement.add_track(TrackKind::Audio);
     let new_lane = project.arrangement.tracks.len() - 1;
     project.arrangement.tracks[new_lane].name = format!("{name} (render)");

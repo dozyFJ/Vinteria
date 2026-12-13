@@ -180,10 +180,9 @@ pub(super) fn sample_picker_list(ui: &mut Ui, lib: &Library, id: egui::Id, panel
     chosen
 }
 
-/// How fast an audio clip runs through its sound: pitch and speed move together.
+/// How fast an audio clip runs through its sound.
 pub(super) fn clip_speed(project: &Project, clip: &Clip) -> f32 {
-    let track = project.arrangement.tracks.get(clip.lane).map_or(0, |track| track.transpose);
-    2f32.powf((track + clip.pitch as i32) as f32 / 12.0)
+    project.clip_speed(clip) as f32
 }
 
 /// Ticks an audio file lasts at the current tempo.
@@ -537,8 +536,9 @@ fn split_clip(project: &mut Project, i: usize, at: u32) -> bool {
     if at <= c.start || at >= c.end_tick() {
         return false;
     }
+    let played = (f64::from(at - c.start) * project.content_per_tick(&c)).round() as u32;
     project.arrangement.clips[i].len = at - c.start;
-    project.arrangement.clips.push(Clip { start: at, len: c.end_tick() - at, offset: c.offset + (at - c.start), ..c });
+    project.arrangement.clips.push(Clip { start: at, len: c.end_tick() - at, offset: c.offset + played, ..c });
     true
 }
 
@@ -2391,11 +2391,12 @@ fn timeline(ui: &mut Ui, project: &mut Project, st: &mut ArrState, shared: &Shar
                             let end = c.end_tick() as i32;
                             let new_start = snap_near(tick).min(end - snap.max(24)).max(0);
                             // trimming the front skips content; extending it can only give back what was trimmed before
-                            let delta = (new_start - c.start as i32).max(-(c.offset as i32));
+                            let pace = project.content_per_tick(&c);
+                            let delta = (new_start - c.start as i32).max(-((c.offset as f64 / pace) as i32));
                             let ns = c.start as i32 + delta;
                             c.start = ns as u32;
                             c.len = (end - ns) as u32;
-                            c.offset = (c.offset as i32 + delta) as u32;
+                            c.offset = (c.offset as f64 + delta as f64 * pace).round().max(0.0) as u32;
                             if c.len > 0 && project.arrangement.can_place(&c, Some(*idx)) {
                                 project.arrangement.clips[*idx] = c;
                             }
@@ -2773,6 +2774,13 @@ pub(super) fn place_audio_from_pool(project: &mut Project, sample: usize, lane: 
         .ok_or("This sample could not be loaded.")?;
     let secs = data.mono.len() as f32 / data.rate as f32;
     let mut clip = Clip::new(sample, lane, start, audio_ticks(secs, bpm), true);
+    // a loop with its tempo in the name ("Loop 140bpm") is laid out in beats and follows the project
+    let tempo = crate::audio_engine::stretch::named_tempo(&project.audio_pool[sample].name);
+    if let Some(tempo) = tempo.filter(|tempo| { let beats = secs * tempo / 60.0; beats > 1.5 && (beats - beats.round()).abs() < 0.05 }) {
+        clip.keep = true;
+        clip.warp = tempo;
+        clip.len = audio_ticks(secs, tempo);
+    }
     if let Some(next) = project.arrangement.clips.iter()
         .filter(|other| other.lane == lane && other.start >= start).map(|other| other.start).min()
     {

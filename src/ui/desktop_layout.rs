@@ -95,6 +95,11 @@ impl VinteriaApp {
                         self.project.set_clip_pitch(index, -5);
                         self.m_open_playlist_clip(ctx, index);
                     },
+                    Ok("keep") => if let Some(index) = self.project.arrangement.clips.iter().rposition(|clip| clip.audio) {
+                        self.project.set_clip_keep(index, true);
+                        self.project.set_clip_pitch(index, -5);
+                        self.m_open_playlist_clip(ctx, index);
+                    },
                     Ok("sound") => self.show_audio = true,
                     Ok("synth") => ctx.data_mut(|d| d.insert_temp(egui::Id::new(super::devices_ui::INSTRUMENT_EDITOR), 0usize)),
                     _ => {}

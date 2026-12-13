@@ -360,7 +360,7 @@ pub(super) fn preset_preview(track: Track, name: &str) -> Option<crate::project:
         let fade = ((frames - 1 - i) as f32 / 960.0).min(1.0);
         *sample *= gain * fade;
     }
-    Some(crate::project::SampleData { rate: RATE, mono })
+    Some(crate::project::SampleData { rate: RATE, mono, side: None })
 }
 
 /// Shows the preset library on top of the engine editor. Returns the engine the user switched the track to, if any.

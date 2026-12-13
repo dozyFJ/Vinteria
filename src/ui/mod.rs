@@ -744,6 +744,7 @@ impl VinteriaApp {
             }
             self.undo_skip = false;
             let snap = Arc::new(self.project.clone());
+            crate::audio_engine::stretch::prepare(&snap);
             self.shared.project.store(Arc::clone(&snap));
             self.published = snap;
         }
