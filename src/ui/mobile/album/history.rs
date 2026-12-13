@@ -1,4 +1,4 @@
-//! "История действий" under the pattern sidebar: every undo step as a readable row, a click returns to that moment.
+//! "История действий" under the browser: every undo step as a readable row, a click returns to that moment.
 use super::*;
 use crate::project::Project;
 
@@ -25,6 +25,8 @@ fn describe(before: &Project, after: &Project) -> String {
         if old.solo != new.solo { return format!("{}: {}", if new.solo { "Соло" } else { "Соло снято" }, track(lane)); }
         if old.volume != new.volume { return format!("Громкость {}: {:.0}%", track(lane), new.volume * 100.0); }
         if old.name != new.name { return format!("Дорожка «{}»", new.name); }
+        if old.auto_vol != new.auto_vol { return format!("Автоматизация громкости · {}", track(lane)); }
+        if old.fx_automation != new.fx_automation { return format!("Автоматизация эффекта · {}", track(lane)); }
     }
     let count = b.clips.len() as i64 - a.clips.len() as i64;
     if count != 0 {
@@ -66,8 +68,8 @@ fn describe(before: &Project, after: &Project) -> String {
 }
 
 impl VinteriaApp {
-    /// The block at the bottom of the right sidebar.
-    pub(super) fn album_history_block(&mut self, ui: &mut Ui) {
+    /// The block at the bottom of the left sidebar.
+    pub(in crate::ui::mobile) fn album_history_block(&mut self, ui: &mut Ui) {
         let height = (ui.ctx().screen_rect().height() * 0.36).clamp(160.0, 340.0);
         let mut jump = None;
         egui::TopBottomPanel::bottom("album_history").exact_height(height).resizable(false)

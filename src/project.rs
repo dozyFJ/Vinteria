@@ -1336,6 +1336,33 @@ impl Project {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn folders_of_midi_and_audio_tracks_survive_reorder_delete_and_save() {
+        use crate::arrangement::TrackKind;
+        let mut p = Project::default();
+        p.arrangement.add_track(TrackKind::Midi);
+        p.arrangement.add_track(TrackKind::Midi);
+        p.arrangement.add_track(TrackKind::Audio);
+        p.arrangement.add_track(TrackKind::Midi);
+        let audio = p.arrangement.tracks[2].name.clone();
+        p.arrangement.group_playlist_track(2, Some(0), None);
+        let folder = p.arrangement.tracks[0].group;
+        assert!(folder != 0 && p.arrangement.tracks[2].group == folder);
+        // the new MIDI track moves above the audio one, the folder goes with its members
+        p.group_tracks();
+        assert_eq!(p.arrangement.group_size(folder), 2);
+        assert!(p.arrangement.tracks.iter().any(|t| t.name == audio && t.group == folder));
+        let json = serde_json::to_string(&p.arrangement).unwrap();
+        let back: crate::arrangement::Arrangement = serde_json::from_str(&json).unwrap();
+        assert!(back == p.arrangement);
+        // the folder stays while one member is left and goes with the last one
+        p.arrangement.remove_track(0);
+        assert_eq!(p.arrangement.group_size(folder), 1);
+        let last = p.arrangement.tracks.iter().position(|t| t.group == folder).unwrap();
+        p.arrangement.ungroup_playlist_track(last);
+        assert!(p.arrangement.groups.is_empty());
+    }
+
     use super::*;
 
     #[test]

@@ -829,6 +829,7 @@ enum PlaylistRow {
     Track(usize),
     Group(u16),
     FxAutomation(usize, usize),
+    Volume(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -2087,7 +2088,7 @@ impl VinteriaApp {
         if self.arr.auto_edit && self.arr.auto_master {
             let bars = self.project.arrangement.song_end_bar().max(1);
             let (plot, _) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::hover());
-            self.m_playlist_automation(ui, plot, plot.width() / bars as f32, bars, false, true);
+            self.m_volume_curve(ui, plot, plot.width() / bars as f32, bars, false, self.arr.sel_lane, true, false);
         }
     }
 
@@ -6003,6 +6004,8 @@ impl VinteriaApp {
                 .frame(Frame::none().fill(bar_fill()).inner_margin(10.0))
                 .show(ctx, |ui| {
                     mobile_visuals(ui);
+                    // first, so the browser gets what is left above it
+                    self.album_history_block(ui);
                     let top = ui.cursor().top();
                     sidebar_header_fill(ui, top);
                     ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -7022,14 +7025,20 @@ impl VinteriaApp {
                         if track.group == group.id {
                             track_rows[member] = Some(rows.len());
                             rows.push(PlaylistRow::Track(member));
-                            rows.extend((0..track.fx_automation.len()).map(|index| PlaylistRow::FxAutomation(member, index)));
+                            if !album::lanes::lanes_folded(ui, member) {
+                                if !track.auto_vol.is_empty() { rows.push(PlaylistRow::Volume(member)); }
+                                rows.extend(album::lanes::lane_heads(&track.fx_automation).map(|index| PlaylistRow::FxAutomation(member, index)));
+                            }
                         }
                     }
                 }
             } else {
                 track_rows[lane] = Some(rows.len());
                 rows.push(PlaylistRow::Track(lane));
-                rows.extend((0..track.fx_automation.len()).map(|index| PlaylistRow::FxAutomation(lane, index)));
+                if !album::lanes::lanes_folded(ui, lane) {
+                    if !track.auto_vol.is_empty() { rows.push(PlaylistRow::Volume(lane)); }
+                    rows.extend(album::lanes::lane_heads(&track.fx_automation).map(|index| PlaylistRow::FxAutomation(lane, index)));
+                }
             }
         }
         let row_count = rows.len();
@@ -7169,11 +7178,22 @@ impl VinteriaApp {
                     if theme::landscape_ocean() { theme::border() } else { pick(0xFF535E68, 0xFFA79CD8) }));
             }
             for (index, item) in rows.iter().enumerate() {
-                if let PlaylistRow::FxAutomation(lane, clip) = *item {
-                    let y = gy + index as f32 * lane_h;
-                    let area = Rect::from_min_size(pos2(gx, y), vec2(rect.width(), lane_h));
-                    if self.m_fx_automation_clip(ui, area, bar_w, lane, clip, pinching) {
-                        remove_fx_automation = Some((lane, clip));
+                let y = gy + index as f32 * lane_h;
+                let area = Rect::from_min_size(pos2(gx, y), vec2(rect.width(), lane_h));
+                if let PlaylistRow::FxAutomation(lane, head) = *item {
+                    let empty = ui.interact(area.intersect(ui.clip_rect()), egui::Id::new(("fx_lane_empty", lane, head)), Sense::click());
+                    if let Some(point) = empty.interact_pointer_pos().filter(|_| empty.double_clicked()) {
+                        self.lane_new_clip(lane, head, ((point.x - gx).max(0.0) / bar_w * TICKS_PER_BAR as f32) as u32);
+                    }
+                    for clip in album::lanes::lane_clips(&self.project.arrangement.tracks[lane].fx_automation, head) {
+                        if self.m_fx_automation_clip(ui, area, bar_w, lane, clip, pinching) {
+                            remove_fx_automation = Some((lane, clip));
+                        }
+                    }
+                }
+                if let PlaylistRow::Volume(lane) = *item {
+                    if !self.project.arrangement.tracks[lane].playlist_locked {
+                        self.m_volume_curve(ui, area, bar_w, bars, pinching, lane, false, true);
                     }
                 }
             }
@@ -7525,7 +7545,7 @@ impl VinteriaApp {
                 && !self.project.arrangement.tracks[self.arr.sel_lane].playlist_locked)
             {
                 let area = Rect::from_min_size(pos2(gx, gy + row as f32 * lane_h), vec2(rect.width(), lane_h));
-                self.m_playlist_automation(ui, area, bar_w, bars, pinching, false);
+                self.m_volume_curve(ui, area, bar_w, bars, pinching, self.arr.sel_lane, false, false);
             }
             if tracks_on_left {
                 let anchor = self.arr.selection().first()
@@ -7780,6 +7800,8 @@ impl VinteriaApp {
         let track_drag = egui::DragAndDrop::payload::<PlaylistTrackDrag>(ui.ctx());
         let mut group_toggle = None;
         let mut name_pick: Option<(usize, bool)> = None;
+        let mut lane_action = None;
+        let mut remove_lane: Option<(usize, Option<usize>)> = None;
         let mut track_updates: Vec<(usize,bool,bool,f32)> = Vec::new();
         if show_names {
             let swipe = ui.interact(names.intersect(ui.clip_rect()), egui::Id::new("m_playlist_names_swipe"), Sense::drag());
@@ -7800,19 +7822,35 @@ impl VinteriaApp {
                 }
                 let lane = match item {
                     PlaylistRow::Track(lane) => lane,
-                    PlaylistRow::FxAutomation(lane, clip) => {
-                        let automation = &self.project.arrangement.tracks[lane].fx_automation[clip];
-                        let id = egui::Id::new(("m_fx_automation_draw", lane, clip));
-                        let drawing = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-                        let card = ui.interact(visible, id.with("card"), Sense::click())
-                            .on_hover_text(&automation.label);
-                        labels.rect_filled(row.shrink(2.0), rr(8.0), if drawing { selected_fill() } else { card_fill() });
-                        labels.with_clip_rect(visible).text(row.left_top() + vec2(7.0, lane_h * 0.32),
-                            Align2::LEFT_CENTER, &automation.label, FontId::proportional(fs(10.0)), ink());
-                        labels.text(row.left_top() + vec2(7.0, lane_h * 0.72), Align2::LEFT_CENTER,
-                            if drawing { "Done drawing" } else { "Draw curve" }, FontId::proportional(fs(10.0)), muted());
-                        if card.clicked() && !self.project.arrangement.tracks[lane].playlist_locked {
-                            ui.data_mut(|d| d.insert_temp(id, !drawing));
+                    PlaylistRow::FxAutomation(lane, _) | PlaylistRow::Volume(lane) => {
+                        let head = match item { PlaylistRow::FxAutomation(_, head) => Some(head), _ => None };
+                        let track = &self.project.arrangement.tracks[lane];
+                        let clips = head.map(|head| album::lanes::lane_clips(&track.fx_automation, head)).unwrap_or_default();
+                        let title = head.map_or("Громкость", |head| match track.fx_automation[head].label.as_str() {
+                            "Utility · Pan" => "Панорама",
+                            label => label,
+                        });
+                        let drawing = clips.iter().any(|&clip| ui.data(|d| d.get_temp::<bool>(egui::Id::new(("m_fx_automation_draw", lane, clip)))).unwrap_or(false));
+                        let id = egui::Id::new(("lane_card", lane, head));
+                        let card = ui.interact(visible, id, Sense::click()).on_hover_text(title);
+                        let body = Rect::from_min_max(row.min + vec2(14.0, 2.0), row.max - vec2(3.0, 2.0));
+                        labels.rect_filled(body, rr(7.0), if drawing { selected_fill() } else { card_fill() });
+                        labels.rect_filled(Rect::from_min_size(row.min + vec2(2.0, 0.0), vec2(4.0, row.height())), 0.0, lane_col(lane).gamma_multiply(0.45));
+                        playlist_label(&labels, Rect::from_min_max(body.min + vec2(7.0, 0.0), body.max - vec2(24.0, 0.0)),
+                            body.top() + 14.0, title, ink());
+                        let note = if head.is_none() { "Тяни мышкой по дорожке" } else if drawing { "Готово" } else { "Рисовать" };
+                        labels.with_clip_rect(body.intersect(visible)).text(pos2(body.left() + 8.0, body.bottom() - 12.0),
+                            Align2::LEFT_CENTER, note, FontId::proportional(fs(10.0)), muted());
+                        let close = Rect::from_center_size(pos2(body.right() - 12.0, body.top() + 13.0), vec2(18.0, 18.0));
+                        let remove = ui.interact(close.intersect(names), id.with("remove"), Sense::click()).on_hover_text("Убрать автоматизацию");
+                        labels.text(close.center(), Align2::CENTER_CENTER, "×", FontId::proportional(fs(14.0)), if remove.hovered() { ink() } else { muted() });
+                        if !track.playlist_locked {
+                            if remove.clicked() { remove_lane = Some((lane, head)); }
+                            else if card.clicked() {
+                                for &clip in &clips {
+                                    ui.data_mut(|d| d.insert_temp(egui::Id::new(("m_fx_automation_draw", lane, clip)), !drawing));
+                                }
+                            }
                         }
                         continue;
                     }
@@ -7900,6 +7938,18 @@ impl VinteriaApp {
                         for offset in [-5.0, 0.0, 5.0] {
                             labels.circle_filled(button_rect.center() + vec2(offset, 0.0), 1.4, dot_color);
                         }
+                    }
+                }
+                if tracks_on_left && !track.playlist_locked {
+                    let has_lanes = !track.auto_vol.is_empty() || !track.fx_automation.is_empty();
+                    label_rect.max.x -= 22.0;
+                    let plus = Rect::from_min_size(pos2(label_rect.right(), row.top() + 7.0), vec2(20.0, 20.0));
+                    let fold = has_lanes.then(|| {
+                        label_rect.max.x -= 16.0;
+                        Rect::from_min_size(pos2(label_rect.right(), row.top() + 7.0), vec2(16.0, 20.0))
+                    });
+                    if let Some(action) = album::lanes::lane_controls(ui, &self.project, lane, plus, fold, names.intersect(ui.clip_rect())) {
+                        lane_action = Some((lane, action));
                     }
                 }
                 let title_y=if tracks_on_left {row.top()+17.0}else{row.center().y};
@@ -8020,7 +8070,7 @@ impl VinteriaApp {
                 p.rect_filled(master, rr(10.0), if self.arr.auto_master { selected_fill() } else { card_fill() });
                 p.rect_stroke(master, rr(10.0), Stroke::new(1.0, outline()));
                 let title_y = if editing { 12.0 } else { 17.0 };
-                p.text(master.left_top() + vec2(7.0, title_y), Align2::LEFT_CENTER, "Master", FontId::proportional(fs(12.0)), ink());
+                p.text(master.left_top() + vec2(7.0, title_y), Align2::LEFT_CENTER, if theme::landscape_ocean() { "Мастер" } else { "Master" }, FontId::proportional(fs(12.0)), ink());
                 p.text(master.right_top() + vec2(-7.0, title_y), Align2::RIGHT_CENTER,
                     format!("{:+.1}", widgets::db(self.project.master_volume)), FontId::proportional(fs(10.0)), muted());
                 if editing {
@@ -8034,7 +8084,7 @@ impl VinteriaApp {
                             vec2(grid.width().max(bars as f32 * bar_w) * scale, graph.height()));
                         let mut plot = ui.new_child(egui::UiBuilder::new().max_rect(graph));
                         plot.set_clip_rect(visible);
-                        self.m_playlist_automation(&mut plot, area, bar_width, bars, pinching, true);
+                        self.m_volume_curve(&mut plot, area, bar_width, bars, pinching, self.arr.sel_lane, true, false);
                     }
                 } else {
                     let meter = Rect::from_min_size(master.left_bottom() + vec2(7.0, -21.0),
@@ -8150,7 +8200,7 @@ impl VinteriaApp {
             let (track, folder) = match target {
                 PlaylistRow::Track(target) => (Some(target), None),
                 PlaylistRow::Group(id) => (None, Some(id)),
-                PlaylistRow::FxAutomation(_, _) => (None, None),
+                PlaylistRow::FxAutomation(_, _) | PlaylistRow::Volume(_) => (None, None),
             };
             self.m_playlist_undo_step();
             self.project.arrangement.group_playlist_track(source, track, folder);
@@ -8182,6 +8232,23 @@ impl VinteriaApp {
                     d.remove::<usize>(egui::Id::new("m_clip_sheet_selection"));
                     d.insert_temp(egui::Id::new("m_track_sheet_open"), true);
                 });
+            }
+        }
+        if let Some((lane, action)) = lane_action {
+            self.m_lane_action(ui.ctx(), lane, action);
+        }
+        if let Some((lane, head)) = remove_lane {
+            self.m_playlist_undo_step();
+            let track = &mut self.project.arrangement.tracks[lane];
+            match head {
+                None => track.auto_vol.clear(),
+                Some(head) => {
+                    let gone = album::lanes::lane_clips(&track.fx_automation, head);
+                    let total = track.fx_automation.len();
+                    let mut index = 0;
+                    track.fx_automation.retain(|_| { index += 1; !gone.contains(&(index - 1)) });
+                    ui.data_mut(|d| for i in 0..total { d.remove::<bool>(egui::Id::new(("m_fx_automation_draw", lane, i))); });
+                }
             }
         }
         if let Some((lane, index)) = remove_fx_automation {
@@ -8964,6 +9031,11 @@ impl VinteriaApp {
         if change.is_some() || clone || remove || (point.is_some() && (hit.drag_started() || hit.clicked())) {
             self.m_playlist_undo_step();
         }
+        let stroke_id = id.with("last_tick");
+        let previous = ui.data(|d| d.get_temp::<u32>(stroke_id)).filter(|_| hit.dragged() && !hit.drag_started());
+        if let Some(point) = point.filter(|_| hit.dragged()) {
+            ui.data_mut(|d| d.insert_temp(stroke_id, point.tick));
+        }
         let clips = &mut self.project.arrangement.tracks[lane].fx_automation;
         if let Some((start, len)) = change {
             let clip = &mut clips[index];
@@ -8977,6 +9049,9 @@ impl VinteriaApp {
         }
         if let Some(point) = point {
             let points = &mut clips[index].points;
+            if let Some(from) = previous {
+                points.retain(|old| old.tick <= from.min(point.tick) || old.tick >= from.max(point.tick));
+            }
             match points.binary_search_by_key(&point.tick, |point| point.tick) {
                 Ok(index) => points[index] = point,
                 Err(index) => points.insert(index, point),
@@ -9110,13 +9185,12 @@ impl VinteriaApp {
         main
     }
 
-    fn m_playlist_automation(&mut self, ui: &mut Ui, area: Rect, bar_width: f32, bars: u32, pinching: bool, master: bool) {
+    fn m_volume_curve(&mut self, ui: &mut Ui, area: Rect, bar_width: f32, bars: u32, pinching: bool, lane: usize, master: bool, own_row: bool) {
         let visible = area.intersect(ui.clip_rect());
         if !visible.is_positive() {
             return;
         }
-        let lane = self.arr.sel_lane;
-        let response = ui.interact(visible, egui::Id::new(("playlist_volume_automation", lane, master)), Sense::click_and_drag());
+        let response = ui.interact(visible, egui::Id::new(("playlist_volume_automation", lane, master, own_row)), Sense::click_and_drag());
         let stroke_id = response.id.with("last_tick");
         let snap = self.arr.snap.max(1);
         let last_tick = bars.saturating_mul(TICKS_PER_BAR);
@@ -9138,7 +9212,8 @@ impl VinteriaApp {
                 let hit = points.iter().enumerate().min_by_key(|(_, point)| point.tick.abs_diff(tick));
                 if let Some((index, point)) = hit.filter(|(_, point)| (to_x(point.tick) - to_x(tick)).abs() <= 18.0) {
                     let _ = point;
-                    points.remove(index);
+                    // the last point stays: without it the lane itself would be gone
+                    if !own_row || points.len() > 1 { points.remove(index); }
                 }
             } else {
                 if let Some(from) = previous {
@@ -9175,7 +9250,7 @@ impl VinteriaApp {
         }
         if !master {
             painter.text(visible.left_bottom() + vec2(7.0, -4.0), Align2::LEFT_BOTTOM,
-                "Volume automation", FontId::proportional(fs(11.0)), ink());
+                if own_row { "" } else { "Volume automation" }, FontId::proportional(fs(11.0)), ink());
         }
     }
 
@@ -9579,7 +9654,7 @@ impl VinteriaApp {
             None => d.remove::<usize>(open_id),
         });
         if let Some((lane, (index, param, name, min, max))) = automation_lane.zip(create) {
-            self.m_create_fx_automation(ui.ctx(), lane, insert, index, param, name, min, max);
+            self.m_create_fx_automation(ui.ctx(), lane, insert, index, param, name, min, max, None);
         }
     }
 
@@ -9636,7 +9711,7 @@ impl VinteriaApp {
     }
 
     fn m_create_fx_automation(&mut self, ctx: &egui::Context, lane: usize, insert: usize, index: usize,
-        param: usize, name: &str, min: f32, max: f32)
+        param: usize, name: &str, min: f32, max: f32, range: Option<(u32, u32)>)
     {
         let current_key = self.project.insert_fx[insert][index].automation_key;
         let effect = if current_key == 0 {
@@ -9651,14 +9726,14 @@ impl VinteriaApp {
         };
         let selected = self.arr.sel_clip.and_then(|index| self.project.arrangement.clips.get(index)).filter(|clip| clip.lane == lane);
         let position = self.shared.position.load(Ordering::Relaxed);
-        let (start, len) = selected.map_or_else(|| {
+        let (start, len) = range.unwrap_or_else(|| selected.map_or_else(|| {
             if self.project.loop_on {
                 let (start, end) = self.project.loop_range();
                 (start, end - start)
             } else {
                 (position / TICKS_PER_BAR * TICKS_PER_BAR, TICKS_PER_BAR)
             }
-        }, |clip| (clip.start, clip.len));
+        }, |clip| (clip.start, clip.len)));
         self.m_playlist_undo_step();
         let slot = &mut self.project.insert_fx[insert][index];
         slot.automation_key = effect;

@@ -19,7 +19,7 @@ impl VinteriaApp {
                 .frame(Frame::none().fill(surface_fill()).inner_margin(Margin::symmetric(3.0, 10.0))).show(ctx, |ui| {
                     mobile_visuals(ui);
                     if ui.add(egui::Button::new(RichText::new("‹").size(fs(18.0))).min_size(vec2(28.0, 30.0)))
-                        .on_hover_text("Показать паттерны и историю").clicked() {
+                        .on_hover_text("Показать паттерны").clicked() {
                         ctx.data_mut(|d| d.insert_temp(hidden_id, false));
                     }
                 });
@@ -28,7 +28,6 @@ impl VinteriaApp {
         egui::SidePanel::right("album_patterns_panel").exact_width(250.0).resizable(false)
             .frame(Frame::none().fill(surface_fill()).inner_margin(10.0)).show(ctx, |ui| {
                 mobile_visuals(ui);
-                self.album_history_block(ui);
                 // the title line is as high as the top bar beside it
                 let top = ui.cursor().top();
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {

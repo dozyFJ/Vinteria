@@ -3,6 +3,7 @@ use super::*;
 mod home;
 mod listening;
 mod history;
+pub(super) mod lanes;
 mod patterns;
 mod piano_widgets;
 
@@ -1164,8 +1165,8 @@ impl VinteriaApp {
                 ui.label(RichText::new(ru("FX CHAIN")).strong().color(p_accent()));
                 if selected<NUM_CH {
                     ui.label(format!("{}  ›",self.project.channels[selected].name));
-                    egui::ComboBox::from_id_salt("album_fx_bus").selected_text(crate::mixer::output_label(self.project.channels[selected].output)).show_ui(ui,|ui| {
-                        ui.selectable_value(&mut self.project.channels[selected].output,None,"Master");
+                    egui::ComboBox::from_id_salt("album_fx_bus").selected_text(self.project.channels[selected].output.map_or_else(||"Мастер".to_owned(),|insert|format!("Инсерт {}",insert+1))).show_ui(ui,|ui| {
+                        ui.selectable_value(&mut self.project.channels[selected].output,None,"Мастер");
                         for insert in 0..NUM_INSERTS{ui.selectable_value(&mut self.project.channels[selected].output,Some(insert),format!("Инсерт {}",insert+1));}
                     });
                 }
