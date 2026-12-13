@@ -3446,7 +3446,11 @@ impl VinteriaApp {
                                 continue;
                             }
                             // groups of four steps alternate their shade, like FL
-                            let shade = if (s / 4) % 2 == 0 { card_fill() } else { card_fill().gamma_multiply(0.7) };
+                            let even_beat = (s / 4) % 2 == 0;
+                            // the light theme needs stronger steps than the panel around them
+                            let shade = if theme::landscape_ocean() && theme::ocean_light() {
+                                if even_beat { Color32::from_rgb(0xB9, 0xCC, 0xDB) } else { Color32::from_rgb(0xD5, 0xE1, 0xEA) }
+                            } else if even_beat { card_fill() } else { card_fill().gamma_multiply(0.7) };
                             let st = self.project.patterns[pi].drums[lane][s];
                             if st.on {
                                 p.rect_filled(cell, 3.0, col.linear_multiply(0.45 + 0.55 * st.vel as f32 / 127.0));
@@ -6841,7 +6845,7 @@ impl VinteriaApp {
         let panel_id = egui::Id::new("m_playlist_track_names");
         let portrait = portrait_view(ui);
         let tracks_on_left = self.m_desktop_landscape();
-        let inline_tracks = !portrait && !self.m_desktop_landscape();
+        let inline_tracks = !portrait;
         let panel_open = tracks_on_left || ui.data(|d| d.get_temp::<bool>(panel_id)).unwrap_or(true);
         let panel_width: f32 = if !inline_tracks { 0.0 } else if tracks_on_left { 188.0 }
             else if panel_open { 116.0 } else { 28.0 };
@@ -6913,7 +6917,7 @@ impl VinteriaApp {
         // PC: until a height is chosen the lanes share the window height; a chosen one stays as it is
         let min_height = if tracks_on_left { 24.0 } else { 42.0 };
         let previous_height = ui.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(if tracks_on_left {
-            ((grid.height() - extra_h - 4.0) / tracks as f32).clamp(72.0, 140.0)
+            ((grid.height() - extra_h - 4.0) / (tracks + usize::from(show_master)) as f32).clamp(64.0, 110.0)
         } else { 52.0 });
         let height = zoom.filter(|(axis, _, _)| *axis == 1)
             .map_or(previous_height, |(_, factor, _)| (previous_height * factor).clamp(min_height, 140.0));
@@ -7451,13 +7455,14 @@ impl VinteriaApp {
                 self.m_playlist_automation(ui, area, bar_w, bars, pinching, false);
             }
             if tracks_on_left {
-                for (lane, row) in track_rows.iter().enumerate().filter_map(|(lane, row)| row.map(|row| (lane, row))) {
-                    let top = gy + row as f32 * lane_h;
-                    if top + lane_h >= grid.top() && top <= grid.bottom() {
-                        album::album_lane_label(&p, pos2(grid.left().max(gx) + 2.0, top + 3.0),
-                            &self.project.arrangement.tracks[lane].name, lane_col(lane));
-                    }
-                }
+                let anchor = self.arr.selection().first()
+                    .and_then(|&index| self.project.arrangement.clips.get(index))
+                    .and_then(|clip| track_rows.get(clip.lane).copied().flatten().map(|row| {
+                        let per_tick = bar_w / TICKS_PER_BAR as f32;
+                        Rect::from_min_size(pos2(gx + clip.start as f32 * per_tick, gy + row as f32 * lane_h),
+                            vec2(clip.len as f32 * per_tick, lane_h))
+                    }));
+                ui.data_mut(|d| d.insert_temp(egui::Id::new("album_clip_anchor"), (anchor.unwrap_or(Rect::NOTHING), grid)));
             }
             if playing || pos != 0 {
                 let x = gx + pos as f32 / TICKS_PER_BAR as f32 * bar_w;
@@ -7746,8 +7751,8 @@ impl VinteriaApp {
                 let track = &self.project.arrangement.tracks[lane];
                 let card = row.shrink2(vec2(3.0, 2.0));
                 if tracks_on_left {
-                    labels.rect_filled(card, rr(7.0), tint(lane_col(lane),Color32::WHITE,
-                        if lane == self.arr.sel_lane { 0.28 } else { 0.12 }));
+                    labels.rect_filled(card, rr(7.0), tint(card_fill(), lane_col(lane),
+                        if lane == self.arr.sel_lane { 0.34 } else { 0.16 }));
                 } else if lane == self.arr.sel_lane {
                     labels.rect_filled(card, rr(7.0), selected_fill());
                 } else if lane % 2 == 0 {
@@ -7809,16 +7814,18 @@ impl VinteriaApp {
                 }
                 let title_y=if tracks_on_left {row.top()+17.0}else{row.center().y};
                 playlist_label(&labels, label_rect.shrink2(vec2(1.0, 0.0)), title_y,
-                    &track.name, if tracks_on_left {argb(0xFF112333)} else if track.mute { muted() } else { ink() });
+                    &track.name, if track.mute { muted() } else { ink() });
                 if tracks_on_left {
                     let mut mute=track.mute;let mut solo=track.solo;let mut volume=track.volume;
                     let controls=Rect::from_min_max(pos2(row.left()+18.0,row.bottom()-28.0),pos2(row.right()-8.0,row.bottom()-3.0));
                     let mut child=ui.new_child(egui::UiBuilder::new().id_salt(("album_track_controls",lane)).max_rect(controls));
                     child.set_clip_rect(controls.intersect(names));
+                    child.spacing_mut().slider_width = (controls.width() - 72.0).max(40.0);
+                    child.spacing_mut().interact_size.y = 20.0;
                     child.horizontal(|ui| {
                         let mute_hit=ui.selectable_label(mute,"M");if mute_hit.clicked(){mute=!mute;}
                         let solo_hit=ui.selectable_label(solo,"S");if solo_hit.clicked(){solo=!solo;}
-                        ui.add_sized([64.0,20.0],egui::Slider::new(&mut volume,0.0..=1.5).show_value(false)).on_hover_text("Track volume");
+                        ui.add(egui::Slider::new(&mut volume,0.0..=1.5).show_value(false)).on_hover_text("Track volume");
                     });
                     if (mute,solo,volume)!=(track.mute,track.solo,track.volume){track_updates.push((lane,mute,solo,volume));}
                     label_rect.max.y=label_rect.max.y.min(row.top()+29.0);

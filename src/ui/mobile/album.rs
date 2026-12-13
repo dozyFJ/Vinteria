@@ -99,20 +99,14 @@ impl VinteriaApp {
         self.album_dock(ctx);
         self.album_message_line(ctx);
         self.m_browser_sidebar(ctx);
-        egui::SidePanel::right("album_edit_toolbar").exact_width(72.0).resizable(false)
-            .frame(Frame::none().fill(surface_fill()).inner_margin(Margin::symmetric(4.0,6.0))).show(ctx, |ui| {
-                mobile_visuals(ui);
-                ui.spacing_mut().item_spacing.y=2.0;
-                mobile_scroll(egui::ScrollArea::vertical()).id_salt("album_edit_tools").show(ui, |ui| self.album_tool_column(ui,ctx));
-            });
         // after the side panels: the bar belongs to the Playlist and ends where its ruler does
+        if toolbar_requested(ctx,"Select clips") {
+            let id=egui::Id::new("m_playlist_select");
+            let on=ctx.data(|d|d.get_temp::<bool>(id)).unwrap_or(false) && !self.arr.auto_edit;
+            ctx.data_mut(|d|d.insert_temp(id,!on));
+            self.arr.auto_edit=false;self.arr.tool=0;self.arr.sel_clip=None;self.arr.sel.clear();
+        }
         self.album_header(ctx);
-        egui::TopBottomPanel::bottom("album_tracks_strip").exact_height(76.0).resizable(false)
-            .frame(Frame::none().fill(surface_fill()).inner_margin(Margin { left: 12.0, right: 8.0, top: 8.0, bottom: 4.0 })).show(ctx, |ui| {
-                mobile_visuals(ui);
-                // cards and buttons share one 48 px row; the scroll bar sits under it
-                self.m_playlist_track_strip(ui);
-            });
         egui::CentralPanel::default().frame(Frame::none().fill(p_bg()).inner_margin(2.0)).show(ctx, |ui| {
             mobile_visuals(ui);
             let section = self.m_sec;
@@ -120,6 +114,7 @@ impl VinteriaApp {
             self.m_playlist(ui);
             self.m_sec = section;
         });
+        self.album_clip_bar(ctx);
         self.album_one_left_panel(ctx);
         self.album_mixer_sheet(ctx);
         if self.m_sec == SEC_PIANO {
@@ -326,6 +321,13 @@ impl VinteriaApp {
                     theme::set_ocean_light(!light);
                     theme::apply_visuals(ctx);
                 }
+                let (can_undo,can_redo)=(!self.undo.is_empty(),!self.redo.is_empty());
+                // right to left: redo first, so that undo stands before it
+                let redo=right.add_enabled_ui(can_redo,|ui|header_tool(ui,Icon::Redo,"Вернуть","Redo",false,false)).inner;
+                let undo=right.add_enabled_ui(can_undo,|ui|header_tool(ui,Icon::Undo,"Отменить","Undo",false,false)).inner;
+                if undo {self.undo();}
+                if redo {self.redo();}
+                if undo || redo {self.arr.sel_clip=None;self.arr.sel.clear();self.arr.msg.clear();}
                 self.album_editor_tools(&mut right,ctx,ctx.data(|d|d.get_temp::<f32>(tools_id)).unwrap_or(0.0));
                 if menu.clicked() || toolbar_requested(ctx,"Project actions") {
                     ctx.data_mut(|d|d.insert_temp(egui::Id::new("m_studio_project_drawer"),true));
@@ -623,26 +625,27 @@ impl VinteriaApp {
         resp.on_hover_text(format!("Такт {} / {bars}",tick/TICKS_PER_BAR+1));
     }
 
-    /// The column on the right: undo, and below it what can be done with the selected clips.
-    /// Undo never moves; the rest shows only while something is selected.
-    fn album_tool_column(&mut self,ui:&mut Ui,ctx:&egui::Context) {
-        if toolbar_requested(ctx,"Select clips") {
-            let id=egui::Id::new("m_playlist_select");
-            let on=ctx.data(|d|d.get_temp::<bool>(id)).unwrap_or(false) && !self.arr.auto_edit;
-            ctx.data_mut(|d|d.insert_temp(id,!on));
-            self.arr.auto_edit=false;self.arr.tool=0;self.arr.sel_clip=None;self.arr.sel.clear();
-        }
-        let undo=column_tool(ui,Icon::Undo,"Отменить","Undo",false,!self.undo.is_empty());
-        let redo=column_tool(ui,Icon::Redo,"Вернуть","Redo",false,!self.redo.is_empty());
-        if undo {self.undo();}
-        if redo {self.redo();}
-        if undo || redo {self.arr.sel_clip=None;self.arr.sel.clear();self.arr.msg.clear();}
+    /// A floating bar next to the first selected clip: above it, or below when there is no room.
+    fn album_clip_bar(&mut self,ctx:&egui::Context) {
+        let selection=self.arr.selection();
+        if selection.is_empty() || selection.iter().any(|&index|index>=self.project.arrangement.clips.len()) {return;}
+        let Some((clip,grid))=ctx.data(|d|d.get_temp::<(Rect,Rect)>(egui::Id::new("album_clip_anchor"))) else {return;};
+        if !clip.is_positive() || !clip.intersects(grid) {return;}
+        let y=if clip.top()-64.0>=grid.top() {clip.top()-64.0} else {(clip.bottom()+6.0).min(grid.bottom()-64.0)};
+        egui::Area::new(egui::Id::new("album_clip_bar")).order(egui::Order::Middle)
+            .fixed_pos(pos2(clip.left().max(grid.left()),y)).constrain_to(grid).show(ctx,|ui| {
+                mobile_visuals(ui);
+                Frame::none().fill(surface_fill()).stroke(Stroke::new(1.0,surface_edge())).rounding(rr(12.0))
+                    .inner_margin(Margin::same(4.0)).show(ui,|ui| ui.horizontal(|ui| self.album_clip_tools(ui,ctx)));
+            });
+    }
 
+    /// What can be done with the selected clips.
+    fn album_clip_tools(&mut self,ui:&mut Ui,ctx:&egui::Context) {
         let selection=self.arr.selection();
         if selection.is_empty() || selection.iter().any(|&index|index>=self.project.arrangement.clips.len()) {return;}
         let free=selection.iter().all(|&index|self.project.arrangement.tracks.get(self.project.arrangement.clips[index].lane)
             .is_some_and(|track|!track.playlist_locked));
-        ui.separator();
         if let [index]=selection[..] {
             let clip=self.project.arrangement.clips[index];
             if clip.audio && column_tool(ui,Icon::Settings,"Клип","Audio clip settings",false,true) {
@@ -1269,7 +1272,7 @@ pub(super) fn close_button(ui:&mut Ui)->bool {
 
 /// One cell of the right column: an icon with its name; the whole cell is the button.
 fn column_tool(ui:&mut Ui,symbol:Icon,caption:&str,hint:&str,active:bool,enabled:bool)->bool {
-    let (rect,hit)=ui.allocate_exact_size(vec2(ui.available_width(),50.0),if enabled {Sense::click()} else {Sense::hover()});
+    let (rect,hit)=ui.allocate_exact_size(vec2(ui.available_width().min(68.0),50.0),if enabled {Sense::click()} else {Sense::hover()});
     let on=ui.ctx().animate_bool_with_time(hit.id.with("on"),active,0.12);
     let p=ui.painter();
     if on>0.0 {
@@ -1316,15 +1319,6 @@ fn header_tool(ui:&mut Ui,symbol:Icon,label:&str,hint:&str,on:bool,wide:bool)->b
 fn toggle(ui:&mut Ui,label:&str,on:bool,color:Color32)->Response {
     let text=RichText::new(label).strong().color(if on{theme::DARK_INK()}else{ink()});
     ui.add(egui::Button::new(text).fill(if on{color}else{card_fill()}).min_size(vec2(26.0,24.0)))
-}
-
-/// Track name inside the clip header band: leaves the fade handles and clip contents visible.
-pub(super) fn album_lane_label(p:&egui::Painter,at:Pos2,name:&str,color:Color32) {
-    let galley=p.layout_no_wrap(name.to_owned(),FontId::proportional(fs(9.5)),ink());
-    let chip=Rect::from_min_size(at,vec2(galley.size().x+14.0,11.5));
-    p.rect_filled(chip,3.0,p_bg());
-    p.rect_filled(Rect::from_min_size(chip.min+vec2(3.0,2.0),vec2(3.0,7.5)),1.0,color);
-    p.galley(pos2(chip.left()+9.0,chip.center().y-galley.size().y*0.5),galley,ink());
 }
 
 fn album_stereo_meter(ui:&mut Ui,peak:[f32;2],width:f32,height:f32) {
