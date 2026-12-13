@@ -240,6 +240,63 @@ impl Default for MasterFx {
 pub struct Scene {
     pub name: String,
     pub arrangement: Arrangement,
+    /// the main arrangement: patterns are sent into it to build the song
+    #[serde(default)]
+    pub main: bool,
+}
+
+/// Puts `source` after the end of `target`, from the next whole bar.
+fn append_arrangement(target: &mut Arrangement, source: &Arrangement) -> Result<u32, String> {
+    let end = target.clips.iter().map(|clip| clip.end_tick())
+        .chain(target.tracks.iter().flat_map(|track| track.fx_automation.iter().map(|clip| clip.end())))
+        .max().unwrap_or(0);
+    let bar = end.div_ceil(TICKS_PER_BAR);
+    let shift = bar * TICKS_PER_BAR;
+    let mut taken = vec![false; target.tracks.len()];
+    for (lane, track) in source.tracks.iter().enumerate() {
+        if !source.clips.iter().any(|clip| clip.lane == lane) {
+            continue;
+        }
+        let same = |other: &crate::arrangement::ArrTrack| {
+            other.name == track.name && other.kind == track.kind && other.instrument == track.instrument
+                && other.output == track.output && other.transpose == track.transpose
+                && other.sampler == track.sampler && other.snd == track.snd
+                && !other.playlist_locked && other.auto_vol.is_empty() && track.auto_vol.is_empty()
+        };
+        let found = target.tracks.iter().enumerate().position(|(at, other)| !taken.get(at).copied().unwrap_or(true) && same(other));
+        let mut automation = track.fx_automation.clone();
+        for clip in &mut automation {
+            clip.start = clip.start.saturating_add(shift);
+        }
+        let at = match found {
+            Some(at) => {
+                target.tracks[at].fx_automation.extend(automation);
+                at
+            }
+            None => {
+                if target.tracks.len() >= crate::session::MAX_LANES {
+                    return Err(format!("В аранжировке не хватает дорожек (максимум {})", crate::session::MAX_LANES));
+                }
+                let mut copy = track.clone();
+                copy.group = 0;
+                copy.fx_automation = automation;
+                for point in &mut copy.auto_vol {
+                    point.tick = point.tick.saturating_add(shift);
+                }
+                target.tracks.push(copy);
+                taken.push(false);
+                target.tracks.len() - 1
+            }
+        };
+        taken[at] = true;
+        for clip in source.clips.iter().filter(|clip| clip.lane == lane) {
+            let mut copy = *clip;
+            copy.lane = at;
+            copy.start = copy.start.saturating_add(shift);
+            target.clips.push(copy);
+        }
+    }
+    Ok(bar)
 }
 
 /// One note the user played, remembered for Retrospective Record: seconds since the program started, length in seconds.
@@ -309,7 +366,7 @@ impl Default for Project {
     fn default() -> Self {
         Project {
             name: "Untitled".into(),
-            scenes: vec![Scene { name: "Pattern 1".into(), arrangement: Arrangement::default() }],
+            scenes: vec![Scene { name: "Pattern 1".into(), arrangement: Arrangement::default(), main: false }],
             active_scene: 0,
             bpm: 140.0,
             swing: 0.0,
@@ -450,8 +507,8 @@ impl Project {
     /// a new, empty pattern with the starter tracks
     pub fn new_scene(&mut self) {
         self.stash_scene();
-        let n = self.scenes.len() + 1;
-        self.scenes.push(Scene { name: format!("Pattern {n}"), arrangement: Arrangement { tracks: Arrangement::starter_tracks(), clips: vec![], groups: vec![] } });
+        let n = self.pattern_count() + 1;
+        self.scenes.push(Scene { name: format!("Pattern {n}"), arrangement: Arrangement { tracks: Arrangement::starter_tracks(), clips: vec![], groups: vec![] }, main: false });
         self.activate_scene(self.scenes.len() - 1);
     }
 
@@ -477,12 +534,59 @@ impl Project {
         }
         let name = format!("{} copy", self.scenes[self.active_scene].name);
         self.stash_scene();
-        self.scenes.push(Scene { name, arrangement: arr });
+        self.scenes.push(Scene { name, arrangement: arr, main: false });
         self.activate_scene(self.scenes.len() - 1);
     }
 
+    /// Patterns of the project, without the main arrangement.
+    pub fn pattern_count(&self) -> usize {
+        self.scenes.iter().filter(|scene| !scene.main).count()
+    }
+
+    pub fn main_scene(&self) -> Option<usize> {
+        self.scenes.iter().position(|scene| scene.main)
+    }
+
+    /// Opens the main arrangement; a project gets an empty one the first time.
+    pub fn open_main(&mut self) {
+        let index = self.ensure_main();
+        self.switch_scene(index);
+    }
+
+    fn ensure_main(&mut self) -> usize {
+        self.main_scene().unwrap_or_else(|| {
+            // at the end, so that the patterns keep their places
+            self.scenes.push(Scene { name: "Аранжировка".into(), arrangement: Arrangement::default(), main: true });
+            self.scenes.len() - 1
+        })
+    }
+
+    /// Copies what a pattern plays to the end of the main arrangement and returns the bar (from 0) it starts at.
+    /// A track with the same name and sound takes the clips, otherwise the track is copied too. The clips keep
+    /// playing the pattern's own notes, so a change of a note is heard in both places.
+    pub fn send_to_arrangement(&mut self, index: usize) -> Result<u32, String> {
+        if self.scenes.get(index).map_or(true, |scene| scene.main) {
+            return Err("Это не паттерн".into());
+        }
+        let active = self.active_scene;
+        self.stash_scene();
+        let source = self.scenes[index].arrangement.clone();
+        let result = if source.clips.is_empty() {
+            Err("В паттерне нет клипов".into())
+        } else {
+            let main = self.ensure_main();
+            let mut target = self.scenes[main].arrangement.clone();
+            append_arrangement(&mut target, &source).map(|bar| {
+                self.scenes[main].arrangement = target;
+                bar
+            })
+        };
+        self.activate_scene(active);
+        result
+    }
+
     pub fn delete_scene(&mut self) {
-        if self.scenes.len() <= 1 {
+        if self.scenes[self.active_scene].main || self.pattern_count() <= 1 {
             return;
         }
         self.scenes.remove(self.active_scene);
@@ -603,7 +707,7 @@ impl Project {
         }
         // projects from before "patterns own their tracks" have no scene list: the arrangement becomes the first pattern
         if self.scenes.is_empty() {
-            self.scenes.push(Scene { name: "Pattern 1".into(), arrangement: Arrangement::default() });
+            self.scenes.push(Scene { name: "Pattern 1".into(), arrangement: Arrangement::default(), main: false });
             self.active_scene = 0;
         }
         self.active_scene = self.active_scene.min(self.scenes.len() - 1);
@@ -1599,5 +1703,31 @@ mod midi_clip_tests {
         let _ = std::fs::remove_file(&path);
         assert!(q.patterns[lane_pat].clip_only);
         assert!(!q.patterns[0].clip_only);
+    }
+}
+
+#[cfg(test)]
+mod main_arrangement_tests {
+    use super::*;
+    use crate::arrangement::Clip;
+
+    #[test]
+    fn a_pattern_is_appended_to_the_main_arrangement() {
+        let mut p = Project::default();
+        p.arrangement.tracks = Arrangement::starter_tracks();
+        assert!(p.send_to_arrangement(0).is_err(), "an empty pattern is not sent");
+        assert!(p.main_scene().is_none());
+        p.arrangement.clips = vec![Clip::bars(0, 1, 1, 2, false)];
+        assert_eq!(p.send_to_arrangement(0), Ok(0));
+        assert_eq!(p.send_to_arrangement(0), Ok(3));
+        assert_eq!(p.active_scene, 0);
+        assert_eq!(p.arrangement.clips.len(), 1, "the pattern itself does not change");
+        p.open_main();
+        assert_eq!(p.arrangement.tracks.len(), 1, "the same track takes both");
+        let starts: Vec<u32> = p.arrangement.clips.iter().map(|c| c.start).collect();
+        assert_eq!(starts, vec![TICKS_PER_BAR, 4 * TICKS_PER_BAR]);
+        assert_eq!(p.pattern_count(), 1);
+        p.delete_scene();
+        assert!(p.main_scene().is_some(), "the main arrangement is not deleted as a pattern");
     }
 }

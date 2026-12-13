@@ -383,12 +383,6 @@ impl VinteriaApp {
 
     /// Arrangement list, its options and "+". Returns what to do with the arrangements: 0 open, 1 new, 2 duplicate.
     fn album_scene_tools(&mut self,ui:&mut Ui,ctx:&egui::Context) {
-        let name=self.project.scenes.get(self.project.active_scene).map(|s|s.name.clone()).unwrap_or_else(||"Паттерн 1".into());
-        let open=patterns::patterns_open(ctx);
-        // a fixed width, so a long name never moves the rest of the header
-        let hit=ui.add_sized(vec2(126.0,ui.spacing().interact_size.y),state_button(RichText::new(name),open).truncate())
-            .on_hover_text("Паттерны");
-        if ui.button("+").on_hover_text("Паттерны").clicked() || hit.clicked() {patterns::toggle_patterns(ctx);}
         let options_id=egui::Id::new("m_studio_menu_overlay");
         let options_open=ctx.data(|d|d.get_temp::<bool>(options_id))==Some(true);
         if ui.add(state_button("Опции",options_open)).on_hover_text("Опции плейлиста · Ctrl+Alt+O").clicked() {

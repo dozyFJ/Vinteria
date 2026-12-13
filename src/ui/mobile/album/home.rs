@@ -166,6 +166,10 @@ fn render_preview(path: &Path) -> Result<crate::project::SampleData, String> {
     let (mut project, _) = crate::project::Project::load(path)?;
     project.song_mode = true;
     project.metronome = false;
+    // a song built in the main arrangement is what the card plays
+    if let Some(main) = project.main_scene() {
+        if !project.scenes[main].arrangement.clips.is_empty() { project.switch_scene(main); }
+    }
     let bars = project.arrangement.song_end_bar();
     if bars == 0 { return Err("в проекте нет клипов".into()); }
     let bpm = project.bpm.clamp(20.0, 400.0);
