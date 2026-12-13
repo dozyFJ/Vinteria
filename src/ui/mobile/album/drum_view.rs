@@ -1,0 +1,362 @@
+//! The Drum Rack on the PC, built like the Playlist: a card per drum on the left, a ruler on top, the steps as
+//! lanes across the whole middle of the window and the step graph at the bottom.
+use super::*;
+use crate::sequencer::MAX_STEPS;
+
+const NAMES_W: f32 = 188.0;
+const RULER_H: f32 = TOUCH;
+const BOTTOM_H: f32 = 176.0;
+const MIN_STEP_W: f32 = 26.0;
+
+impl VinteriaApp {
+    /// The step under the playhead, if the edited pattern is being heard.
+    fn drum_play_step(&self, pattern: usize, len: usize) -> Option<usize> {
+        if !self.playing() { return None; }
+        let pos = self.shared.position.load(Ordering::Relaxed);
+        if !self.project.song_mode {
+            return Some((pos / TICKS_PER_STEP) as usize % len);
+        }
+        self.project.arrangement.clips.iter()
+            .filter(|clip| !clip.audio && clip.pattern == pattern)
+            .find(|clip| pos >= clip.start && pos < clip.start + clip.len)
+            .map(|clip| ((pos - clip.start + clip.offset) / TICKS_PER_STEP) as usize % len)
+    }
+
+    /// Writes one step. The first step of an empty rack puts a Drum Rack clip into the Playlist.
+    fn drum_set_step(&mut self, lane: usize, step: usize, on: bool) {
+        let active = self.m_drum_rack_clip();
+        let source = self.project.current_pattern;
+        if !on && active.is_none() { return; }
+        let Some(index) = active.or_else(|| self.m_create_drum_rack_clip(source)) else { return };
+        let clip = self.project.arrangement.clips[index];
+        let cell = &mut self.project.patterns[clip.pattern].drums[lane][step];
+        if cell.on == on { return; }
+        cell.on = on;
+        if on && cell.vel == 0 { cell.vel = 100; }
+        self.arr.sel_lane = clip.lane;
+        self.arr.sel_clip = Some(index);
+        self.project.current_pattern = clip.pattern;
+        self.publish_edits();
+    }
+
+    pub(in crate::ui::mobile) fn album_drum_view(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let active = self.m_drum_rack_clip();
+        let pi = active.map_or(self.project.current_pattern, |index| self.project.arrangement.clips[index].pattern);
+        if pi >= self.project.patterns.len() { return; }
+        self.project.current_pattern = pi;
+        let id = egui::Id::new("album_drum_view");
+        let mut selected = ctx.data(|d| d.get_temp::<usize>(egui::Id::new("m_steps_selected"))).unwrap_or(0).min(NUM_DRUMS - 1);
+        let mut graph = ctx.data(|d| d.get_temp::<u8>(egui::Id::new("m_steps_graph"))).unwrap_or(0).min(3);
+        let pattern_len = self.project.patterns[pi].length_steps.max(16);
+        let len = active.map_or(pattern_len, |index| {
+            self.project.arrangement.clips[index].len.div_ceil(TICKS_PER_STEP).min(pattern_len)
+        }).clamp(1, MAX_STEPS as u32) as usize;
+
+        let (view, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let lanes_bottom = view.bottom() - BOTTOM_H;
+        let lane_h = ((lanes_bottom - view.top() - RULER_H) / NUM_DRUMS as f32).clamp(52.0, 104.0);
+        let grid = Rect::from_min_max(pos2(view.left() + NAMES_W, view.top() + RULER_H),
+            pos2(view.right(), view.top() + RULER_H + lane_h * NUM_DRUMS as f32));
+        let plot = Rect::from_min_max(pos2(grid.left(), grid.bottom() + 38.0), pos2(grid.right(), view.bottom() - 6.0));
+        let step_w = (grid.width() / len as f32).max(MIN_STEP_W);
+        let max_offset = (len as f32 * step_w - grid.width()).max(0.0);
+        let offset_id = id.with("offset");
+        let mut offset = ctx.data(|d| d.get_temp::<f32>(offset_id)).unwrap_or(0.0).clamp(0.0, max_offset);
+        let whole = Rect::from_min_max(pos2(grid.left(), view.top()), view.max);
+        if ui.rect_contains_pointer(whole) {
+            let wheel = ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta));
+            offset = (offset - wheel.x - wheel.y).clamp(0.0, max_offset);
+        }
+        let ruler = Rect::from_min_max(pos2(grid.left(), view.top()), pos2(view.right(), grid.top()));
+        let ruler_hit = ui.interact(ruler, id.with("ruler"), Sense::drag());
+        if ruler_hit.dragged() { offset = (offset - ruler_hit.drag_delta().x).clamp(0.0, max_offset); }
+        let x_of = |step: usize| grid.left() + step as f32 * step_w - offset;
+        let step_at = |x: f32| {
+            let step = ((x - grid.left() + offset) / step_w).floor();
+            (step >= 0.0 && (step as usize) < len).then_some(step as usize)
+        };
+        let play = self.drum_play_step(pi, len);
+        let p = ui.painter_at(view);
+        p.rect_filled(view, 0.0, p_bg());
+
+        // the corner above the cards: the way back to the Playlist
+        let corner = Rect::from_min_size(view.min, vec2(NAMES_W, RULER_H));
+        p.rect_filled(corner, 0.0, bar_fill());
+        let back = Rect::from_min_size(corner.min + vec2(6.0, 8.0), vec2(96.0, 28.0));
+        let back_hit = ui.interact(back, id.with("back"), Sense::click()).on_hover_text("Вернуться в плейлист · Esc");
+        p.rect_filled(back, rr(7.0), if back_hit.hovered() { selected_fill() } else { card_fill() });
+        p.text(back.center(), Align2::CENTER_CENTER, "‹ Плейлист", FontId::proportional(fs(12.0)), ink());
+        p.text(pos2(corner.right() - 8.0, corner.center().y), Align2::RIGHT_CENTER, "Драм-рак", FontId::proportional(fs(12.0)), muted());
+
+        // ruler: bars and beats, like above the Playlist
+        p.rect_filled(ruler, 0.0, bar_fill());
+        let rp = p.with_clip_rect(ruler);
+        for step in (0..len).step_by(4) {
+            let x = x_of(step);
+            let bar = step % 16 == 0;
+            let label = if bar { format!("{}", step / 16 + 1) } else { format!("{}.{}", step / 16 + 1, step % 16 / 4 + 1) };
+            rp.vline(x, egui::Rangef::new(ruler.bottom() - if bar { 14.0 } else { 7.0 }, ruler.bottom()), Stroke::new(1.0, outline()));
+            rp.text(pos2(x + 4.0, ruler.center().y), Align2::LEFT_CENTER, label,
+                FontId::proportional(fs(if bar { 14.0 } else { 10.0 })), if bar { ink() } else { muted() });
+        }
+
+        // the lanes
+        let gp = p.with_clip_rect(grid);
+        for lane in 0..NUM_DRUMS {
+            let row = Rect::from_min_size(pos2(grid.left(), grid.top() + lane as f32 * lane_h), vec2(grid.width(), lane_h));
+            let base = if theme::landscape_ocean() { theme::ROLL_WHITE() } else { card_fill() };
+            let fill = if lane == selected { tint(base, selected_fill(), 0.24) } else { base };
+            gp.rect_filled(row, 0.0, fill);
+            let color = lane_col(lane);
+            for step in 0..len {
+                let x = x_of(step);
+                if x + step_w < grid.left() || x > grid.right() { continue; }
+                let cell = Rect::from_min_size(pos2(x, row.top()), vec2(step_w, lane_h));
+                if (step / 4) % 2 == 1 { gp.rect_filled(cell, 0.0, Color32::from_black_alpha(if theme::ocean_light() { 12 } else { 34 })); }
+                let st = self.project.patterns[pi].drums[lane][step];
+                if st.on {
+                    let note = cell.shrink2(vec2(2.0, 7.0));
+                    gp.rect_filled(note, rr(5.0), color.gamma_multiply(0.45 + 0.55 * f32::from(st.vel) / 127.0));
+                    gp.hline(note.shrink(4.0).x_range(), note.top() + 7.0, Stroke::new(2.0, Color32::from_black_alpha(120)));
+                    if st.is_smart() { gp.circle_filled(note.right_bottom() - vec2(6.0, 6.0), 2.5, Color32::WHITE); }
+                }
+            }
+            gp.hline(row.x_range(), row.bottom(), Stroke::new(1.0, outline()));
+        }
+        for step in 0..=len {
+            let x = x_of(step);
+            if x < grid.left() || x > grid.right() { continue; }
+            let stroke = if step % 16 == 0 { Stroke::new(1.6, outline()) }
+                else if step % 4 == 0 { Stroke::new(1.0, outline()) } else { Stroke::new(0.6, grid_line()) };
+            gp.vline(x, grid.y_range(), stroke);
+        }
+
+        // a press switches a step, a drag along the lane paints the same way; the right button opens the step
+        let cells = grid.with_max_x((grid.left() + len as f32 * step_w - offset).min(grid.right()));
+        let hit = ui.interact(cells, id.with("cells"), Sense::click_and_drag());
+        let paint_id = id.with("paint");
+        let pointer = hit.interact_pointer_pos();
+        let lane_at = |y: f32| (((y - grid.top()) / lane_h).floor().max(0.0) as usize).min(NUM_DRUMS - 1);
+        let pressed = ui.input(|input| input.pointer.primary_pressed());
+        if let Some(point) = pointer.filter(|_| hit.is_pointer_button_down_on() && ui.input(|input| input.pointer.primary_down())) {
+            if pressed {
+                let lane = lane_at(point.y);
+                if let Some(step) = step_at(point.x) {
+                    let on = !self.project.patterns[pi].drums[lane][step].on;
+                    ui.data_mut(|d| d.insert_temp(paint_id, (lane, on, step)));
+                    selected = lane;
+                    self.m_playlist_undo_step();
+                    self.drum_set_step(lane, step, on);
+                    if on && !self.playing() { self.shared.send(Cmd::DrumHit { lane, vel: 100 }); }
+                }
+            } else if let Some((lane, on, last)) = ui.data(|d| d.get_temp::<(usize, bool, usize)>(paint_id)) {
+                // a fast drag jumps over cells: fill everything between the last one and this one
+                if let Some(step) = step_at(point.x) {
+                    for between in last.min(step)..=last.max(step) { self.drum_set_step(lane, between, on); }
+                    ui.data_mut(|d| d.insert_temp(paint_id, (lane, on, step)));
+                }
+            }
+        }
+        if !ui.input(|input| input.pointer.primary_down()) { ui.data_mut(|d| d.remove::<(usize, bool, usize)>(paint_id)); }
+        if hit.secondary_clicked() {
+            if let Some(point) = pointer {
+                if let Some(step) = step_at(point.x) {
+                    selected = lane_at(point.y);
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new("m_step_edit"), (pi, selected, step)));
+                }
+            }
+        }
+
+        // the cards, drawn like the track cards of the Playlist
+        for lane in 0..NUM_DRUMS {
+            let row = Rect::from_min_size(pos2(view.left(), grid.top() + lane as f32 * lane_h), vec2(NAMES_W, lane_h));
+            let card = row.shrink2(vec2(3.0, 2.0));
+            let color = lane_col(lane);
+            p.rect_filled(card, rr(7.0), tint(card_fill(), color, if lane == selected { 0.34 } else { 0.16 }));
+            p.rect_filled(Rect::from_min_size(row.min + vec2(2.0, 3.0), vec2(4.0, lane_h - 6.0)), 2.0, color);
+            let sample = self.project.drum_samples.get(lane).and_then(Option::as_ref).map_or("Встроенный".to_owned(), |s| s.name.clone());
+            let text = Rect::from_min_max(card.min + vec2(12.0, 0.0), card.max - vec2(30.0, 0.0));
+            playlist_label(&p, text, card.top() + 12.0, DRUM_NAMES[lane], if self.project.channels[lane].mute { muted() } else { ink() });
+            if lane_h >= 68.0 { fit_label(&p, text, card.top() + 29.0, &sample, muted(), fs(10.0)); }
+
+            let body = ui.interact(card, id.with(("card", lane)), Sense::click()).on_hover_text(format!("{} · {sample}", DRUM_NAMES[lane]));
+            if body.clicked() {
+                selected = lane;
+                self.shared.send(Cmd::DrumHit { lane, vel: 112 });
+            }
+            if body.secondary_clicked() { ctx.data_mut(|d| d.insert_temp(egui::Id::new("m_drum_sound_sheet"), lane)); }
+            let dots = Rect::from_center_size(pos2(card.right() - 15.0, card.top() + 14.0), vec2(26.0, 22.0));
+            let dots_hit = ui.interact(dots, id.with(("sound", lane)), Sense::click()).on_hover_text("Звук пэда");
+            for dx in [-5.0, 0.0, 5.0] { p.circle_filled(dots.center() + vec2(dx, 0.0), 1.4, if dots_hit.hovered() { ink() } else { muted() }); }
+            if dots_hit.clicked() {
+                selected = lane;
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("m_drum_sound_sheet"), lane));
+            }
+            // a sound dragged from the browser lands on the pad
+            if body.contains_pointer() || ui.rect_contains_pointer(card) {
+                let dragged = egui::DragAndDrop::payload::<browser::DragItem>(&ctx)
+                    .filter(|item| matches!(item.as_ref(), browser::DragItem::Sample(_)));
+                if dragged.is_some() {
+                    p.rect_stroke(card, rr(7.0), Stroke::new(2.0, p_accent()));
+                    if ui.input(|input| input.pointer.any_released()) {
+                        if let Some(item) = egui::DragAndDrop::take_payload::<browser::DragItem>(&ctx) {
+                            if let browser::DragItem::Sample(path) = item.as_ref() {
+                                if self.lib.assign(&mut self.project, lane, path) {
+                                    self.m_playlist_undo_step();
+                                    self.publish_edits();
+                                }
+                                self.arr.msg.clone_from(&self.lib.message);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let channel = &self.project.channels[lane];
+            let (mut mute, mut solo, mut volume) = (channel.mute, channel.solo, channel.volume);
+            let controls = Rect::from_min_max(pos2(row.left() + 14.0, card.bottom() - 25.0), pos2(card.right() - 6.0, card.bottom() - 3.0));
+            for (index, label, state, on_color, hint) in [(0, "M", &mut mute, RED, "Выключить пэд"), (1, "S", &mut solo, AMBER, "Соло")] {
+                let r = Rect::from_min_size(pos2(controls.left() + index as f32 * 27.0, controls.center().y - 10.0), vec2(24.0, 20.0));
+                let button = ui.interact(r, id.with((label, lane)), Sense::click()).on_hover_text(hint);
+                if button.clicked() { *state = !*state; }
+                p.rect_filled(r, rr(5.0), if *state { on_color } else { theme::INSET().gamma_multiply(0.75) });
+                p.rect_stroke(r, rr(5.0), Stroke::new(1.0, if button.hovered() { ink() } else { theme::MID() }));
+                p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(fs(11.0)), if *state { theme::DARK_INK() } else { ink() });
+            }
+            let area = Rect::from_min_max(pos2(controls.left() + 58.0, controls.center().y - 10.0), pos2(controls.right() - 2.0, controls.center().y + 10.0));
+            let slider = ui.interact(area, id.with(("volume", lane)), Sense::click_and_drag()).on_hover_text("Громкость пэда");
+            let rail = Rect::from_center_size(area.center(), vec2(area.width() - 10.0, 6.0));
+            if let Some(point) = slider.interact_pointer_pos().filter(|_| slider.dragged() || slider.clicked()) {
+                volume = ((point.x - rail.left()) / rail.width()).clamp(0.0, 1.0);
+            }
+            let knob = pos2(rail.left() + rail.width() * volume.clamp(0.0, 1.0), rail.center().y);
+            p.rect_filled(rail, 3.0, theme::INSET());
+            p.rect_stroke(rail, 3.0, Stroke::new(1.0, theme::MID()));
+            p.rect_filled(Rect::from_min_max(rail.min, pos2(knob.x, rail.bottom())), 3.0, color);
+            p.circle_filled(knob, 6.0, ink());
+            let channel = &mut self.project.channels[lane];
+            if (mute, solo, volume) != (channel.mute, channel.solo, channel.volume) {
+                (channel.mute, channel.solo, channel.volume) = (mute, solo, volume);
+                self.publish_edits();
+            }
+        }
+
+        // under the lanes: what the graph shows, then the pad's own settings
+        let strip = Rect::from_min_size(pos2(view.left(), grid.bottom() + 4.0), vec2(view.width(), 30.0));
+        p.rect_filled(strip, 0.0, bar_fill());
+        let labels = ["Velocity", "Pan", "Pitch", "Chance"].map(ru);
+        let mut x = grid.left() + 4.0;
+        for (index, label) in labels.iter().enumerate() {
+            let r = Rect::from_min_size(pos2(x, strip.top() + 2.0), vec2(92.0, 26.0));
+            let hit = ui.interact(r, id.with(("graph_tab", index)), Sense::click());
+            p.rect_filled(r, rr(7.0), if graph == index as u8 { selected_fill() } else if hit.hovered() { card_fill() } else { Color32::TRANSPARENT });
+            p.text(r.center(), Align2::CENTER_CENTER, *label, FontId::proportional(fs(12.0)), if graph == index as u8 { ink() } else { muted() });
+            if hit.clicked() { graph = index as u8; }
+            x += 96.0;
+        }
+        x += 24.0;
+        // drag a value sideways; a double click resets it
+        let knob = |ui: &mut Ui, x: &mut f32, key: &str, title: &str, value: &mut f32, low: f32, high: f32, rest: f32| {
+            let r = Rect::from_min_size(pos2(*x, strip.top() + 2.0), vec2(108.0, 26.0));
+            let hit = ui.interact(r, id.with(("pad", key)), Sense::click_and_drag());
+            if hit.dragged() { *value = (*value + hit.drag_delta().x * (high - low) / 200.0).clamp(low, high); }
+            if hit.double_clicked() { *value = rest; }
+            p.rect_filled(r, rr(7.0), card_fill());
+            let t = (*value - low) / (high - low);
+            p.rect_filled(Rect::from_min_size(r.left_bottom() + vec2(4.0, -4.0), vec2((r.width() - 8.0) * t, 2.0)), 1.0, lane_col(selected));
+            p.text(r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, format!("{title} {:.0}%", *value * 100.0), FontId::proportional(fs(11.0)), ink());
+            *x += 114.0;
+        };
+        let mut pan = self.project.channels[selected].pan;
+        knob(ui, &mut x, "pan", "Пан", &mut pan, -1.0, 1.0, 0.0);
+        if pan != self.project.channels[selected].pan {
+            self.project.channels[selected].pan = pan;
+            self.publish_edits();
+        }
+        let mut swing = self.project.swing;
+        knob(ui, &mut x, "swing", "Свинг", &mut swing, 0.0, 1.0, 0.0);
+        if swing != self.project.swing {
+            self.project.swing = swing;
+            self.publish_edits();
+        }
+        if self.project.drum_samples[selected].is_some() {
+            let before = self.project.drum_fx[selected];
+            let mut fx = before;
+            knob(ui, &mut x, "start", "Старт", &mut fx.start, 0.0, 0.9, 0.0);
+            knob(ui, &mut x, "fade", "Фейд", &mut fx.fade_out, 0.0, 1.0, 0.0);
+            let r = Rect::from_min_size(pos2(x, strip.top() + 2.0), vec2(72.0, 26.0));
+            if ui.interact(r, id.with("reverse"), Sense::click()).on_hover_text("Проиграть сэмпл задом наперёд").clicked() { fx.reverse = !fx.reverse; }
+            p.rect_filled(r, rr(7.0), if fx.reverse { selected_fill() } else { card_fill() });
+            p.text(r.center(), Align2::CENTER_CENTER, "Реверс", FontId::proportional(fs(11.0)), ink());
+            x += 78.0;
+            if fx.start >= fx.end - 0.01 { fx.start = (fx.end - 0.02).max(0.0); }
+            if fx != before {
+                self.project.drum_fx[selected] = fx;
+                let original = self.project.drum_samples[selected].as_ref()
+                    .and_then(|sample| self.lib.get(std::path::Path::new(&sample.path)).ok());
+                if let (Some(original), Some(sample)) = (original, self.project.drum_samples[selected].as_mut()) {
+                    sample.data = Some(std::sync::Arc::new(fx.apply(&original)));
+                }
+                self.publish_edits();
+            }
+        }
+        if let Some(index) = active {
+            let r = Rect::from_min_size(pos2((strip.right() - 96.0).max(x), strip.top() + 2.0), vec2(90.0, 26.0));
+            let hit = ui.interact(r, id.with("to_audio"), Sense::click()).on_hover_text("Свести клип в аудио");
+            p.rect_filled(r, rr(7.0), if hit.hovered() { selected_fill() } else { card_fill() });
+            p.text(r.center(), Align2::CENTER_CENTER, "В аудио", FontId::proportional(fs(11.0)), ink());
+            if hit.clicked() {
+                self.m_stop(&ctx);
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("render_selection_job"), vec![index]));
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new(DRUM_OPEN), false));
+            }
+        }
+
+        // the graph of the selected pad, one bar per step
+        let color = lane_col(selected);
+        let label = Rect::from_min_max(pos2(view.left() + 3.0, plot.top()), pos2(view.left() + NAMES_W - 3.0, plot.bottom()));
+        p.rect_filled(label, rr(7.0), tint(card_fill(), color, 0.16));
+        p.text(label.center(), Align2::CENTER_CENTER, format!("{}\n{}", DRUM_NAMES[selected], labels[graph as usize]),
+            FontId::proportional(fs(12.0)), muted());
+        let pp = p.with_clip_rect(plot);
+        pp.rect_filled(plot, 0.0, bar_fill());
+        for step in (0..=len).step_by(4) { pp.vline(x_of(step), plot.y_range(), Stroke::new(1.0, grid_line())); }
+        let plot_hit = ui.interact(plot, id.with("graph"), Sense::click_and_drag());
+        for step in 0..len {
+            let st = &self.project.patterns[pi].drums[selected][step];
+            if !st.on { continue; }
+            let (t, middle) = drum_step_graph_value(st, graph);
+            let (x0, x1) = (x_of(step) + 4.0, x_of(step) + step_w - 4.0);
+            let y = plot.bottom() - t.clamp(0.0, 1.0) * (plot.height() - 4.0);
+            let base = if middle { plot.center().y } else { plot.bottom() };
+            pp.rect_filled(Rect::from_min_max(pos2(x0, y.min(base)), pos2(x1, y.max(base) + 1.0)), 2.0, color);
+        }
+        if let Some(point) = plot_hit.interact_pointer_pos().filter(|_| plot_hit.dragged() || plot_hit.clicked()) {
+            if let Some(step) = step_at(point.x) {
+                let st = &mut self.project.patterns[pi].drums[selected][step];
+                if st.on {
+                    set_drum_step_graph_value(st, graph, ((plot.bottom() - point.y) / (plot.height() - 4.0)).clamp(0.0, 1.0));
+                    self.publish_edits();
+                }
+            }
+        }
+
+        if let Some(step) = play {
+            let x = x_of(step);
+            if x >= grid.left() && x <= grid.right() {
+                p.rect_filled(Rect::from_min_size(pos2(x, grid.top()), vec2(step_w, grid.height())), 0.0, p_accent().gamma_multiply(0.14));
+                p.vline(x, egui::Rangef::new(view.top(), grid.bottom()), Stroke::new(2.0, AMBER));
+            }
+        }
+
+        ctx.data_mut(|d| {
+            d.insert_temp(offset_id, offset);
+            d.insert_temp(egui::Id::new("m_steps_selected"), selected);
+            d.insert_temp(egui::Id::new("m_steps_graph"), graph);
+        });
+        if esc_layer(&ctx, egui::Id::new(DRUM_OPEN)) || back_hit.clicked() {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(DRUM_OPEN), false));
+        }
+    }
+}

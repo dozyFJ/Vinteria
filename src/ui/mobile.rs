@@ -3143,10 +3143,13 @@ impl VinteriaApp {
             !clip.audio && clip.offset == 0 && self.project.patterns.get(clip.pattern).is_some()
                 && self.project.arrangement.tracks.get(clip.lane).is_some_and(|track| !track.playlist_locked)
         };
+        // the rack's clip can sit on an ordinary MIDI track, so its pattern's name marks it too
+        let rack = |clip: &crate::arrangement::Clip| editable(clip)
+            && (self.project.arrangement.tracks[clip.lane].name == "Drum Rack"
+                || self.project.patterns[clip.pattern].name == "Drum Rack");
         self.arr.sel_clip.filter(|&index| clips.get(index).is_some_and(editable))
-            .or_else(|| clips.iter().position(|clip| editable(clip)
-                && clip.pattern == self.project.current_pattern
-                && self.project.arrangement.tracks[clip.lane].name == "Drum Rack"))
+            .or_else(|| clips.iter().position(|clip| rack(clip) && clip.pattern == self.project.current_pattern))
+            .or_else(|| clips.iter().position(rack))
     }
 
     fn m_create_drum_rack_clip(&mut self, source: usize) -> Option<usize> {

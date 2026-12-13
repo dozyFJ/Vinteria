@@ -3,6 +3,7 @@ use super::*;
 mod home;
 mod listening;
 mod history;
+mod drum_view;
 pub(super) mod lanes;
 mod mixer_dock;
 mod patterns;
@@ -118,7 +119,12 @@ impl VinteriaApp {
             mobile_visuals(ui);
             let section = self.m_sec;
             self.m_sec = SEC_PLAYLIST;
-            self.m_playlist(ui);
+            // the Drum Rack takes the place of the Playlist and is built the same way
+            if ui.ctx().data(|d|d.get_temp::<bool>(egui::Id::new(DRUM_OPEN))).unwrap_or(false) {
+                self.album_drum_view(ui);
+            } else {
+                self.m_playlist(ui);
+            }
             self.m_sec = section;
         });
         self.album_clip_bar(ctx);
@@ -133,7 +139,6 @@ impl VinteriaApp {
         } else if !ctx.data(|d| d.get_temp::<bool>(egui::Id::new("m_track_sheet_open"))).unwrap_or(false) {
             self.m_clip_sheet(ctx);
         }
-        self.album_drum_drawer(ctx);
         self.m_track_sheet(ctx);
         self.m_step_sheet(ctx);
         let section=self.m_sec;
@@ -922,26 +927,6 @@ impl VinteriaApp {
             self.show_audio=false;
             ctx.animate_bool(id.with("animation"),false);
         }
-    }
-
-    fn album_drum_drawer(&mut self,ctx:&egui::Context) {
-        let id=egui::Id::new(DRUM_OPEN);
-        let open=ctx.data(|d|d.get_temp::<bool>(id)).unwrap_or(false);
-        let t=slide_progress(ctx,id.with("animation"),open,0.12);
-        if t<=0.0{return;}
-        let screen=ctx.screen_rect();
-        let width=(screen.width()*0.43).clamp(400.0,700.0).min(screen.width());
-        let mut close=false;
-        egui::Area::new(id.with("panel")).order(egui::Order::Foreground).constrain(false).movable(false)
-            .fixed_pos(pos2(screen.left()-(1.0-t)*width,screen.top())).show(ctx,|ui| {
-            side_panel_frame(false).show(ui,|ui| {
-                mobile_visuals(ui);ui.set_width(width-24.0);ui.set_min_height(screen.height()-24.0);
-                ui.horizontal(|ui| {panel_title(ui,"Драм-рак");ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{close=close_button(ui);});});
-                let height=side_panel_body(ui);
-                ui.allocate_ui(vec2(width-24.0,height),|ui| {self.m_steps(ui);});
-            });
-        });
-        if close || (open && esc_layer(ctx,id)){ctx.data_mut(|d|d.insert_temp(id,false));}
     }
 
     pub(super) fn album_instrument_window(&mut self,ctx:&egui::Context) {
