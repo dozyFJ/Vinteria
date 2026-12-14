@@ -1008,7 +1008,7 @@ impl VinteriaApp {
             ctx.data_mut(|d|{d.insert_temp(track_id,false);d.remove::<usize>(clip_id);});
             ctx.request_repaint();
         }
-        if !track_open {return;}
+        // the pickers belong to the window however it was opened, from the clip or from the track
         let picker=egui::Id::new(devices_ui::EFFECT_PICKER);
         let presets=egui::Id::new(devices_ui::EFFECT_PRESETS);
         if let Some(target)=ctx.data(|d|d.get_temp::<devices_ui::EffectPresetTarget>(presets)){
