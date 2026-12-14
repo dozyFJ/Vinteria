@@ -449,7 +449,7 @@ impl VinteriaApp {
         let centre=ctx.data(|d|d.get_temp::<(Rect,Rect)>(egui::Id::new("album_clip_anchor")))
             .map_or(ctx.screen_rect().center().x,|anchor|anchor.1.center().x);
         egui::Area::new(egui::Id::new("album_clip_bar")).order(egui::Order::Middle)
-            .pivot(Align2::CENTER_BOTTOM).fixed_pos(pos2(centre,bottom-8.0)).show(ctx,|ui| {
+            .pivot(Align2::CENTER_BOTTOM).fixed_pos(pos2(centre,bottom-32.0)).show(ctx,|ui| {
                 mobile_visuals(ui);
                 Frame::none().fill(surface_fill()).stroke(Stroke::new(1.0,surface_edge())).rounding(rr(12.0))
                     .inner_margin(Margin::same(4.0)).show(ui,|ui| ui.horizontal(|ui| {
