@@ -1138,32 +1138,38 @@ impl VinteriaApp {
         ctx.data_mut(|d|d.insert_temp(seen,left));
     }
 
+    /// The mixer, laid out the classic way: a panel along the bottom over the whole window, the channels in a row
+    /// from the left and the effect slots of the chosen one in a column on the right.
     fn album_mixer_sheet(&mut self,ctx:&egui::Context) {
         let id=egui::Id::new(MIXER_SHEET);
         let open=ctx.data(|d|d.get_temp::<bool>(id)).unwrap_or(false);
         let t=slide_progress(ctx,id.with("album_animation"),open,0.12);
         if t<=0.0{return;}
         let screen=ctx.screen_rect();
-        // the same width as the Piano Roll, on the other side
-        let width=(screen.width()*0.72).clamp(600.0,1200.0).min(screen.width());
         let floor=ctx.data(|d|d.get_temp::<f32>(egui::Id::new("album_work_bottom"))).unwrap_or(screen.bottom());
-        let size=vec2(width,floor-screen.top());
+        // tall enough for the faders, and the top of the Playlist stays in sight
+        let height=((floor-screen.top())*0.62).max(440.0).min(floor-screen.top()-50.0);
+        let size=vec2(screen.width(),height);
         let mut close=open && esc_layer(ctx,id);
         let mut selected=ctx.data(|d|d.get_temp::<usize>(egui::Id::new(MIX_CHANNEL))).unwrap_or(crate::mixer::NUM_STRIPS);
         self.project.insert_fx.resize_with(NUM_INSERTS,Vec::new);
         egui::Area::new(id.with("album_sheet")).order(egui::Order::Foreground).constrain(false).movable(false)
-            .fixed_pos(pos2(screen.left()-(1.0-t)*width,screen.top())).show(ctx,|ui| {
+            .fixed_pos(pos2(screen.left(),floor-height*t)).show(ctx,|ui| {
+            // sliding in, it comes out from behind the player
+            let shown=Rect::from_min_max(screen.min,pos2(screen.right(),floor));
+            ui.set_clip_rect(shown);
             let (rect,_)=ui.allocate_exact_size(size,Sense::click());
             ui.painter().rect_filled(rect,0.0,p_bg());
-            ui.painter().line_segment([rect.right_top(),rect.right_bottom()],Stroke::new(1.0,outline()));
+            ui.painter().line_segment([rect.left_top(),rect.right_top()],Stroke::new(1.0,outline()));
             let inner=rect.shrink2(vec2(10.0,8.0));
             let head=Rect::from_min_size(inner.min,vec2(inner.width(),34.0));
             let body=Rect::from_min_max(pos2(inner.left(),head.bottom()+8.0),inner.max);
-            let channels=Rect::from_min_size(body.min,vec2(body.width(),(body.height()*0.56).max(230.0).min(body.height())));
-            let effects=Rect::from_min_max(pos2(body.left(),channels.bottom()+10.0),body.max);
+            let slots_w=(body.width()*0.17).clamp(260.0,340.0);
+            let effects=Rect::from_min_max(pos2(body.right()-slots_w,body.top()),body.max);
+            let channels=Rect::from_min_max(body.min,pos2(effects.left()-10.0,body.bottom()));
             let mut part=|ui:&mut Ui,salt:&str,area:Rect,layout:egui::Layout| {
                 let mut child=ui.new_child(egui::UiBuilder::new().id_salt(salt).max_rect(area).layout(layout));
-                child.set_clip_rect(area.expand(2.0).intersect(screen));
+                child.set_clip_rect(area.expand(2.0).intersect(shown));
                 mobile_visuals(&mut child);
                 child
             };
@@ -1182,14 +1188,19 @@ impl VinteriaApp {
                 }});
             });
 
-            if effects.height()<60.0 {return;}
             ui.painter().rect_filled(effects,rr(10.0),card_fill());
             ui.painter().rect_stroke(effects,rr(10.0),Stroke::new(1.0,surface_edge()));
             let mut chain=part(ui,"mixer_effects",effects.shrink(10.0),egui::Layout::top_down(egui::Align::Min));
             let insert=if selected>=NUM_CH && selected<crate::mixer::NUM_STRIPS {Some(selected-NUM_CH)}
                 else if selected<NUM_CH {self.project.channels[selected].output} else {None};
+            // a channel that goes straight to the master still shows slots of its own: a free insert, which becomes
+            // the channel's with its first effect
+            let waiting=if selected<NUM_CH && insert.is_none() {super::devices_ui::free_insert(&self.project)} else {None};
+            chain.label(RichText::new(ru("FX CHAIN")).strong().color(p_accent()));
+            let title=if waiting.is_some() {format!("Эффекты канала {}",self.project.channels[selected].name)}
+                else {insert.map_or_else(||ru("Master effects").to_owned(),|insert|format!("Эффекты инсерта {}",insert+1))};
+            chain.label(RichText::new(title).color(muted()));
             chain.horizontal(|ui| {
-                ui.label(RichText::new(ru("FX CHAIN")).strong().color(p_accent()));
                 if selected<NUM_CH {
                     ui.label(format!("{}  ›",self.project.channels[selected].name));
                     egui::ComboBox::from_id_salt("album_fx_bus").selected_text(self.project.channels[selected].output.map_or_else(||"Мастер".to_owned(),|insert|format!("Инсерт {}",insert+1))).show_ui(ui,|ui| {
@@ -1197,11 +1208,14 @@ impl VinteriaApp {
                         for insert in 0..NUM_INSERTS{ui.selectable_value(&mut self.project.channels[selected].output,Some(insert),format!("Инсерт {}",insert+1));}
                     });
                 }
-                ui.label(RichText::new(insert.map_or_else(||ru("Master effects").to_owned(),|insert|format!("Эффекты инсерта {}",insert+1))).color(muted()));
             });
             chain.add_space(6.0);
-            let channel=insert.map_or(MobileMixerChannel::Master,MobileMixerChannel::Insert);
+            let channel=insert.or(waiting).map_or(MobileMixerChannel::Master,MobileMixerChannel::Insert);
             mobile_scroll(egui::ScrollArea::vertical()).id_salt("album_fx_scroll").auto_shrink([false,false]).show(&mut chain,|ui| {self.m_mixer_slots(ui,channel);});
+            if let Some(own)=waiting.filter(|&own|self.project.insert_fx.get(own).is_some_and(|chain|chain.iter().any(|slot|!slot.empty))) {
+                self.project.channels[selected].output=Some(own);
+                self.publish_edits();
+            }
         });
         ctx.data_mut(|d| {d.insert_temp(egui::Id::new(MIX_CHANNEL),selected);if close{d.insert_temp(id,false);}});
     }
@@ -1219,6 +1233,8 @@ impl VinteriaApp {
                 ui.spacing_mut().interact_size=vec2(24.0,24.0);
                 ui.spacing_mut().button_padding=vec2(5.0,3.0);
                 ui.spacing_mut().item_spacing.x=4.0;
+                let number=if master{"M".to_owned()}else{(index+1).to_string()};
+                ui.add_sized([width-14.0,12.0],egui::Label::new(RichText::new(number).size(fs(10.0)).color(muted())));
                 let name=if master{"Мастер".to_owned()}else{self.project.channels[index].name.clone()};
                 if ui.add_sized([width-14.0,26.0],egui::Button::new(RichText::new(name).size(fs(11.0)).color(if master{on_accent()}else{ink()})).fill(if master{p_accent()}else{lane_col(index).gamma_multiply(0.6)})).clicked(){tapped=true;}
                 let color=if master{p_accent()}else{lane_col(index)};
@@ -1227,8 +1243,8 @@ impl VinteriaApp {
                 let peak=self.shared.peak(index);
                 ui.horizontal(|ui| {
                     let value=if master{&mut self.project.master_volume}else{&mut self.project.channels[index].volume};
-                    rail_slider(ui,value,0.0,1.5,vec2(34.0,(height-135.0).max(75.0)),color,false);
-                    album_vertical_meter(ui,peak,(height-135.0).max(75.0));
+                    rail_slider(ui,value,0.0,1.5,vec2(34.0,(height-151.0).max(75.0)),color,false);
+                    album_vertical_meter(ui,peak,(height-151.0).max(75.0));
                 });
                 let value=if master{self.project.master_volume}else{self.project.channels[index].volume};
                 ui.label(RichText::new(format!("{:+.1} dB",widgets::db(value))).size(fs(10.0)));

@@ -9605,7 +9605,9 @@ impl VinteriaApp {
             chain.resize_with(plugins_ui::MAX_SLOTS, crate::fx::FxSlot::empty);
         }
         // PC: the slots fill two columns, top to bottom, and an effect opens in its own window
-        let rows = plugins_ui::MAX_SLOTS.div_ceil(2);
+        // a narrow column (the PC mixer's right side) holds them one under another
+        let columns = if desktop && ui.available_width() < 420.0 { 1 } else { 2 };
+        let rows = plugins_ui::MAX_SLOTS.div_ceil(columns);
         let grid = desktop.then(|| ui.allocate_exact_size(vec2(ui.available_width(), rows as f32 * 40.0), Sense::hover()).0);
         if desktop { open = None; }
         for index in 0..plugins_ui::MAX_SLOTS {
@@ -9613,7 +9615,7 @@ impl VinteriaApp {
                 let slot = &mut chain[index];
                 let row = match grid {
                     Some(grid) => {
-                        let width = (grid.width() - 10.0) / 2.0;
+                        let width = (grid.width() - 10.0 * (columns - 1) as f32) / columns as f32;
                         Rect::from_min_size(grid.min + vec2((index / rows) as f32 * (width + 10.0), (index % rows) as f32 * 40.0), vec2(width, 36.0))
                     }
                     None => ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover()).0,

@@ -3,7 +3,7 @@ use super::{arrangement_ui::{ArrState, DetailCtx}, browser::DragItem, instrument
 use crate::{arrangement::TrackKind, fx::{FxSlot, ALL}, mixer::{NUM_CH, NUM_INSERTS}, piano_roll::Track, project::Project};
 use egui::{pos2, vec2, Rect, RichText, Sense, Stroke, Ui};
 
-fn free_insert(p: &Project) -> Option<usize> {
+pub(super) fn free_insert(p: &Project) -> Option<usize> {
     (0..NUM_INSERTS).find(|&i| p.insert_fx.get(i).map_or(true, |c| c.iter().all(|s| s.empty))
         && !p.arrangement.tracks.iter().any(|t| t.output == Some(i))
         && !p.scenes.iter().any(|s| s.arrangement.tracks.iter().any(|t| t.output == Some(i)))
