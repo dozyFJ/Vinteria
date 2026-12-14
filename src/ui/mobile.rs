@@ -4984,7 +4984,8 @@ impl VinteriaApp {
                     });
             };
             let closed = if desktop_audio {
-                self.album_audio_editor(ctx,index)
+                // the floating editor draws and closes it, see `album_track_window`
+                false
             } else if clip.audio && ctx.screen_rect().width() < ctx.screen_rect().height() {
                 mobile_side_editor(ctx, egui::Id::new("m_audio_clip_drawer"), title, egui::Align::Min, 0.90, controls)
             } else {

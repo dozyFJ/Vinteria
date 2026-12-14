@@ -943,35 +943,72 @@ impl VinteriaApp {
         if !open{ctx.data_mut(|d|d.remove::<usize>(id));}
     }
 
+    /// One floating editor for an audio clip and its track, instead of a right sidebar for each.
     pub(super) fn album_track_window(&mut self,ctx:&egui::Context){
-        let id=egui::Id::new("m_track_sheet_open");
-        if !ctx.data(|d|d.get_temp::<bool>(id)).unwrap_or(false){return;}
-        let Some(track)=self.project.arrangement.tracks.get(self.arr.sel_lane)else{return;};
-        let title=format!("Дорожка · {}",track.name);
+        let track_id=egui::Id::new("m_track_sheet_open");
+        let clip_id=egui::Id::new("m_clip_sheet_selection");
+        let id=egui::Id::new("album_editor_window");
+        let track_open=ctx.data(|d|d.get_temp::<bool>(track_id)).unwrap_or(false);
+        let audio=|app:&Self,index:usize|app.project.arrangement.clips.get(index).is_some_and(|clip|clip.audio);
+        let opened=ctx.data(|d|d.get_temp::<usize>(clip_id))
+            .filter(|&index|!track_open && self.arr.sel_clip==Some(index) && audio(self,index));
+        if !track_open && opened.is_none() {ctx.data_mut(|d|d.remove::<(bool,Option<usize>)>(id));return;}
+        if let Some(index)=opened {self.arr.sel_lane=self.project.arrangement.clips[index].lane;}
+        let lane=self.arr.sel_lane;
+        let Some(track)=self.project.arrangement.tracks.get(lane)else{return;};
+        let title=format!("Редактор · {}",track.name);
+        // the clip page belongs to the selected audio clip of this track
+        let clip=opened.or_else(||self.arr.sel_clip.filter(|&index|audio(self,index) && self.project.arrangement.clips[index].lane==lane));
+        // what opened the window picks the first page
+        let tab_id=id.with("tab");
+        if ctx.data(|d|d.get_temp::<(bool,Option<usize>)>(id))!=Some((track_open,opened)) {
+            ctx.data_mut(|d|{d.insert_temp(id,(track_open,opened));d.insert_temp(tab_id,usize::from(track_open));});
+        }
+        let mut tab=ctx.data(|d|d.get_temp::<usize>(tab_id)).unwrap_or(0);
+        if clip.is_none() {tab=1;}
         let screen=ctx.screen_rect();
-        let width=(screen.width()*0.26).clamp(340.0,420.0).min(screen.width()-60.0);
+        let width=440.0_f32.min(screen.width()-40.0);
+        let height=(screen.height()-160.0).clamp(240.0,680.0);
         let mut close=esc_layer(ctx,id);
-        let t=album_popup_progress(ctx,id.with("entrance"));
-        egui::Area::new(egui::Id::new("album_track_settings_sidebar")).order(egui::Order::Foreground)
-            .movable(false).constrain(false).fixed_pos(pos2(screen.right()-width+(1.0-t)*28.0,screen.top())).show(ctx,|ui|{
-            ui.set_opacity(t);
-            side_panel_frame(true).show(ui,|ui|{
+        let mut deleted=false;
+        egui::Window::new("album_editor").id(id.with("window")).title_bar(false).resizable(false).movable(true)
+            .default_pos(pos2(screen.right()-width-360.0,80.0)).constrain(true)
+            .frame(Frame::none().fill(surface_fill()).stroke(Stroke::new(1.0,surface_edge())).rounding(rr(12.0)).inner_margin(12.0))
+            .show(ctx,|ui|{
+                ui.set_opacity(album_popup_progress(ctx,id.with("entrance")));
                 mobile_visuals(ui);
-                ui.set_width(width-24.0);ui.set_min_height(screen.height()-24.0);
+                ui.set_width(width-24.0);ui.set_min_height(height);
                 ui.horizontal(|ui|{close|=sheet_title(ui,&title,16.0);});
+                if clip.is_some() {
+                    ui.horizontal(|ui|{
+                        let half=vec2((ui.available_width()-8.0)/2.0,30.0);
+                        for (page,label) in ["Клип","Дорожка"].into_iter().enumerate() {
+                            if ui.add_sized(half,state_button(label,tab==page)).clicked() {tab=page;}
+                        }
+                    });
+                }
                 ui.separator();
-                if self.album_track_actions(ui){close=true;return;}
-                ui.separator();
-                let height=side_panel_body(ui);
-                // Track Settings owns its scrolling panes and needs a finite viewport.
-                ui.allocate_ui_with_layout(vec2(width-24.0,height),
-                    egui::Layout::top_down(egui::Align::Min),|ui|{
-                let mut detail=arrangement_ui::DetailCtx{roll_track:&mut self.roll.track,live_track:&mut self.live_track,inst:&mut self.inst};
-                devices_ui::mobile_track_settings(ui,&mut self.project,&mut self.arr,&mut detail,&mut self.plugin_window,&mut self.lib,&self.shared);
-                });
+                let body=(height-(ui.cursor().top()-ui.min_rect().top())).max(80.0);
+                match clip.filter(|_|tab==0) {
+                    Some(index)=>self.album_clip_page(ui,index,body),
+                    None=>{
+                        if self.album_track_actions(ui){deleted=true;return;}
+                        ui.separator();
+                        let body=(height-(ui.cursor().top()-ui.min_rect().top())).max(80.0);
+                        // Track Settings owns its scrolling panes and needs a finite viewport.
+                        ui.allocate_ui_with_layout(vec2(width-24.0,body),egui::Layout::top_down(egui::Align::Min),|ui|{
+                            let mut detail=arrangement_ui::DetailCtx{roll_track:&mut self.roll.track,live_track:&mut self.live_track,inst:&mut self.inst};
+                            devices_ui::mobile_track_settings(ui,&mut self.project,&mut self.arr,&mut detail,&mut self.plugin_window,&mut self.lib,&self.shared);
+                        });
+                    }
+                }
             });
-            });
-        if close{ctx.data_mut(|d|d.insert_temp(id,false));}
+        ctx.data_mut(|d|d.insert_temp(tab_id,tab));
+        if close || deleted {
+            ctx.data_mut(|d|{d.insert_temp(track_id,false);d.remove::<usize>(clip_id);});
+            ctx.request_repaint();
+        }
+        if !track_open {return;}
         let picker=egui::Id::new(devices_ui::EFFECT_PICKER);
         let presets=egui::Id::new(devices_ui::EFFECT_PRESETS);
         if let Some(target)=ctx.data(|d|d.get_temp::<devices_ui::EffectPresetTarget>(presets)){
@@ -1033,41 +1070,25 @@ impl VinteriaApp {
         delete
     }
 
-    pub(super) fn album_audio_editor(&mut self,ctx:&egui::Context,index:usize)->bool {
-        let Some(clip)=self.project.arrangement.clips.get(index).copied()else{return true;};
-        let screen=ctx.screen_rect();
-        let width=(screen.width()*0.28).clamp(380.0,460.0).min(screen.width()-60.0);
+    fn album_clip_page(&mut self,ui:&mut Ui,index:usize,height:f32) {
+        let Some(clip)=self.project.arrangement.clips.get(index).copied()else{return;};
         let id=egui::Id::new("album_audio_context");
-        let t=album_popup_progress(ctx,id.with("entrance"));
-        let mut close=false;
-        egui::Area::new(id.with("panel")).order(egui::Order::Foreground)
-            .movable(false).constrain(false).fixed_pos(pos2(screen.right()-width+(1.0-t)*28.0,screen.top())).show(ctx,|ui| {
-                ui.set_opacity(t);
-                side_panel_frame(true).show(ui,|ui| {
-                    mobile_visuals(ui);ui.set_width(width-24.0);ui.set_min_height(screen.height()-24.0);
-                    let name=self.project.audio_pool.get(clip.pattern).map_or("",|sample|sample.name.as_str());
-                    let title=format!("Аудиоклип · {name}");
-                    ui.horizontal(|ui|{close=sheet_title(ui,&title,16.0);});
-                    ui.separator();
-                    mobile_scroll(egui::ScrollArea::vertical()).id_salt("album_audio_controls").auto_shrink([false,true])
-                        .max_height(side_panel_body(ui)).show(ui,|ui| {
-                        // the length on the slider is forgotten when the clip gets another length elsewhere
-                        let length_id=id.with("length");
-                        let mut bars=ui.data(|d|d.get_temp::<(usize,u32,f32)>(length_id)).filter(|old|old.0==index && old.1==clip.len)
-                            .map_or(clip.len as f32/TICKS_PER_BAR as f32,|old|old.2);
-                        let stretch=devices_ui::album_audio_clip(ui,&mut self.project,&mut self.arr,&mut self.lib,&self.shared,index,&mut bars);
-                        ui.data_mut(|d|d.insert_temp(length_id,(index,clip.len,bars)));
-                        if stretch {
-                            self.m_playlist_undo_step();
-                            match self.project.stretch_clip(index,(bars*TICKS_PER_BAR as f32).round().max(1.0)as u32){
-                                Ok(())=>self.status="Звук растянут, высота прежняя. Файл не изменён".into(),
-                                Err(error)=>self.status=error,
-                            }
-                        }
-                    });
-                });
-            });
-        close || esc_layer(ctx,id)
+        mobile_scroll(egui::ScrollArea::vertical()).id_salt("album_audio_controls").auto_shrink([false,true])
+            .max_height(height).show(ui,|ui| {
+            // the length on the slider is forgotten when the clip gets another length elsewhere
+            let length_id=id.with("length");
+            let mut bars=ui.data(|d|d.get_temp::<(usize,u32,f32)>(length_id)).filter(|old|old.0==index && old.1==clip.len)
+                .map_or(clip.len as f32/TICKS_PER_BAR as f32,|old|old.2);
+            let stretch=devices_ui::album_audio_clip(ui,&mut self.project,&mut self.arr,&mut self.lib,&self.shared,index,&mut bars);
+            ui.data_mut(|d|d.insert_temp(length_id,(index,clip.len,bars)));
+            if stretch {
+                self.m_playlist_undo_step();
+                match self.project.stretch_clip(index,(bars*TICKS_PER_BAR as f32).round().max(1.0)as u32){
+                    Ok(())=>self.status="Звук растянут, высота прежняя. Файл не изменён".into(),
+                    Err(error)=>self.status=error,
+                }
+            }
+        });
     }
 
     /// The mixer (left), the Piano Roll (right) and the Drum Rack are too wide to be open together: the one opened last replaces the others.
