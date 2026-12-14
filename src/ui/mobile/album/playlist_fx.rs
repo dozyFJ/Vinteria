@@ -9,6 +9,9 @@ pub(in crate::ui::mobile) struct Visual {
     pub shake: bool,
     pub flash: bool,
     pub sparks: bool,
+    pub pixels: bool,
+    /// the Playlist scrolls along with the song
+    pub follow: bool,
     /// how hard it shakes and flashes, 0..1
     pub strength: f32,
 }
@@ -16,12 +19,12 @@ pub(in crate::ui::mobile) struct Visual {
 impl Visual {
     pub(in crate::ui::mobile) fn load(ctx: &egui::Context) -> Self {
         ctx.data(|d| d.get_temp(egui::Id::new("m_playlist_visual")))
-            .unwrap_or(Self { glow: false, shake: false, flash: false, sparks: false, strength: 0.6 })
+            .unwrap_or(Self { glow: false, shake: false, flash: false, sparks: false, pixels: false, follow: true, strength: 0.6 })
     }
     pub(in crate::ui::mobile) fn store(self, ctx: &egui::Context) {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("m_playlist_visual"), self));
     }
-    pub(in crate::ui::mobile) fn any(self) -> bool { self.glow || self.shake || self.flash || self.sparks }
+    pub(in crate::ui::mobile) fn any(self) -> bool { self.glow || self.shake || self.flash || self.sparks || self.pixels }
 }
 
 /// Where the Playlist is thrown to on this frame: hardest on the beat.
@@ -84,6 +87,26 @@ pub(in crate::ui::mobile) fn clip_glow(p: &egui::Painter, clip: Rect, color: Col
     }
 }
 
+/// Square pixels that burst over the Playlist on every beat and fade before the next.
+fn pixel_burst(p: &egui::Painter, area: Rect, colors: &[Color32], beat_number: u32, pulse: Pulse, strength: f32) {
+    let cell = 16.0;
+    let columns = (area.width() / cell).max(1.0) as u32;
+    let rows = (area.height() / cell).max(1.0) as u32;
+    let count = (60.0 + 340.0 * strength * (0.4 + 0.6 * pulse.level)) as u32;
+    let fade = pulse.beat.sqrt();
+    for i in 0..count {
+        // the same pixels for the whole beat, new ones on the next
+        let mut n = (beat_number.wrapping_mul(0x9E37_79B9) ^ i.wrapping_mul(0x85EB_CA6B)).wrapping_add(0x1656_67B1);
+        n = (n ^ (n >> 15)).wrapping_mul(0x2C1B_3C6D);
+        n ^= n >> 13;
+        let size = cell * if n % 9 == 0 { 2.0 } else { 1.0 };
+        let at = area.min + vec2((n % columns) as f32 * cell, ((n >> 9) % rows) as f32 * cell);
+        let color = colors[(n >> 20) as usize % colors.len()];
+        p.rect_filled(Rect::from_min_size(at, vec2(size - 1.0, size - 1.0)), 0.0,
+            color.gamma_multiply(fade * (0.25 + 0.65 * ((n >> 4) % 100) as f32 / 100.0)));
+    }
+}
+
 impl VinteriaApp {
     /// None while the switch is off or nothing plays.
     pub(in crate::ui::mobile) fn playlist_pulse(&self, ctx: &egui::Context, tick: u32, playing: bool) -> Option<Pulse> {
@@ -106,12 +129,19 @@ impl VinteriaApp {
         let layer = ui.layer_id();
         let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
         self.m_playlist(ui);
-        if !(visual.shake || visual.flash) { return; }
+        if !(visual.shake || visual.flash || visual.pixels) { return; }
         let pos = self.playhead_tick(ui.ctx());
         let playing = self.playing() && self.project.song_mode;
         let Some(pulse) = self.playlist_pulse(ui.ctx(), pos, playing) else { return; };
         if visual.flash {
             ui.painter().rect_filled(ui.max_rect(), 0.0, p_accent().gamma_multiply(0.16 * visual.strength * pulse.beat * pulse.beat));
+        }
+        if visual.pixels {
+            let mut colors: Vec<Color32> = self.project.arrangement.clips.iter()
+                .filter(|c| !c.mute && (c.start..c.end_tick()).contains(&pos) && !self.project.arrangement.silent(c.lane))
+                .map(|c| lane_col(c.lane)).collect();
+            if colors.is_empty() { colors.push(p_accent()); }
+            pixel_burst(ui.painter(), ui.max_rect(), &colors, pos / (TICKS_PER_BAR / 4), pulse, visual.strength);
         }
         if visual.shake {
             let offset = shake_offset(visual, pulse);
@@ -135,6 +165,9 @@ impl VinteriaApp {
             super::check(ui, &mut visual.shake, "Тряска");
             super::check(ui, &mut visual.flash, "Вспышки на долю");
             super::check(ui, &mut visual.sparks, "Искры");
+            super::check(ui, &mut visual.pixels, "Пиксели в бит");
+            ui.separator();
+            super::check(ui, &mut visual.follow, "Ехать за курсором");
             ui.add_space(4.0);
             ui.label(RichText::new("Сила").size(fs(11.0)).color(muted()));
             let width = ui.available_width().min(182.0);

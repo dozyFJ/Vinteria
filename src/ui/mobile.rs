@@ -7235,6 +7235,14 @@ impl VinteriaApp {
             let anchor = center.x - grid.left();
             let offset = (shown_x + anchor) * bar_w / previous_bar_w - anchor;
             scroll.horizontal_scroll_offset(offset.max(0.0))
+        } else if playing && album::playlist_fx::Visual::load(ui.ctx()).follow && !ui.input(|i| i.pointer.any_down()) {
+            // the Playlist travels with the song: the playhead stays in the middle once it gets there
+            let x = pos as f32 / TICKS_PER_BAR as f32 * bar_w;
+            if x < shown_x || x > shown_x + grid.width() * 0.5 {
+                scroll.horizontal_scroll_offset((x - grid.width() * 0.5).max(0.0))
+            } else {
+                scroll
+            }
         } else {
             scroll
         };
