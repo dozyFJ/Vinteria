@@ -336,6 +336,17 @@ impl Arrangement {
         self.prune_empty_groups();
     }
 
+    /// a new folder holding this one track; others are added to it afterwards
+    pub fn folder_around(&mut self, lane: usize) {
+        if lane >= self.tracks.len() {
+            return;
+        }
+        let Some(id) = (1..=u16::MAX).find(|id| !self.groups.iter().any(|group| group.id == *id)) else { return; };
+        self.groups.push(TrackGroup { id, name: format!("Group {id}"), collapsed: false });
+        self.tracks[lane].group = id;
+        self.prune_empty_groups();
+    }
+
     pub fn ungroup_playlist_track(&mut self, lane: usize) {
         if let Some(track) = self.tracks.get_mut(lane) {
             track.group = 0;

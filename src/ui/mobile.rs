@@ -136,6 +136,22 @@ fn mobile_color(winteria: u32, silver: u32, day: u32, graphite: u32, toxic: u32)
     }
 }
 
+const ADD_HEAD_H: f32 = 38.0;
+const ADD_ITEM_H: f32 = 28.0;
+
+#[derive(Clone, Copy)]
+enum AddWhat { Midi, Audio, Rack, Instrument(Track), NewFolder, IntoFolder(u16) }
+
+/// The "create" sections under the Playlist's track list.
+fn add_menu(arrangement: &crate::arrangement::Arrangement) -> Vec<(&'static str, Vec<(String, AddWhat)>)> {
+    let tracks = vec![("MIDI".to_owned(), AddWhat::Midi), ("Аудио".to_owned(), AddWhat::Audio), ("Драм-рак".to_owned(), AddWhat::Rack)];
+    let instruments = [Track::Synth, Track::Wavetable, Track::Analog, Track::Bass808, Track::Sampler]
+        .into_iter().map(|instrument| (instrument.name().to_owned(), AddWhat::Instrument(instrument))).collect();
+    let mut folders = vec![("Из выбранной".to_owned(), AddWhat::NewFolder)];
+    folders.extend(arrangement.groups.iter().map(|group| (format!("В «{}»", group.name), AddWhat::IntoFolder(group.id))));
+    vec![("Дорожка", tracks), ("Инструмент", instruments), ("Папка", folders)]
+}
+
 /// main text
 fn ink() -> Color32 {
     if theme::landscape_ocean() { return theme::TEXT(); }
@@ -6979,7 +6995,13 @@ impl VinteriaApp {
             else if panel_open { 116.0 } else { 28.0 };
         let show_names = inline_tracks && panel_open;
         let show_master = show_names && !add_lane;
-        let extra_h = if show_master { 92.0 } else { 0.0 };
+        // under Master: what can be created, in folding sections
+        let add_id = egui::Id::new("m_playlist_add_open");
+        let add_open = ui.data(|d| d.get_temp::<usize>(add_id));
+        let add_sections = add_menu(&self.project.arrangement);
+        let folded_h = if show_master { 12.0 + add_sections.len() as f32 * ADD_HEAD_H } else { 0.0 };
+        let extra_h = folded_h + add_open.filter(|_| show_master)
+            .and_then(|at| add_sections.get(at)).map_or(0.0, |(_, items)| items.len() as f32 * ADD_ITEM_H);
         let reveal_id = egui::Id::new("m_playlist_reveal_track");
         let reveal_lane = ui.data_mut(|d| d.remove_temp::<usize>(reveal_id));
         let (viewport, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
@@ -7045,7 +7067,7 @@ impl VinteriaApp {
         // PC: until a height is chosen the lanes share the window height; a chosen one stays as it is
         let min_height = if tracks_on_left { 24.0 } else { 42.0 };
         let previous_height = ui.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(if tracks_on_left {
-            ((grid.height() - extra_h - 4.0) / (tracks + usize::from(show_master)) as f32).clamp(56.0, 110.0)
+            ((grid.height() - folded_h - 4.0) / (tracks + usize::from(show_master)) as f32).clamp(56.0, 110.0)
         } else { 52.0 });
         let height = zoom.filter(|(axis, _, _)| *axis == 1)
             .map_or(previous_height, |(_, factor, _)| (previous_height * factor).clamp(min_height, 140.0));
@@ -7918,7 +7940,7 @@ impl VinteriaApp {
                             format!("{} {}", if group.collapsed { "›" } else { "⌄" }, group.name),
                             FontId::proportional(fs(12.0)), ink());
                         labels.text(row.left_top() + vec2(17.0, lane_h * 0.70), Align2::LEFT_CENTER,
-                            format!("{} tracks", self.project.arrangement.group_size(id)),
+                            format!("дорожек: {}", self.project.arrangement.group_size(id)),
                             FontId::proportional(fs(10.0)), muted());
                         if card.clicked() {
                             group_toggle = Some(id);
@@ -8102,20 +8124,48 @@ impl VinteriaApp {
             let master_top = scroll.inner.y + row_count as f32 * lane_h;
             let mut y = master_top + lane_h + 6.0;
             let mut add = None;
-            for (kind, label) in [(crate::arrangement::TrackKind::Midi, "+ MIDI"), (crate::arrangement::TrackKind::Audio, "+ Аудио")] {
-                let r = Rect::from_min_size(pos2(panel.left() + 4.0, y), vec2(panel.width() - 8.0, 34.0));
-                y += 40.0;
-                if !r.intersects(clip) {
+            let mut fold = None;
+            for (at, (title, items)) in add_sections.iter().enumerate() {
+                let open = add_open == Some(at);
+                let shown = if open { items.len() } else { 0 };
+                let section = Rect::from_min_size(pos2(panel.left() + 4.0, y),
+                    vec2(panel.width() - 8.0, ADD_HEAD_H - 4.0 + shown as f32 * ADD_ITEM_H));
+                y += section.height() + 4.0;
+                if !section.intersects(clip) {
                     continue;
                 }
-                let resp = ui.interact(r.intersect(clip), panel_id.with(label), Sense::click());
                 let p = ui.painter().with_clip_rect(clip);
-                p.rect_filled(r, rr(10.0), if resp.is_pointer_button_down_on() { selected_fill() } else { card_fill() });
-                p.rect_stroke(r, rr(10.0), Stroke::new(1.0, outline()));
-                p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(fs(12.5)), ink());
+                p.rect_filled(section, rr(9.0), card_fill());
+                if !self.m_desktop_landscape() { p.rect_stroke(section, rr(9.0), Stroke::new(1.0, outline())); }
+                let head = Rect::from_min_size(section.min, vec2(section.width(), ADD_HEAD_H - 4.0));
+                let resp = ui.interact(head.intersect(clip), panel_id.with(("add_head", at)), Sense::click());
+                if resp.hovered() { p.rect_filled(head, rr(9.0), selected_fill()); }
+                p.text(head.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, *title, FontId::proportional(fs(12.5)), ink());
+                p.text(head.right_center() - vec2(12.0, 0.0), Align2::CENTER_CENTER, if open { "−" } else { "+" },
+                    FontId::proportional(fs(17.0)), p_accent());
                 if resp.clicked() {
-                    add = Some(kind);
+                    fold = Some(at);
                 }
+                for (row, (label, what)) in items.iter().take(shown).enumerate() {
+                    let item = Rect::from_min_size(pos2(section.left(), head.bottom() + row as f32 * ADD_ITEM_H),
+                        vec2(section.width(), ADD_ITEM_H));
+                    let resp = ui.interact(item.intersect(clip), panel_id.with(("add_item", at, row)), Sense::click());
+                    if resp.hovered() { p.rect_filled(item.shrink2(vec2(3.0, 1.0)), rr(6.0), selected_fill()); }
+                    p.text(item.left_center() + vec2(14.0, 0.0), Align2::CENTER_CENTER, "+", FontId::proportional(fs(13.0)), muted());
+                    p.with_clip_rect(item.shrink2(vec2(6.0, 0.0)).intersect(clip)).text(item.left_center() + vec2(26.0, 0.0),
+                        Align2::LEFT_CENTER, label, FontId::proportional(fs(11.5)), ink());
+                    if resp.clicked() {
+                        add = Some(*what);
+                    }
+                }
+            }
+            if let Some(at) = fold {
+                ui.data_mut(|d| if add_open == Some(at) { d.remove::<usize>(add_id); } else {
+                    d.insert_temp(add_id, at);
+                    // bring the opened list into view
+                    d.insert_temp(egui::Id::new("m_playlist_names_scroll"), f32::MAX);
+                });
+                ui.ctx().request_repaint();
             }
             let master = Rect::from_min_size(pos2(panel.left() + 4.0, master_top + 3.0), vec2(panel.width() - 8.0, lane_h - 6.0));
             if master.intersects(clip) {
@@ -8199,9 +8249,10 @@ impl VinteriaApp {
                     open_mixer = true;
                 }
             }
-            if let Some(kind) = add {
-                self.project.arrangement.add_track(kind);
-                self.arr.sel_lane = self.project.arrangement.tracks.len() - 1;
+            if let Some(what) = add {
+                self.m_playlist_undo_step();
+                self.m_add_from_menu(what);
+                ui.ctx().request_repaint();
             }
             if open_mixer {
                 // the Master card opens the full Mixer page (the one in the main menu) with Master selected
@@ -9354,6 +9405,29 @@ impl VinteriaApp {
     pub(super) fn m_playlist_undo_step(&mut self) {
         let now = web_time::Instant::now();
         self.last_undo = now.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(now);
+    }
+
+    fn m_add_from_menu(&mut self, what: AddWhat) {
+        use crate::arrangement::TrackKind;
+        let arrangement = &mut self.project.arrangement;
+        let (kind, instrument, name) = match what {
+            AddWhat::Midi => (TrackKind::Midi, None, None),
+            AddWhat::Audio => (TrackKind::Audio, None, None),
+            AddWhat::Rack => (TrackKind::Midi, Some(Track::Drums), Some("Drum Rack")),
+            AddWhat::Instrument(instrument) => (TrackKind::Midi, Some(instrument), Some(instrument.name())),
+            AddWhat::NewFolder => return arrangement.folder_around(self.arr.sel_lane),
+            AddWhat::IntoFolder(folder) => return arrangement.group_playlist_track(self.arr.sel_lane, None, Some(folder)),
+        };
+        arrangement.add_track(kind);
+        let lane = arrangement.tracks.len() - 1;
+        if let Some(track) = arrangement.tracks.get_mut(lane) {
+            if let Some(name) = name { track.name = name.into(); }
+            if instrument.is_some() {
+                track.instrument = instrument;
+                track.blank = false;
+            }
+        }
+        self.arr.sel_lane = lane;
     }
 
     fn m_tracks(&mut self, ui: &mut Ui) {
