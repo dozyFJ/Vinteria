@@ -2850,6 +2850,21 @@ impl VinteriaApp {
     const M_PAUSED_AT: &'static str = "m_transport_paused_at";
     const M_EXPECT: &'static str = "m_transport_expect";
 
+    /// Where to draw the playhead on this frame.
+    fn playhead_tick(&self, ctx: &egui::Context) -> u32 {
+        let raw = self.shared.position.load(Ordering::Relaxed);
+        let id = egui::Id::new("m_playhead_glide");
+        if !self.playing() {
+            ctx.data_mut(|d| d.remove::<(u32, f64, u32)>(id));
+            return raw;
+        }
+        let now = ctx.input(|i| i.time);
+        let state = ctx.data(|d| d.get_temp::<(u32, f64, u32)>(id)).unwrap_or((raw, now, raw));
+        let next = glide(state, raw, now, f64::from(self.project.bpm.max(20.0)) / 60.0 * f64::from(PPQ));
+        ctx.data_mut(|d| d.insert_temp(id, next));
+        next.2
+    }
+
     fn m_transport_playing(&self, ctx: &egui::Context) -> bool {
         let now = ctx.input(|i| i.time);
         match ctx.data(|d| d.get_temp::<(bool, f64)>(egui::Id::new(Self::M_EXPECT))) {
@@ -4031,7 +4046,7 @@ impl VinteriaApp {
         let held_id = egui::Id::new("m_piano_held");
         let mut held = ui.data(|d| d.get_temp::<(Track, u8)>(held_id));
         let playing = self.playing() && !self.project.song_mode && self.project.current_pattern == pi;
-        let pos = self.shared.position.load(Ordering::Relaxed);
+        let pos = self.playhead_tick(ui.ctx());
         let play_step = (pos.saturating_sub(clip_start).min(duration - 1) / TICKS_PER_STEP) as usize;
         let cursor = if playing { Some(play_step) } else { record_step.map(|step| step % steps) };
         let timeline_height = 23.0;
@@ -6984,7 +6999,7 @@ impl VinteriaApp {
         let bars = self.project.arrangement.song_end_bar().max(automation_end.div_ceil(TICKS_PER_BAR)).max(
             if self.project.loop_on { self.project.loop_start.saturating_add(self.project.loop_bars) } else { 0 },
         ).saturating_add(8).max(16);
-        let pos = self.shared.position.load(Ordering::Relaxed);
+        let pos = self.playhead_tick(ui.ctx());
         let playing = self.playing() && self.project.song_mode;
         let mut active_lanes = vec![None; tracks];
         if playing {
@@ -7232,6 +7247,7 @@ impl VinteriaApp {
             };
             let mut box_hits = Vec::new();
             let mut selected_tap = None;
+            let pulse = self.playlist_pulse(ui.ctx(), pos, playing);
             p.rect_filled(rect, 0.0, p_bg());
             for (index, item) in rows.iter().enumerate() {
                 let y = gy + index as f32 * lane_h;
@@ -7261,6 +7277,12 @@ impl VinteriaApp {
                 }
                 p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0,
                     if theme::landscape_ocean() { theme::border() } else { pick(0xFF535E68, 0xFFA79CD8) }));
+                // the channel is lit while a clip of it is under the playhead, and flares when one of its notes sounds
+                let under = |c: &crate::arrangement::Clip| c.lane == lane && !c.mute && (c.start..c.end_tick()).contains(&pos);
+                if let Some(mut pulse) = pulse.filter(|_| !self.project.arrangement.silent(lane) && self.project.arrangement.clips.iter().any(under)) {
+                    if active_lanes[lane].is_some() { pulse.level = pulse.level.max(0.85); }
+                    album::playlist_fx::lane_glow(&p, r, gx + pos as f32 / TICKS_PER_BAR as f32 * bar_w, lane_col(lane), pulse);
+                }
             }
             for (index, item) in rows.iter().enumerate() {
                 let y = gy + index as f32 * lane_h;
@@ -7410,6 +7432,10 @@ impl VinteriaApp {
                         in_box || (box_area.is_none() && self.arr.is_sel(i)), 0.09);
                     if lit > 0.001 { p.rect_filled(r, 0.0, theme::GLOW().gamma_multiply(lit * 0.20)); }
                     if i >= added.0 && added.1 > 0.0 { p.rect_filled(r, 5.0, Color32::WHITE.gamma_multiply(added.1 * added.1 * 0.45)); }
+                    if let Some(mut pulse) = pulse.filter(|_| !c.mute && (c.start..c.end_tick()).contains(&pos) && !self.project.arrangement.silent(c.lane)) {
+                        if playlist_clip_playback(&self.project, c, pos).is_some() { pulse.level = 1.0; }
+                        album::playlist_fx::clip_glow(&p, r, lane_col(c.lane), pulse);
+                    }
                 }
                 } else {
                     let pastel = if c.audio { argb(0xFFD6EEF5) } else { argb(0xFFDED1F3) };
@@ -8564,7 +8590,7 @@ impl VinteriaApp {
             // zoomed out, enough bars to fill the screen
             .max((grid.height() / bar_height).ceil() as u32 + 1);
         let snap = self.arr.snap.max(1);
-        let pos = self.shared.position.load(Ordering::Relaxed);
+        let pos = self.playhead_tick(ui.ctx());
         let playing = self.playing() && self.project.song_mode;
         let (reveal_lane, reveal_tick, rewind) = ui.data_mut(|d| (
             d.remove_temp::<usize>(egui::Id::new("m_playlist_reveal_track")),
@@ -10229,6 +10255,34 @@ fn playlist_clip_menu(
 }
 
 /// One line of text cut to `rect`, vertically centred on `y`.
+/// The playhead between two audio blocks. The engine reports its position once per block (10-25 ms), so drawn as it
+/// comes the line moves in uneven steps; `state` is (reported, when it changed, last shown).
+fn glide(state: (u32, f64, u32), raw: u32, now: f64, ticks_per_sec: f64) -> (u32, f64, u32) {
+    let (seen, at, shown) = state;
+    let at = if raw == seen { at } else { now };
+    // never run further ahead than a long audio block: a stalled engine must not drag the line along
+    let mut next = raw + ((now - at).clamp(0.0, 0.05) * ticks_per_sec) as u32;
+    // a late report must not pull the line back a hair; a real jump back (loop, seek) is half a beat or more
+    if next < shown && shown - next < PPQ / 2 { next = shown; }
+    (raw, at, next)
+}
+
+#[cfg(test)]
+mod glide_tests {
+    use super::glide;
+
+    #[test]
+    fn moves_between_blocks_never_back_a_hair_and_follows_jumps() {
+        let a = glide((0, 0.0, 0), 100, 1.0, 200.0);
+        assert_eq!(a.2, 100);
+        let b = glide(a, 100, 1.02, 200.0);
+        assert_eq!(b.2, 104);
+        assert_eq!(glide(b, 102, 1.021, 200.0).2, 104, "a late block does not step back");
+        assert_eq!(glide(b, 100, 9.0, 200.0).2, 110, "a stalled engine stops the line");
+        assert_eq!(glide(b, 0, 1.03, 200.0).2, 0, "a loop jumps");
+    }
+}
+
 fn fit_label(painter: &egui::Painter, rect: Rect, y: f32, text: &str, color: Color32, size: f32) {
     if rect.width() < 15.0 || !rect.is_positive() {
         return;

@@ -8,6 +8,7 @@ mod drum_roll;
 pub(super) mod lanes;
 mod mixer_dock;
 mod mixer_nodes;
+pub(super) mod playlist_fx;
 mod patterns;
 mod piano_widgets;
 
@@ -395,6 +396,11 @@ impl VinteriaApp {
         if ui.add(state_button("Опции",options_open)).on_hover_text("Опции плейлиста · Ctrl+Alt+O").clicked() {
             ctx.data_mut(|d| {if options_open {d.remove::<bool>(options_id);}else{d.insert_temp(options_id,true);}});
         }
+        let fx_id=egui::Id::new(playlist_fx::PLAYLIST_FX);
+        let fx=ctx.data(|d|d.get_temp::<bool>(fx_id)).unwrap_or(false);
+        if ui.add(state_button("Визуал",fx)).on_hover_text("Свет и волны в плейлисте, пока играет трек").clicked() {
+            ctx.data_mut(|d|d.insert_temp(fx_id,!fx));
+        }
     }
 
     /// The latest program or playlist message: a still line of text across the window, right above the player.
@@ -572,7 +578,7 @@ impl VinteriaApp {
         let total=(bars*TICKS_PER_BAR).max(1);
         let (rect,resp)=ui.allocate_exact_size(vec2(width,28.0),Sense::click_and_drag());
         let track=Rect::from_center_size(rect.center(),vec2(rect.width()-12.0,6.0));
-        let tick=self.shared.position.load(Ordering::Relaxed).min(total);
+        let tick=self.playhead_tick(ui.ctx()).min(total);
         let mut frac=tick as f32/total as f32;
         if let Some(p)=resp.interact_pointer_pos(){
             if resp.dragged()||resp.clicked(){

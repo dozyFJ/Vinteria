@@ -86,21 +86,24 @@ impl VinteriaApp {
         let mut y = area.top() + 12.0;
         while y < area.bottom() {
             let mut x = area.left() + 12.0;
-            while x < area.right() { painter.circle_filled(pos2(x, y), 0.9, surface_edge()); x += 24.0; }
+            while x < area.right() { painter.rect_filled(Rect::from_center_size(pos2(x, y), vec2(1.6, 1.6)), 0.0, surface_edge()); x += 24.0; }
             y += 24.0;
         }
         let column = |n: f32| area.left() + 8.0 + n * ((width - NODE_W - 16.0) / 2.0).min(440.0);
         let track_rect = |lane: usize| Rect::from_min_size(pos2(column(0.0), area.top() + lane as f32 * (TRACK_H + GAP)), vec2(NODE_W, TRACK_H));
+        let ease = |salt: (&str, usize), value: f32| ui.ctx().animate_value_with_time(egui::Id::new(salt), value, 0.16);
         let mut bus_rects = Vec::new();
-        let mut at = area.top();
+        let mut at = 0.0;
         for &insert in &buses {
             let h = bus_h(insert);
-            bus_rects.push((insert, Rect::from_min_size(pos2(column(1.0), at), vec2(NODE_W, h))));
+            bus_rects.push((insert, Rect::from_min_size(pos2(column(1.0), area.top() + ease(("node_bus_y", insert), at)),
+                vec2(NODE_W, ease(("node_bus_h", insert), h)))));
             at += h + GAP;
         }
         // the master sits level with the middle of the tracks, so straight wires pass under the buses
         let visible_h = tracks_h.min(ui.clip_rect().height());
-        let master = Rect::from_min_size(pos2(column(2.0), area.top() + ((visible_h - master_h) * 0.5).max(0.0)), vec2(NODE_W, master_h));
+        let master = Rect::from_min_size(pos2(column(2.0), area.top() + ease(("node_master_y", 0), ((visible_h - master_h) * 0.5).max(0.0))),
+            vec2(NODE_W, ease(("node_master_h", 0), master_h)));
         let port_out = |r: Rect| pos2(r.right(), r.top() + HEAD * 0.5);
         let port_in = |r: Rect| pos2(r.left(), r.top() + HEAD * 0.5);
         let target_of = |insert: Option<usize>| insert.and_then(|i| bus_rects.iter().find(|(n, _)| *n == i)).map_or(master, |(_, r)| *r);
@@ -121,7 +124,9 @@ impl VinteriaApp {
             let points = wire_points(port_out(track_rect(lane)), port_in(target_of(routes[lane])));
             let hit = routes[lane].is_some() && cut.windows(2).any(|s| points.windows(2).any(|w| crosses(s[0], s[1], w[0], w[1])));
             if hit { severed.push(lane); }
-            painter.add(Shape::line(points.to_vec(), Stroke::new(2.0, if hit { RED } else { lane_col(lane).gamma_multiply(0.85) })));
+            let over = ui.ctx().animate_bool_with_time(egui::Id::new(("node_wire", lane)), ui.rect_contains_pointer(track_rect(lane)), 0.12);
+            painter.add(Shape::line(points.to_vec(), Stroke::new(2.0 + over * 1.8,
+                if hit { RED } else { theme::tint(lane_col(lane).gamma_multiply(0.85), lane_col(lane), over) })));
         }
         for &(_, r) in &bus_rects {
             painter.add(Shape::line(wire_points(port_out(r), port_in(master)).to_vec(), Stroke::new(2.0, muted())));
