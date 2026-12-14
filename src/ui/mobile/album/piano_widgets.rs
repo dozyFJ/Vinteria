@@ -184,7 +184,7 @@ impl VinteriaApp {
                 if let Some(clip) = clip { ui.label(format!("Клип: такт {} · длина {:.1}", clip.start / TICKS_PER_BAR + 1, clip.len as f32 / TICKS_PER_BAR as f32)); }
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 60.0), Sense::hover());
                 ui.painter().rect_filled(rect, 7.0, p_bg());
-                playlist_midi_preview(ui.painter(), rect.shrink(5.0), pat, 0, pat.len_ticks().max(1));
+                playlist_midi_preview(ui.painter(), rect.shrink(5.0), pat, 0, pat.len_ticks().max(1), None);
             }
             Kind::Key => {
                 ui.horizontal_wrapped(|ui| {

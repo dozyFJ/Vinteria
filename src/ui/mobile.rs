@@ -7482,7 +7482,8 @@ impl VinteriaApp {
                 if in_box { box_hits.push(i); }
                 if tracks_on_left {
                     arrangement_ui::paint_clip(&p, r, &self.project, &preview_fade,
-                        in_box || (box_area.is_none() && self.arr.is_sel(i)), bar_w);
+                        in_box || (box_area.is_none() && self.arr.is_sel(i)), bar_w,
+                        (playing && pos >= c.start && pos < c.end_tick()).then(|| (pos - c.start) as f32));
                 if tracks_on_left && r.intersects(grid) {
                     let hover = ui.ctx().animate_bool_with_time(clip.id.with("album_clip_hover"), !locked && clip.hovered(), 0.09);
                     if hover > 0.001 { p.rect_filled(r, 5.0, theme::GLOW().gamma_multiply(hover * 0.10)); }
@@ -7544,7 +7545,8 @@ impl VinteriaApp {
                     if let Some(pattern) = pattern.filter(|_| notes_visible) {
                         let notes_rect = Rect::from_min_max(r.min + vec2(3.0, 24.0), r.max - vec2(5.0, 3.0));
                         if notes_rect.is_positive() {
-                            playlist_midi_preview(&content, notes_rect, pattern, c.offset, c.len);
+                            let now = (playing && pos >= c.start && pos < c.end_tick()).then(|| u64::from(pos - c.start + c.offset));
+                            playlist_midi_preview(&content, notes_rect, pattern, c.offset, c.len, now);
                         }
                     }
                     // grip on the right edge of the selected clip
@@ -10364,7 +10366,7 @@ fn playlist_label(painter: &egui::Painter, rect: Rect, y: f32, text: &str, color
     painter.with_clip_rect(rect).galley(at, galley, color);
 }
 
-fn playlist_midi_preview(painter: &egui::Painter, rect: Rect, pattern: &crate::sequencer::Pattern, offset: u32, length: u32) {
+fn playlist_midi_preview(painter: &egui::Painter, rect: Rect, pattern: &crate::sequencer::Pattern, offset: u32, length: u32, now: Option<u64>) {
     let visible = rect.intersect(painter.clip_rect());
     if !visible.is_positive() || length == 0 {
         return;
@@ -10391,6 +10393,16 @@ fn playlist_midi_preview(painter: &egui::Painter, rect: Rect, pattern: &crate::s
             let x = x_at(start.max(origin));
             let x_end = x_at(stop.min(end)).max(x + 2.0);
             preview.line_segment([pos2(x, y), pos2(x_end, y)], Stroke::new(1.8, Color32::from_black_alpha(150)));
+            // the note that sounds right now lights up: brightest at its start, with a spark under the playhead
+            if let Some(now) = now.filter(|&now| now >= start && now < stop) {
+                let fresh = 1.0 - (now - start) as f32 / (stop - start).max(1) as f32;
+                let line = [pos2(x, y), pos2(x_end, y)];
+                let glow = Color32::from_rgb(255, 214, 90);
+                preview.line_segment(line, Stroke::new(6.0 + 7.0 * fresh, glow.gamma_multiply(0.20 + 0.25 * fresh)));
+                preview.line_segment(line, Stroke::new(3.2, glow));
+                let head = pos2(x_at(now), y);
+                preview.rect_filled(Rect::from_center_size(head, egui::Vec2::splat(5.0 + 4.0 * fresh)), 0.0, Color32::from_rgb(255, 244, 200));
+            }
         }
     }
 }

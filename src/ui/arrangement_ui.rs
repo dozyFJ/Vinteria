@@ -1854,7 +1854,8 @@ fn timeline(ui: &mut Ui, project: &mut Project, st: &mut ArrState, shared: &Shar
             }
             let px_t = st.bar_w / TICKS_PER_BAR as f32;
             let r = Rect::from_min_size(pos2(gx + c.start as f32 * px_t, gy + y_of(c.lane)), vec2(c.len as f32 * px_t, lane_h())).shrink2(vec2(1.0, 3.0));
-            paint_clip(&p, r, project, c, st.is_sel(ci), st.bar_w);
+            let now = (playing && pos >= c.start && pos < c.end_tick()).then(|| (pos - c.start) as f32);
+            paint_clip(&p, r, project, c, st.is_sel(ci), st.bar_w, now);
         }
         // lane names ride on the lanes (the track list itself lives in the Patterns panel on the left)
         for l in 0..lanes {
@@ -2463,9 +2464,20 @@ pub(super) fn paint_playhead_line(p: &egui::Painter, rect: Rect, x: f32, trail_t
     p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.5, color));
 }
 
+const PLAYING_NOTE: Color32 = Color32::from_rgb(255, 214, 90);
+
+/// The note that sounds right now lights up: a glow that is brightest at its start and a square spark under the playhead.
+fn light_playing_note(p: &egui::Painter, from: egui::Pos2, to_x: f32, head_x: f32, fresh: f32) {
+    let line = [from, pos2(to_x, from.y)];
+    p.line_segment(line, Stroke::new(6.0 + 7.0 * fresh, PLAYING_NOTE.gamma_multiply(0.20 + 0.25 * fresh)));
+    p.line_segment(line, Stroke::new(3.2, PLAYING_NOTE));
+    let head = pos2(head_x.clamp(from.x, to_x.max(from.x)), from.y);
+    p.rect_filled(Rect::from_center_size(head, egui::Vec2::splat(5.0 + 4.0 * fresh)), 0.0, Color32::from_rgb(255, 244, 200));
+}
+
 /// The classic PC clip renderer, shared with the desktop Album Playlist.
 /// Geometry and interaction stay with each workspace; clip contents are identical.
-pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip, selected: bool, bar_w: f32) {
+pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip, selected: bool, bar_w: f32, now: Option<f32>) {
     if !r.intersects(p.clip_rect()) { return; }
     let album = landscape_ocean();
     let view_left = p.clip_rect().left();
@@ -2588,6 +2600,10 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
                 let x0 = x0.max(r.left());
                 let y = body.bottom() - (n.pitch.saturating_sub(lo)) as f32 / span * (body.height() - 3.0) - 2.0;
                 p.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(if album { 2.5 } else { 1.5 }, mark));
+                let start = rep + n.start as f32;
+                if let Some(now) = now.filter(|&now| !muted && !n.mute && now >= start && now < start + n.len as f32) {
+                    light_playing_note(&p, pos2(x0, y), x1, r.left() + now * px_per_tick, 1.0 - (now - start) / n.len.max(1) as f32);
+                }
             }
             rep += plen;
         }
@@ -2607,6 +2623,12 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
                         let x = r.left() + (rep + (s as u32 * (PPQ / 4)) as f32) * px_per_tick;
                         if step.on && x < r.right() && x >= r.left() {
                             p.rect_filled(Rect::from_min_size(pos2(x + 1.0, y - tall * 0.5), vec2(wide, tall)), 1.0, mark);
+                            let start = rep + (s as u32 * (PPQ / 4)) as f32;
+                            if now.is_some_and(|now| !muted && now >= start && now < start + (PPQ / 4) as f32) {
+                                let hit = Rect::from_center_size(pos2(x + 1.0 + wide * 0.5, y), vec2(wide + 3.0, tall + 3.0));
+                                p.rect_filled(hit.expand(3.0), 2.0, PLAYING_NOTE.gamma_multiply(0.35));
+                                p.rect_filled(hit, 1.0, PLAYING_NOTE);
+                            }
                         }
                     }
                     rep += plen;
@@ -2621,7 +2643,10 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
                     if step.on {
                         let x = r.left() + (rep + (s as u32 * (PPQ / 4)) as f32) * px_per_tick;
                         if x < r.right() && x >= r.left() {
-                            p.line_segment([pos2(x, r.bottom() - 3.0 - lane as f32), pos2(x + 2.0, r.bottom() - 3.0 - lane as f32)], Stroke::new(1.0, DARK().linear_multiply(0.5)));
+                            let start = rep + (s as u32 * (PPQ / 4)) as f32;
+                            let lit = now.is_some_and(|now| !muted && now >= start && now < start + (PPQ / 4) as f32);
+                            p.line_segment([pos2(x, r.bottom() - 3.0 - lane as f32), pos2(x + 2.0, r.bottom() - 3.0 - lane as f32)],
+                                if lit { Stroke::new(3.0, PLAYING_NOTE) } else { Stroke::new(1.0, DARK().linear_multiply(0.5)) });
                         }
                     }
                 }
