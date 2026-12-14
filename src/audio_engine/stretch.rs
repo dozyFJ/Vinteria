@@ -304,6 +304,13 @@ fn stretch_tone(tone: &Sound, starts: &[usize], factor: f64, len: usize, rate: u
     out
 }
 
+/// Where the hits of a sound start, in samples.
+pub fn hit_starts(source: &SampleData) -> Vec<usize> {
+    let sound = Sound { mid: source.mono.clone(), side: source.side.clone().unwrap_or_default() };
+    let strikes = hits(&sound, source.rate);
+    onsets(&sound, &strikes, source.rate).1
+}
+
 /// The same sound, `factor` times as long, at the same pitch.
 pub fn stretch(source: &SampleData, factor: f64) -> SampleData {
     let len = (source.mono.len() as f64 * factor).round().max(2.0) as usize;

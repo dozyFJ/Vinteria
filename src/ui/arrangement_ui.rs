@@ -546,7 +546,13 @@ fn split_clip(project: &mut Project, i: usize, at: u32) -> bool {
     }
     let played = (f64::from(at - c.start) * project.content_per_tick(&c)).round() as u32;
     project.arrangement.clips[i].len = at - c.start;
-    project.arrangement.clips.push(Clip { start: at, len: c.end_tick() - at, offset: c.offset + played, ..c });
+    let mut right = Clip { start: at, len: c.end_tick() - at, offset: c.offset + played, ..c };
+    // a reversed clip is heard from its far end: the left piece gets the later part of the sound, the right one the earlier
+    if c.audio && c.reverse {
+        project.arrangement.clips[i].offset = c.offset + (f64::from(right.len) * project.content_per_tick(&c)).round() as u32;
+        right.offset = c.offset;
+    }
+    project.arrangement.clips.push(right);
     true
 }
 
