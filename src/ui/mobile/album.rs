@@ -122,7 +122,6 @@ impl VinteriaApp {
             self.m_playlist(ui);
             self.m_sec = section;
         });
-        self.album_clip_bar(ctx);
         self.album_one_left_panel(ctx);
         self.album_mixer_sheet(ctx);
         if self.m_sec == SEC_PIANO {
@@ -413,15 +412,40 @@ impl VinteriaApp {
             if !text.is_empty() && !text.starts_with("Audio:") && text!=notice.text {notice.show(text,now);}
         }
         if notice.error && notice.at==now && !notice.text.is_empty() {self.action_sound(crate::Chime::Error);}
-        egui::TopBottomPanel::bottom("album_message_line").exact_height(24.0).resizable(false)
+        // the clip tools live here, under the middle of the Playlist; the height stays the same so nothing jumps
+        let selection=self.arr.selection();
+        let tools=!selection.is_empty() && selection.iter().all(|&index|index<self.project.arrangement.clips.len());
+        egui::TopBottomPanel::bottom("album_message_line").exact_height(40.0).resizable(false)
             .frame(Frame::none().fill(p_bg()).inner_margin(Margin::symmetric(12.0,0.0))).show(ctx,|ui| {
-                if notice.text.is_empty() {return;}
+                let whole=ui.max_rect();
+                let mut text_right=whole.right();
+                if tools {
+                    let width_id=egui::Id::new("album_clip_tools_width");
+                    let width=ui.data(|d|d.get_temp::<f32>(width_id)).unwrap_or(420.0);
+                    let centre=ctx.data(|d|d.get_temp::<(Rect,Rect)>(egui::Id::new("album_clip_anchor")))
+                        .map_or(whole.center().x,|anchor|anchor.1.center().x);
+                    let left=(centre-width*0.5).min(whole.right()-width).max(whole.left());
+                    let area=Rect::from_min_max(pos2(left,whole.center().y-16.0),pos2(whole.right(),whole.center().y+16.0));
+                    let mut bar=ui.new_child(egui::UiBuilder::new().id_salt("album_clip_tools").max_rect(area)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    mobile_visuals(&mut bar);
+                    bar.spacing_mut().item_spacing.x=4.0;
+                    self.album_clip_tools(&mut bar,ctx);
+                    let used=bar.min_rect().width();
+                    if (used-width).abs()>0.5 {ui.data_mut(|d|d.insert_temp(width_id,used));ctx.request_repaint();}
+                    text_right=left-12.0;
+                }
+                if notice.text.is_empty() || text_right-whole.left()<60.0 {return;}
                 let age=(now-notice.at) as f32;
                 let fresh=notice.error || age<6.0;
                 if !notice.error && fresh {ctx.request_repaint_after(std::time::Duration::from_secs_f32(6.05-age));}
                 let mark=if notice.error {theme::WARN()} else if fresh {p_accent()} else {muted().gamma_multiply(0.5)};
                 let color=if notice.error {theme::WARN()} else if fresh {ink()} else {muted()};
-                ui.horizontal_centered(|ui| {
+                let line=Rect::from_min_max(whole.min,pos2(text_right,whole.max.y));
+                let mut child=ui.new_child(egui::UiBuilder::new().id_salt("album_notice_line").max_rect(line)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)));
+                child.set_clip_rect(line);
+                (|ui:&mut Ui| {
                     let (dot,_)=ui.allocate_exact_size(vec2(6.0,6.0),Sense::hover());
                     ui.painter().circle_filled(dot.center(),3.0,mark);
                     if notice.error && ui.add(egui::Button::new(RichText::new("×").size(fs(14.0))).frame(false)).on_hover_text("Скрыть").clicked() {
@@ -437,7 +461,7 @@ impl VinteriaApp {
                     } else {(lang::ru_message(&notice.text),None)};
                     let line=ui.add(egui::Label::new(RichText::new(text).size(fs(12.0)).color(color)).truncate());
                     if let Some(details)=details {line.on_hover_text(details);}
-                });
+                })(&mut child);
             });
         ctx.data_mut(|d|d.insert_temp(id,notice));
     }
@@ -579,29 +603,6 @@ impl VinteriaApp {
     }
 
     /// A floating bar next to the first selected clip: above it, or below when there is no room.
-    fn album_clip_bar(&mut self,ctx:&egui::Context) {
-        let open_id=egui::Id::new("album_clip_menu");
-        if !ctx.data(|d|d.get_temp::<bool>(open_id)).unwrap_or(false) {return;}
-        let selection=self.arr.selection();
-        if selection.is_empty() || selection.iter().any(|&index|index>=self.project.arrangement.clips.len()) {return;}
-        let Some((clip,grid))=ctx.data(|d|d.get_temp::<(Rect,Rect)>(egui::Id::new("album_clip_anchor"))) else {return;};
-        if !clip.is_positive() || !clip.intersects(grid) {return;}
-        let y=if clip.top()-64.0>=grid.top() {clip.top()-64.0} else {(clip.bottom()+6.0).min(grid.bottom()-64.0)};
-        let clips=self.project.arrangement.clips.len();
-        let menu=egui::Area::new(egui::Id::new("album_clip_bar")).order(egui::Order::Middle)
-            .fixed_pos(pos2(clip.left().max(grid.left()),y)).constrain_to(grid).show(ctx,|ui| {
-                mobile_visuals(ui);
-                Frame::none().fill(surface_fill()).stroke(Stroke::new(1.0,surface_edge())).rounding(rr(12.0))
-                    .inner_margin(Margin::same(4.0)).show(ui,|ui| ui.horizontal(|ui| self.album_clip_tools(ui,ctx)));
-            });
-        // gone after a press anywhere else, Esc, or once clips were added or removed
-        let outside=ctx.input(|input| input.pointer.any_pressed()
-            && input.pointer.interact_pos().is_some_and(|pointer| !menu.response.rect.contains(pointer)));
-        if outside || esc_layer(ctx,open_id) || clips!=self.project.arrangement.clips.len() {
-            ctx.data_mut(|d|d.insert_temp(open_id,false));
-        }
-    }
-
     /// What can be done with the selected clips.
     fn album_clip_tools(&mut self,ui:&mut Ui,ctx:&egui::Context) {
         let selection=self.arr.selection();
@@ -1214,17 +1215,19 @@ pub(super) fn close_button(ui:&mut Ui)->bool {
 
 /// One cell of the right column: an icon with its name; the whole cell is the button.
 fn column_tool(ui:&mut Ui,symbol:Icon,caption:&str,hint:&str,active:bool,enabled:bool)->bool {
-    let (rect,hit)=ui.allocate_exact_size(vec2(ui.available_width().min(68.0),50.0),if enabled {Sense::click()} else {Sense::hover()});
+    let text=ui.painter().layout_no_wrap(caption.to_owned(),FontId::proportional(fs(12.0)),ink()).size().x;
+    let (rect,hit)=ui.allocate_exact_size(vec2(text+46.0,32.0),if enabled {Sense::click()} else {Sense::hover()});
     let on=ui.ctx().animate_bool_with_time(hit.id.with("on"),active,0.12);
     let p=ui.painter();
+    p.rect_filled(rect,rr(9.0),card_fill());
     if on>0.0 {
-        p.rect_filled(rect,rr(10.0),selected_fill().gamma_multiply(on));
+        p.rect_filled(rect,rr(9.0),selected_fill().gamma_multiply(on));
     }
-    if enabled {control_state(p,rect,rr(10.0),&hit,ink());}
+    if enabled {control_state(p,rect,rr(9.0),&hit,ink());}
     let dim=if enabled {1.0} else {0.45};
-    icon(p,symbol,pos2(rect.center().x,rect.top()+18.0),theme::tint(ink(),p_accent(),on).gamma_multiply(dim));
-    p.text(pos2(rect.center().x,rect.bottom()-9.0),Align2::CENTER_CENTER,caption,FontId::proportional(fs(11.0)),
-        theme::tint(muted(),ink(),on).gamma_multiply(dim));
+    icon(p,symbol,pos2(rect.left()+20.0,rect.center().y),theme::tint(ink(),p_accent(),on).gamma_multiply(dim));
+    p.text(pos2(rect.left()+36.0,rect.center().y),Align2::LEFT_CENTER,caption,FontId::proportional(fs(12.0)),
+        ink().gamma_multiply(dim));
     hit.on_hover_text(toolbar_hint(ui,hint)).clicked() && enabled
 }
 

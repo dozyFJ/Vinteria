@@ -71,14 +71,26 @@ fn describe(before: &Project, after: &Project) -> String {
 impl VinteriaApp {
     /// The block at the bottom of the left sidebar.
     pub(in crate::ui::mobile) fn album_history_block(&mut self, ui: &mut Ui) {
-        let height = (ui.ctx().screen_rect().height() * 0.36).clamp(160.0, 340.0);
+        // a click on the title folds the history away and leaves the room to the browser
+        let fold_id = egui::Id::new("album_history_folded");
+        let folded = ui.data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(false);
+        let height = if folded { 34.0 } else { (ui.ctx().screen_rect().height() * 0.2).clamp(120.0, 220.0) };
         let mut jump = None;
         egui::TopBottomPanel::bottom("album_history").exact_height(height).resizable(false)
             .show_separator_line(false).frame(Frame::none()).show_inside(ui, |ui| {
                 let top = ui.cursor().top();
                 ui.painter().hline(ui.clip_rect().x_range(), top, Stroke::new(1.0, surface_edge()));
                 ui.add_space(8.0);
-                ui.label(RichText::new("История действий").size(fs(14.0)).strong().color(ink()));
+                let (title, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click());
+                ui.painter().text(title.left_center(), Align2::LEFT_CENTER, "История действий", FontId::proportional(fs(14.0)), ink());
+                let c = pos2(title.right() - 10.0, title.center().y);
+                let arrow = if folded { [vec2(-5.0, 2.5), vec2(0.0, -3.5), vec2(5.0, 2.5)] } else { [vec2(-5.0, -2.5), vec2(5.0, -2.5), vec2(0.0, 3.5)] };
+                ui.painter().add(Shape::convex_polygon(arrow.iter().map(|&d| c + d).collect(),
+                    if hit.hovered() { ink() } else { muted() }, Stroke::NONE));
+                if hit.on_hover_text(if folded { "Показать историю" } else { "Свернуть историю" }).clicked() {
+                    ui.data_mut(|d| d.insert_temp(fold_id, !folded));
+                }
+                if folded { return; }
                 ui.add_space(4.0);
                 // states in the order they happened: the undo steps, now, then what has been undone
                 let (done, undone) = (self.undo.len(), self.redo.len());

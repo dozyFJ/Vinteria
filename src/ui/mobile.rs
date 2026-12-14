@@ -6215,8 +6215,8 @@ impl VinteriaApp {
 
         // PC: the preview and the destination show up once a sound is picked, until then the list has the room
         let picked = !desktop_preview || self.lib.selected.is_some();
-        let destination_h = if plugins || picking_clip || !picked { 0.0 } else { 38.0 };
-        let preview_h = if desktop_preview && !plugins && picked { 116.0 } else { 0.0 };
+        let destination_h = if plugins || picking_clip || !picked || desktop_preview { 0.0 } else { 38.0 };
+        let preview_h = if desktop_preview && !plugins && picked { 118.0 } else { 0.0 };
         let bottom_h = destination_h + preview_h;
         // a ZIP with sounds is unpacked in the background; the new folder opens by itself when it is ready
         #[cfg(windows)]
@@ -6551,8 +6551,22 @@ impl VinteriaApp {
             let selected = self.lib.selected.clone();
             let name = selected.as_ref().and_then(|path| path.file_stem()).map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| ru("Preview · click a sound").into());
-            ui.add(egui::Label::new(RichText::new(name).size(fs(12.0)).strong().color(ink())).truncate());
-            self.lib.preview_wave(ui, &self.shared, 36.0);
+            let mut close = false;
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.add(egui::Button::new(RichText::new("×").size(fs(14.0)).color(muted())).frame(false))
+                        .on_hover_text("Убрать плеер").clicked();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(name).size(fs(12.0)).strong().color(ink())).truncate());
+                    });
+                });
+            });
+            if close {
+                self.shared.send(Cmd::PreviewStop);
+                self.lib.selected = None;
+                return;
+            }
+            self.lib.preview_wave(ui, &self.shared, 20.0);
             let info = selected.as_ref().map(|path| self.lib.format_info(path)).unwrap_or_default();
             let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
             let progress = f32::from_bits(self.shared.preview_pos.load(Ordering::Relaxed));
@@ -7476,11 +7490,6 @@ impl VinteriaApp {
                         if tracks_on_left { self.arr.sel.clear(); }
                         selection = Some((c.lane, Some(i), Some(c.start), false));
                     }
-                }
-                // the album's clip menu opens with the right button only
-                if album && (clip.clicked() || clip.secondary_clicked() || clip.drag_started()) {
-                    let open = clip.secondary_clicked();
-                    ui.data_mut(|d| d.insert_temp(egui::Id::new("album_clip_menu"), open));
                 }
 
                 if clip.drag_started() {
