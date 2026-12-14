@@ -5136,6 +5136,7 @@ impl VinteriaApp {
             return;
         }
         let drawer = id.with("controls");
+        let pc = self.m_desktop_landscape();
         let mut choose = false;
         let controls = |ui: &mut Ui| {
             ui.add_space(8.0);
@@ -5169,8 +5170,10 @@ impl VinteriaApp {
             ui.label(ru("Pan"));
             ui.add(egui::Slider::new(&mut channel.pan, -1.0..=1.0));
         };
-        let done = if portrait {
-            mobile_side_editor(ctx, drawer, DRUM_NAMES[lane], egui::Align::Min, 0.82, |ui| {
+        // PC: a sidebar at the right, not a sheet over the whole width
+        let done = if portrait || pc {
+            let (side, part) = if pc { (egui::Align::Max, 0.24) } else { (egui::Align::Min, 0.82) };
+            mobile_side_editor(ctx, drawer, DRUM_NAMES[lane], side, part, |ui| {
                 mobile_scroll(egui::ScrollArea::vertical()).show(ui, controls);
             })
         } else {
