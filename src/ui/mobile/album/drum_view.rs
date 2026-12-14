@@ -6,7 +6,7 @@ use crate::sequencer::MAX_STEPS;
 
 const NAMES_W: f32 = 156.0;
 const RULER_H: f32 = 40.0;
-/// The right column: the pad's settings beside the lanes, the graph's tabs beside the graph.
+/// The left column: the pad's settings beside the lanes, the graph's tabs beside the graph.
 const SIDE_W: f32 = 104.0;
 const PLOT_H: f32 = 150.0;
 const MIN_STEP_W: f32 = 15.0;
@@ -16,7 +16,7 @@ impl VinteriaApp {
     pub(in crate::ui::mobile) fn album_drum_sidebar(&mut self, ctx: &egui::Context) -> bool {
         let id = egui::Id::new(DRUM_OPEN);
         if !ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) { return false; }
-        // wide enough for two bars of steps beside the right column
+        // wide enough for two bars of steps beside the left column
         let width = (ctx.screen_rect().width() * 0.355 + SIDE_W).clamp(560.0 + SIDE_W, 860.0);
         egui::SidePanel::left("album_drum_docked").resizable(true)
             .default_width(width).min_width(560.0).max_width(960.0)
@@ -150,14 +150,16 @@ impl VinteriaApp {
             (clip.offset + clip.len).div_ceil(TICKS_PER_STEP).min(pattern_len)
         }).clamp(1, MAX_STEPS as u32) as usize;
 
-        let (view, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let (full, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        // everything else stands to the right of the column with the pad's settings
+        let view = full.with_min_x(full.left() + SIDE_W);
         // one pad can be opened: its mini Piano Roll stands under its lane and takes the place of the graph
         let open_id = egui::Id::new("m_drum_roll_lane");
         let mut open = ctx.data(|d| d.get_temp::<usize>(open_id)).filter(|lane| *lane < NUM_DRUMS);
         let lane_h = if open.is_some() { 52.0 } else { ((view.height() - RULER_H - PLOT_H) / NUM_DRUMS as f32).clamp(52.0, 84.0) };
         let roll_h = if open.is_some() { (view.height() - RULER_H - lane_h * NUM_DRUMS as f32 - 4.0).clamp(130.0, 600.0) } else { 0.0 };
         let grid = Rect::from_min_max(pos2(view.left() + NAMES_W, view.top() + RULER_H),
-            pos2(view.right() - SIDE_W, view.top() + RULER_H + lane_h * NUM_DRUMS as f32 + roll_h));
+            pos2(view.right(), view.top() + RULER_H + lane_h * NUM_DRUMS as f32 + roll_h));
         let shown = open;
         let row_top = move |lane: usize| grid.top() + lane as f32 * lane_h + if shown.is_some_and(|o| lane > o) { roll_h } else { 0.0 };
         let plot = Rect::from_min_max(pos2(grid.left(), grid.bottom() + 6.0),
@@ -167,7 +169,7 @@ impl VinteriaApp {
         let offset_id = id.with("offset");
         let mut offset = ctx.data(|d| d.get_temp::<f32>(offset_id)).unwrap_or(0.0).clamp(0.0, max_offset);
         let whole = Rect::from_min_max(pos2(grid.left(), view.top()), view.max);
-        let roll_area = open.map(|lane| Rect::from_min_size(pos2(view.left(), row_top(lane) + lane_h), vec2(view.width() - SIDE_W, roll_h)));
+        let roll_area = open.map(|lane| Rect::from_min_size(pos2(view.left(), row_top(lane) + lane_h), vec2(view.width(), roll_h)));
         // over the mini roll the wheel moves through the pitches, Shift + wheel still goes sideways
         if ui.rect_contains_pointer(whole) && !roll_area.is_some_and(|area| ui.rect_contains_pointer(area) && !ui.input(|input| input.modifiers.shift)) {
             let wheel = ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta));
@@ -182,8 +184,8 @@ impl VinteriaApp {
             (step >= 0.0 && (step as usize) < len).then_some(step as usize)
         };
         let play = self.drum_play_step(pi, len);
-        let p = ui.painter_at(view);
-        p.rect_filled(view, 0.0, p_bg());
+        let p = ui.painter_at(full);
+        p.rect_filled(full, 0.0, p_bg());
 
         let corner = Rect::from_min_size(view.min, vec2(NAMES_W, RULER_H));
         p.rect_filled(corner, 0.0, bar_fill());
@@ -371,8 +373,8 @@ impl VinteriaApp {
             self.album_drum_roll(ui, lane, drum_roll::RollSpace { area, steps_left: grid.left(), step_w, offset, len });
         }
 
-        // the right column: the pad's own settings beside the lanes, what the graph shows beside the graph
-        let side = Rect::from_min_max(pos2(view.right() - SIDE_W + 6.0, view.top()), view.max);
+        // the left column: the pad's own settings beside the lanes, what the graph shows beside the graph
+        let side = Rect::from_min_max(full.min, pos2(view.left() - 6.0, full.bottom()));
         p.rect_filled(side, 0.0, bar_fill());
         p.text(pos2(side.center().x, view.top() + RULER_H * 0.5), Align2::CENTER_CENTER, DRUM_NAMES[selected],
             FontId::proportional(fs(12.0)), muted());
