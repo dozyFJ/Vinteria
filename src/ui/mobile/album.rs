@@ -412,40 +412,15 @@ impl VinteriaApp {
             if !text.is_empty() && !text.starts_with("Audio:") && text!=notice.text {notice.show(text,now);}
         }
         if notice.error && notice.at==now && !notice.text.is_empty() {self.action_sound(crate::Chime::Error);}
-        // the clip tools live here, under the middle of the Playlist; the height stays the same so nothing jumps
-        let selection=self.arr.selection();
-        let tools=!selection.is_empty() && selection.iter().all(|&index|index<self.project.arrangement.clips.len());
-        egui::TopBottomPanel::bottom("album_message_line").exact_height(40.0).resizable(false)
+        let line=egui::TopBottomPanel::bottom("album_message_line").exact_height(24.0).resizable(false)
             .frame(Frame::none().fill(p_bg()).inner_margin(Margin::symmetric(12.0,0.0))).show(ctx,|ui| {
-                let whole=ui.max_rect();
-                let mut text_right=whole.right();
-                if tools {
-                    let width_id=egui::Id::new("album_clip_tools_width");
-                    let width=ui.data(|d|d.get_temp::<f32>(width_id)).unwrap_or(420.0);
-                    let centre=ctx.data(|d|d.get_temp::<(Rect,Rect)>(egui::Id::new("album_clip_anchor")))
-                        .map_or(whole.center().x,|anchor|anchor.1.center().x);
-                    let left=(centre-width*0.5).min(whole.right()-width).max(whole.left());
-                    let area=Rect::from_min_max(pos2(left,whole.center().y-16.0),pos2(whole.right(),whole.center().y+16.0));
-                    let mut bar=ui.new_child(egui::UiBuilder::new().id_salt("album_clip_tools").max_rect(area)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)));
-                    mobile_visuals(&mut bar);
-                    bar.spacing_mut().item_spacing.x=4.0;
-                    self.album_clip_tools(&mut bar,ctx);
-                    let used=bar.min_rect().width();
-                    if (used-width).abs()>0.5 {ui.data_mut(|d|d.insert_temp(width_id,used));ctx.request_repaint();}
-                    text_right=left-12.0;
-                }
-                if notice.text.is_empty() || text_right-whole.left()<60.0 {return;}
+                if notice.text.is_empty() {return;}
                 let age=(now-notice.at) as f32;
                 let fresh=notice.error || age<6.0;
                 if !notice.error && fresh {ctx.request_repaint_after(std::time::Duration::from_secs_f32(6.05-age));}
                 let mark=if notice.error {theme::WARN()} else if fresh {p_accent()} else {muted().gamma_multiply(0.5)};
                 let color=if notice.error {theme::WARN()} else if fresh {ink()} else {muted()};
-                let line=Rect::from_min_max(whole.min,pos2(text_right,whole.max.y));
-                let mut child=ui.new_child(egui::UiBuilder::new().id_salt("album_notice_line").max_rect(line)
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)));
-                child.set_clip_rect(line);
-                (|ui:&mut Ui| {
+                ui.horizontal_centered(|ui| {
                     let (dot,_)=ui.allocate_exact_size(vec2(6.0,6.0),Sense::hover());
                     ui.painter().circle_filled(dot.center(),3.0,mark);
                     if notice.error && ui.add(egui::Button::new(RichText::new("×").size(fs(14.0))).frame(false)).on_hover_text("Скрыть").clicked() {
@@ -461,9 +436,27 @@ impl VinteriaApp {
                     } else {(lang::ru_message(&notice.text),None)};
                     let line=ui.add(egui::Label::new(RichText::new(text).size(fs(12.0)).color(color)).truncate());
                     if let Some(details)=details {line.on_hover_text(details);}
-                })(&mut child);
+                });
             });
         ctx.data_mut(|d|d.insert_temp(id,notice));
+        self.album_clip_bar(ctx,line.response.rect.top());
+    }
+
+    /// The tools of the selected clips: a bar just above the message line, under the middle of the Playlist.
+    fn album_clip_bar(&mut self,ctx:&egui::Context,bottom:f32) {
+        let selection=self.arr.selection();
+        if selection.is_empty() || selection.iter().any(|&index|index>=self.project.arrangement.clips.len()) {return;}
+        let centre=ctx.data(|d|d.get_temp::<(Rect,Rect)>(egui::Id::new("album_clip_anchor")))
+            .map_or(ctx.screen_rect().center().x,|anchor|anchor.1.center().x);
+        egui::Area::new(egui::Id::new("album_clip_bar")).order(egui::Order::Middle)
+            .pivot(Align2::CENTER_BOTTOM).fixed_pos(pos2(centre,bottom-8.0)).show(ctx,|ui| {
+                mobile_visuals(ui);
+                Frame::none().fill(surface_fill()).stroke(Stroke::new(1.0,surface_edge())).rounding(rr(12.0))
+                    .inner_margin(Margin::same(4.0)).show(ui,|ui| ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x=4.0;
+                        self.album_clip_tools(ui,ctx);
+                    }));
+            });
     }
 
     fn album_fx_window(&mut self,ctx:&egui::Context) {
