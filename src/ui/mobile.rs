@@ -2526,7 +2526,11 @@ impl VinteriaApp {
                             close = true;
                         }
                         ui.separator();
-                        if drawer_row(ui, Icon::Settings, "Звук и MIDI", false).clicked() { self.show_audio = true; close = true; }
+                        if drawer_row(ui, Icon::Settings, "Настройки", false).clicked() {
+                            ctx.data_mut(|d| d.insert_temp(egui::Id::new("album_settings_open"), true));
+                            close = true;
+                        }
+                        if drawer_row(ui, Icon::Wave, "Звук и MIDI", false).clicked() { self.show_audio = true; close = true; }
                         if drawer_row(ui, Icon::Repeat, &self.album_update_label(ctx), false).clicked() { self.album_update_click(); }
                         ui.separator();
                         if drawer_row(ui, Icon::Layout, "Все проекты", false).clicked() { self.m_leave_studio(ctx); close = true; }

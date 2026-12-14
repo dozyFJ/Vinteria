@@ -2561,6 +2561,7 @@ impl eframe::App for VinteriaApp {
             #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
             {
                 if self.show_audio { self.audio_window(ctx); }
+                self.album_settings_panel(ctx);
                 if self.show_help { self.help_window(ctx); }
                 if self.export.open || self.export.rx.is_some() { self.export_window(ctx); }
             }

@@ -863,6 +863,57 @@ impl VinteriaApp {
         if close {self.show_help=false;}
     }
 
+    /// Look and behaviour of the program: a panel at the right.
+    pub(in crate::ui) fn album_settings_panel(&mut self,ctx:&egui::Context) {
+        let flag=egui::Id::new("album_settings_open");
+        if !ctx.data(|d|d.get_temp::<bool>(flag)).unwrap_or(false) {return;}
+        let mut open_audio=false;
+        let mut open_keys=false;
+        let close=mobile_side_editor(ctx,egui::Id::new("album_settings"),"Настройки",egui::Align::Max,0.24,|ui| {
+            mobile_scroll(egui::ScrollArea::vertical()).id_salt("album_settings_body").auto_shrink([false,true]).show(ui,|ui| {
+                ui.spacing_mut().item_spacing=vec2(8.0,8.0);
+                let wide=ui.available_width()-12.0;
+                let cell=|parts:f32| vec2((wide-8.0*(parts-1.0))/parts,32.0);
+                panel_title(ui,"Тема");
+                ui.horizontal(|ui| {
+                    for (light,label) in [(false,"Тёмная"),(true,"Светлая")] {
+                        if ui.add_sized(cell(2.0),state_button(label,theme::ocean_light()==light)).clicked() {
+                            theme::set_ocean_light(light);
+                            theme::apply_visuals(ui.ctx());
+                        }
+                    }
+                });
+                panel_title(ui,"Масштаб");
+                ui.horizontal(|ui| {
+                    for percent in [80u8,90,100,115,125] {
+                        if ui.add_sized(cell(5.0),state_button(&format!("{percent}%"),theme::ui_scale()==percent)).clicked() {
+                            theme::set_ui_scale(percent);
+                            theme::apply_scale(ui.ctx());
+                        }
+                    }
+                });
+                ui.separator();
+                panel_title(ui,"Звук");
+                ui.checkbox(&mut self.project.metronome,"Метроном");
+                let mut sounds=crate::sounds_on();
+                if ui.checkbox(&mut sounds,"Звуки программы").on_hover_text("Заставка, сохранение, экспорт и ошибки. Пока играет проект, они молчат").changed() {
+                    crate::set_sounds(sounds);
+                    if sounds {crate::chime(crate::Chime::Done);}
+                }
+                if ui.add_sized(vec2(wide,36.0),egui::Button::new("Звук и MIDI…")).clicked() {open_audio=true;}
+                ui.separator();
+                panel_title(ui,"Помощь");
+                if ui.add_sized(vec2(wide,36.0),egui::Button::new("Клавиши · F1")).clicked() {open_keys=true;}
+            });
+        });
+        if close||open_audio||open_keys {
+            ctx.data_mut(|d|d.remove::<bool>(flag));
+            ctx.animate_bool(egui::Id::new("album_settings").with("animation"),false);
+        }
+        if open_audio {self.show_audio=true;}
+        if open_keys {self.show_help=true;}
+    }
+
     /// Output device, buffer, MIDI input and the master Punch: a panel on the left.
     pub(in crate::ui) fn album_audio_panel(&mut self,ctx:&egui::Context) {
         let id=egui::Id::new("album_audio_settings");
