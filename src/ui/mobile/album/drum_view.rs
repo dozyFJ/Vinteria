@@ -249,7 +249,7 @@ impl VinteriaApp {
             gp.vline(x, grid.y_range(), Stroke::new(1.6, outline()));
         }
 
-        // a press switches a step, a drag along the lane paints the same way; the right button opens the step
+        // a press switches a step, a drag along the lane paints the same way; the right button erases
         let cells = grid.with_max_x((grid.left() + len as f32 * step_w - offset).min(grid.right()));
         let hit = ui.interact(cells, id.with("cells"), Sense::click_and_drag());
         let paint_id = id.with("paint");
@@ -275,14 +275,23 @@ impl VinteriaApp {
             }
         }
         if !ui.input(|input| input.pointer.primary_down()) { ui.data_mut(|d| d.remove::<(usize, bool, usize)>(paint_id)); }
-        if hit.secondary_clicked() {
-            if let Some(point) = pointer {
-                if let Some((lane, step)) = lane_at(point.y).zip(step_at(point.x)) {
-                    selected = lane;
-                    ctx.data_mut(|d| d.insert_temp(egui::Id::new("m_step_edit"), (pi, selected, step)));
+        // the right button erases, one step or a whole stroke; a step's values are set on the graph below
+        let erase_id = id.with("erase");
+        if let Some(point) = pointer.filter(|_| hit.is_pointer_button_down_on() && ui.input(|input| input.pointer.secondary_down())) {
+            if let Some((lane, step)) = lane_at(point.y).zip(step_at(point.x)) {
+                selected = lane;
+                // one undo step for the whole stroke, taken before the first hit goes
+                let mut stroke = ui.data(|d| d.get_temp::<(usize, usize, bool)>(erase_id)).unwrap_or((lane, step, false));
+                if stroke.0 != lane { stroke = (lane, step, stroke.2); }
+                for between in stroke.1.min(step)..=stroke.1.max(step) {
+                    if !self.project.patterns[pi].drums[lane][between].on { continue; }
+                    if !stroke.2 { self.m_playlist_undo_step(); stroke.2 = true; }
+                    self.drum_set_step(lane, between, false);
                 }
+                ui.data_mut(|d| d.insert_temp(erase_id, (lane, step, stroke.2)));
             }
         }
+        if !ui.input(|input| input.pointer.secondary_down()) { ui.data_mut(|d| d.remove::<(usize, usize, bool)>(erase_id)); }
 
         // the cards, drawn like the track cards of the Playlist
         for lane in 0..NUM_DRUMS {
