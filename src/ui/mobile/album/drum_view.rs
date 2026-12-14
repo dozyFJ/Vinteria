@@ -38,6 +38,71 @@ impl VinteriaApp {
         true
     }
 
+    /// A MIDI clip that plays pads and no notes: the Drum Rack is its editor.
+    pub(in crate::ui::mobile) fn is_drum_clip(&self, index: usize) -> bool {
+        let Some(clip) = self.project.arrangement.clips.get(index).filter(|clip| !clip.audio) else { return false };
+        self.project.patterns.get(clip.pattern).is_some_and(|pattern| pattern.notes.is_empty()
+            && (pattern.name == "Drum Rack" || pattern.drums.iter().flatten().any(|step| step.on)))
+    }
+
+    /// The pads that are heard in this clip: a cut piece plays only its own steps of the pattern.
+    pub(super) fn drum_clip_pads(&self, index: usize) -> Vec<usize> {
+        let Some(clip) = self.project.arrangement.clips.get(index) else { return Vec::new() };
+        let Some(pattern) = self.project.patterns.get(clip.pattern) else { return Vec::new() };
+        let length = (pattern.length_steps as usize).clamp(1, MAX_STEPS);
+        let first = (clip.offset / TICKS_PER_STEP) as usize;
+        let end = (clip.offset + clip.len).div_ceil(TICKS_PER_STEP) as usize;
+        (0..NUM_DRUMS).filter(|&lane| (first..end.min(first + length)).any(|step| pattern.drums[lane][step % length].on)).collect()
+    }
+
+    /// Ableton's "extract chains": every pad of the clip gets its own MIDI track under the rack's, with a clip of only its hits.
+    /// It sounds the same; the rack's track goes away when nothing is left on it.
+    pub(super) fn drum_split_pads(&mut self, index: usize) {
+        let pads = self.drum_clip_pads(index);
+        if pads.len() < 2 { return; }
+        self.m_playlist_undo_step();
+        let clip = self.project.arrangement.clips[index];
+        let source = clip.lane;
+        let template = self.project.arrangement.tracks[source].clone();
+        for other in &mut self.project.arrangement.clips {
+            if other.lane > source { other.lane += pads.len(); }
+        }
+        let mut first = None;
+        for (at, &pad) in pads.iter().enumerate() {
+            let lane = source + 1 + at;
+            let mut track = template.clone();
+            track.name = DRUM_NAMES[pad].into();
+            track.instrument = Some(Track::Drums);
+            track.blank = false;
+            self.project.arrangement.tracks.insert(lane, track);
+            let mut pattern = self.project.patterns[clip.pattern].clone();
+            pattern.name = DRUM_NAMES[pad].into();
+            pattern.clip_only = true;
+            for (row, steps) in pattern.drums.iter_mut().enumerate() {
+                if row != pad { steps.iter_mut().for_each(|step| step.on = false); }
+            }
+            let mut part = clip;
+            part.lane = lane;
+            part.pattern = self.project.patterns.len();
+            self.project.patterns.push(pattern);
+            first.get_or_insert((self.project.arrangement.clips.len(), part.pattern, lane));
+            self.project.arrangement.clips.push(part);
+        }
+        self.project.arrangement.clips.remove(index);
+        let emptied = !self.project.arrangement.clips.iter().any(|other| other.lane == source);
+        if emptied { self.project.arrangement.remove_track(source); }
+        self.arr.sel.clear();
+        if let Some((added, pattern, lane)) = first {
+            // the removed clip stood before the new ones, and so may the rack's track
+            self.arr.sel_clip = Some(added - 1);
+            self.arr.sel_lane = lane - usize::from(emptied);
+            self.project.current_pattern = pattern;
+        }
+        self.arr.msg = format!("Разложено по дорожкам: {}", pads.len());
+        self.action_sound(crate::Chime::Done);
+        self.publish_edits();
+    }
+
     /// The step under the playhead, if the edited pattern is being heard.
     fn drum_play_step(&self, pattern: usize, len: usize) -> Option<usize> {
         if !self.playing() { return None; }
@@ -79,7 +144,8 @@ impl VinteriaApp {
         let mut graph = ctx.data(|d| d.get_temp::<u8>(egui::Id::new("m_steps_graph"))).unwrap_or(0).min(3);
         let pattern_len = self.project.patterns[pi].length_steps.max(16);
         let len = active.map_or(pattern_len, |index| {
-            self.project.arrangement.clips[index].len.div_ceil(TICKS_PER_STEP).min(pattern_len)
+            let clip = self.project.arrangement.clips[index];
+            (clip.offset + clip.len).div_ceil(TICKS_PER_STEP).min(pattern_len)
         }).clamp(1, MAX_STEPS as u32) as usize;
 
         let (view, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());

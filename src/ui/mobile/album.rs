@@ -10,7 +10,7 @@ mod mixer_dock;
 mod patterns;
 mod piano_widgets;
 
-const DRUM_OPEN: &str = "album_drum_open";
+pub(super) const DRUM_OPEN: &str = "album_drum_open";
 const MIX_CHANNEL: &str = "album_mixer_selected_bus";
 
 /// What the message line shows, and the last values of the two message sources it watches.
@@ -620,6 +620,22 @@ impl VinteriaApp {
                 if column_tool(ui,symbol,caption,label,false,valid) {
                     self.m_playlist_undo_step();
                     self.project.arrangement.clips[index]=changed;
+                }
+            }
+        }
+        if let [index]=selection[..] {
+            if self.is_drum_clip(index) {
+                if column_tool(ui,Icon::Steps,"Пэды","Открыть клип в драм-раке",false,free) {
+                    self.project.current_pattern=self.project.arrangement.clips[index].pattern;
+                    ctx.data_mut(|d|d.insert_temp(egui::Id::new(DRUM_OPEN),true));
+                }
+                if column_tool(ui,Icon::Tracks,"По дорожкам","Каждый пэд на свою MIDI-дорожку",false,free && self.drum_clip_pads(index).len()>1) {
+                    self.drum_split_pads(index);
+                    return;
+                }
+                if column_tool(ui,Icon::Wave,"В аудио","Свести клип в аудиодорожку",false,free) {
+                    self.m_stop(ctx);
+                    ctx.data_mut(|d|d.insert_temp(egui::Id::new("render_selection_job"),vec![index]));
                 }
             }
         }

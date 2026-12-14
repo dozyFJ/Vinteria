@@ -549,7 +549,10 @@ impl VinteriaApp {
                     }
                     self.action_sound(crate::Chime::Done);
                     let track = &self.project.arrangement.tracks[lane];
-                    if landscape_ocean() && track.rendered_mix {
+                    let others_off = self.project.arrangement.tracks.iter().enumerate().any(|(other, track)| other != lane && track.mute);
+                    if landscape_ocean() && track.rendered_mix && !others_off {
+                        format!("Готово: аудио на дорожке {}, исходные клипы выключены", track.name)
+                    } else if landscape_ocean() && track.rendered_mix {
                         format!("Микс на дорожке {}. Остальные дорожки выключены кнопкой M", track.name)
                     } else { format!("Rendered to {}", track.name) }
                 }

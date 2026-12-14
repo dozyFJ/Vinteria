@@ -425,8 +425,13 @@ pub fn render_selection_to_audio(project: &mut Project, indices: &[usize]) -> Re
         return Ok(None);
     }
     let lane = store_render(project, Path::new("bounces"), "Rendered selection", &data, &settings, start, Some(end - start))?;
+    // one track's clips keep its name on the audio
+    let first = project.arrangement.clips[audible[0]].lane;
+    let name = audible.iter().all(|&index| project.arrangement.clips[index].lane == first)
+        .then(|| format!("{} аудио", project.arrangement.tracks[first].name));
     let solo = project.arrangement.tracks.iter().any(|track| track.solo);
     let rendered = &mut project.arrangement.tracks[lane];
+    if let Some(name) = name { rendered.name = name; }
     rendered.rendered_mix = true;
     rendered.solo = solo;
     for index in audible {

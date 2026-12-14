@@ -3141,15 +3141,19 @@ impl VinteriaApp {
 
     fn m_drum_rack_clip(&self) -> Option<usize> {
         let clips = &self.project.arrangement.clips;
-        let editable = |clip: &crate::arrangement::Clip| {
-            !clip.audio && clip.offset == 0 && self.project.patterns.get(clip.pattern).is_some()
+        let open = |clip: &crate::arrangement::Clip| {
+            !clip.audio && self.project.patterns.get(clip.pattern).is_some()
                 && self.project.arrangement.tracks.get(clip.lane).is_some_and(|track| !track.playlist_locked)
         };
-        // the rack's clip can sit on an ordinary MIDI track, so its pattern's name marks it too
+        // found by itself, a clip has to start where its pattern does; a selected piece of a cut clip is edited too
+        let editable = |clip: &crate::arrangement::Clip| open(clip) && clip.offset == 0;
+        // the rack's clips: on its own track, on a track of one of its pads, or named after it
         let rack = |clip: &crate::arrangement::Clip| editable(clip)
-            && (self.project.arrangement.tracks[clip.lane].name == "Drum Rack"
+            && (self.project.arrangement.tracks[clip.lane].instrument == Some(Track::Drums)
                 || self.project.patterns[clip.pattern].name == "Drum Rack");
-        self.arr.sel_clip.filter(|&index| clips.get(index).is_some_and(editable))
+        // a selected MIDI clip of a synth is left alone
+        self.arr.sel_clip.filter(|&index| clips.get(index).is_some_and(|clip| open(clip)
+            && (self.project.arrangement.tracks[clip.lane].instrument == Some(Track::Drums) || self.is_drum_clip(index))))
             .or_else(|| clips.iter().position(|clip| rack(clip) && clip.pattern == self.project.current_pattern))
             .or_else(|| clips.iter().position(rack))
     }
@@ -3160,12 +3164,14 @@ impl VinteriaApp {
         pattern.drums.clone_from(&self.project.patterns[source].drums);
         let start = self.shared.position.load(Ordering::Relaxed) / TICKS_PER_BAR * TICKS_PER_BAR;
         let duration = pattern.len_ticks();
-        let lane = self.arr.sel_lane;
-        let can_use_lane = self.project.arrangement.tracks.get(lane).is_some_and(|track|
-            track.kind == crate::arrangement::TrackKind::Midi && !track.playlist_locked)
-            && self.project.arrangement.can_place(
-                &crate::arrangement::Clip::new(self.project.patterns.len(), lane, start, duration, false), None);
-        let target = if can_use_lane { lane } else {
+        // the rack has its own track with all its sounds; it never moves into a synth's track
+        let own = (0..self.project.arrangement.tracks.len()).find(|&lane| {
+            let track = &self.project.arrangement.tracks[lane];
+            track.name == "Drum Rack" && track.kind == crate::arrangement::TrackKind::Midi && !track.playlist_locked
+                && self.project.arrangement.can_place(
+                    &crate::arrangement::Clip::new(self.project.patterns.len(), lane, start, duration, false), None)
+        });
+        let target = if let Some(lane) = own { lane } else {
             self.project.arrangement.add_track(crate::arrangement::TrackKind::Midi);
             let lane = self.project.arrangement.tracks.len() - 1;
             self.project.arrangement.tracks[lane].name = "Drum Rack".into();
@@ -8400,7 +8406,14 @@ impl VinteriaApp {
                 if let Some(clip) = self.project.arrangement.clips.get(i).filter(|clip| clip.audio) {
                     self.project.arrangement.tracks[lane].audio_brush = Some(clip.pattern);
                 }
-                if let Some(c) = self.project.arrangement.clips.get(i).filter(|_| edit) {
+                if edit && self.is_drum_clip(i) {
+                    // a clip of pads opens in the Drum Rack: its Piano Roll would be empty
+                    self.project.current_pattern = self.project.arrangement.clips[i].pattern;
+                    ui.data_mut(|d| {
+                        d.remove::<bool>(egui::Id::new("m_track_sheet_open"));
+                        d.insert_temp(egui::Id::new(album::DRUM_OPEN), true);
+                    });
+                } else if let Some(c) = self.project.arrangement.clips.get(i).filter(|_| edit) {
                     if !c.audio && c.pattern < self.project.patterns.len() {
                         self.project.current_pattern = c.pattern;
                     }
