@@ -726,7 +726,6 @@ pub(super) fn album_audio_clip(ui: &mut Ui, project: &mut Project, state: &mut A
     shared: &crate::audio_engine::device::Shared, index: usize, bars: &mut f32, playhead: Option<u32>) -> bool {
     if index >= project.arrangement.clips.len() { return false; }
     let mut stretch = false;
-    let mut remove = false;
     track_settings_section(ui, "Звук", |ui| {
         super::track_ui::clip_waveform(ui, project, index, playhead, shared);
         ui.add_space(4.0);
@@ -750,15 +749,11 @@ pub(super) fn album_audio_clip(ui: &mut Ui, project: &mut Project, state: &mut A
                 .on_disabled_hover_text("Поставь курсор воспроизведения внутрь клипа").clicked() {
                 super::arrangement_ui::slice_at(project, &[index], at);
             }
-            if ui.button("Дублировать").on_hover_text("Ctrl+D").clicked() {
-                if let Some(copy) = super::arrangement_ui::duplicate_clip(project, index) { state.sel_clip = Some(copy); }
-            }
             let whole = project.whole_sound_length(index);
             if ui.add_enabled(whole.is_some(), egui::Button::new("Весь звук")).on_hover_text("Удлинить клип, чтобы звук доиграл до конца")
                 .on_disabled_hover_text("Клип уже играет звук целиком, или дальше стоит другой клип").clicked() {
                 if let Some(len) = whole { project.arrangement.clips[index].len = len; }
             }
-            remove = ui.button("Удалить").clicked();
         });
         ui.separator();
         ui.horizontal_wrapped(|ui| {
@@ -822,12 +817,6 @@ pub(super) fn album_audio_clip(ui: &mut Ui, project: &mut Project, state: &mut A
             }).response.on_hover_text(format!("Укажи, в какой тональности звук: высота клипа сдвинется под проект ({target})"));
         });
     });
-    if remove {
-        project.arrangement.clips.remove(index);
-        state.sel.clear();
-        state.sel_clip = None;
-        stretch = false;
-    }
     stretch
 }
 

@@ -29,7 +29,7 @@ impl VinteriaApp {
                 .frame(Frame::none().fill(bar_fill()).inner_margin(Margin::symmetric(3.0, 10.0))).show(ctx, |ui| {
                     mobile_visuals(ui);
                     if ui.add(egui::Button::new(RichText::new("‹").size(fs(18.0))).min_size(vec2(28.0, 30.0)))
-                        .on_hover_text("Показать паттерны и микшер").clicked() {
+                        .on_hover_text("Показать паттерны и эквалайзер").clicked() {
                         ctx.data_mut(|d| d.insert_temp(hidden_id, false));
                     }
                 });

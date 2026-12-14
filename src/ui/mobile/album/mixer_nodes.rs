@@ -1,18 +1,20 @@
-//! The mixer as a node graph: tracks on the left, buses in the middle, the master on the right.
+//! The mixer as a node graph: a row of track strips at the bottom, buses above them, the master on top.
 //! A wire is pulled from a track's dot onto a bus or the master; a stroke across wires cuts them.
 use super::*;
 use super::mixer_dock::{Card, SlotAction};
 use crate::fx::{FxKind, FxSlot};
 
 const NODE_W: f32 = 230.0;
-const TRACK_H: f32 = 66.0;
+const STRIP_W: f32 = 108.0;
+const STRIP_H: f32 = 200.0;
 const GAP: f32 = 10.0;
-const HEAD: f32 = 26.0;
-const ROW: f32 = 24.0;
+const RISE: f32 = 46.0;
+const HEAD: f32 = 34.0;
+const ROW: f32 = 26.0;
 
 fn wire_points(from: Pos2, to: Pos2) -> [Pos2; 25] {
-    let reach = ((to.x - from.x).abs() * 0.5).max(40.0);
-    let (a, b) = (from + vec2(reach, 0.0), to - vec2(reach, 0.0));
+    let reach = ((from.y - to.y).abs() * 0.5).max(40.0);
+    let (a, b) = (from - vec2(0.0, reach), to + vec2(0.0, reach));
     std::array::from_fn(|step| {
         let t = step as f32 / 24.0;
         let u = 1.0 - t;
@@ -44,14 +46,17 @@ impl VinteriaApp {
             ui.set_clip_rect(shown);
             let (rect, _) = ui.allocate_exact_size(size, Sense::click());
             ui.painter().rect_filled(rect, 0.0, p_bg());
+            ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(rect.width(), 50.0)), 0.0, surface_fill());
+            ui.painter().hline(rect.x_range(), rect.top() + 50.0, Stroke::new(1.0, surface_edge()));
             ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, outline()));
             let inner = rect.shrink2(vec2(10.0, 8.0));
             let head = Rect::from_min_size(inner.min, vec2(inner.width(), 34.0));
-            let body = Rect::from_min_max(pos2(inner.left(), head.bottom() + 8.0), inner.max);
+            let body = Rect::from_min_max(pos2(inner.left(), head.bottom() + 16.0), inner.max);
             let mut top = ui.new_child(egui::UiBuilder::new().id_salt("nodes_head").max_rect(head)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)));
             mobile_visuals(&mut top);
-            panel_title(&mut top, "Микшер · Ноды");
+            top.add_space(4.0);
+            top.label(RichText::new("Микшер · Ноды").size(fs(17.0)).strong().color(ink()));
             top.add_space(12.0);
             top.add(egui::Label::new(RichText::new("тяни от точки дорожки на шину или мастер · чиркни по проводу, чтобы разорвать").size(fs(11.0)).color(muted())).selectable(false));
             top.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { close |= close_button(ui); });
@@ -74,38 +79,34 @@ impl VinteriaApp {
             || self.project.insert_fx.get(insert).is_some_and(|chain| chain_len(chain) > 0);
         let spare = (0..NUM_INSERTS).find(|&insert| !used(insert));
         let buses: Vec<usize> = (0..NUM_INSERTS).filter(|&insert| used(insert) || spare == Some(insert)).collect();
-        let bus_h = |insert: usize| HEAD + 26.0 + ROW * (chain_len(&self.project.insert_fx[insert]) as f32 + 1.0) + 8.0;
-        let master_h = HEAD + 26.0 + ROW * (chain_len(&self.project.master_chain) as f32 + 1.0) + 8.0;
-        let tracks_h = lanes as f32 * (TRACK_H + GAP);
-        let buses_h: f32 = buses.iter().map(|&insert| bus_h(insert) + GAP).sum();
-        let width = ui.available_width().max(NODE_W * 3.0 + 220.0);
-        let height = tracks_h.max(buses_h).max(master_h).max(ui.available_height() - 12.0);
+        let bus_h = |insert: usize| HEAD + 28.0 + ROW * (chain_len(&self.project.insert_fx[insert]) as f32 + 1.0) + 8.0;
+        let master_h = HEAD + 28.0 + ROW * (chain_len(&self.project.master_chain) as f32 + 1.0) + 8.0;
+        let row_w = |count: usize, w: f32| count as f32 * (w + GAP) - GAP;
+        let bus_row = buses.iter().map(|&insert| bus_h(insert)).fold(0.0, f32::max);
+        let width = ui.available_width().max(row_w(lanes, STRIP_W) + 16.0).max(row_w(buses.len(), NODE_W) + 16.0);
+        let needed = master_h + RISE + bus_row + RISE + STRIP_H + 8.0;
+        let height = needed.max(ui.available_height() - 12.0);
         let (area, background) = ui.allocate_exact_size(vec2(width, height), Sense::drag());
         let painter = ui.painter().clone();
-        // a dotted board, like any node editor
-        let mut y = area.top() + 12.0;
-        while y < area.bottom() {
-            let mut x = area.left() + 12.0;
-            while x < area.right() { painter.rect_filled(Rect::from_center_size(pos2(x, y), vec2(1.6, 1.6)), 0.0, surface_edge()); x += 24.0; }
-            y += 24.0;
-        }
-        let column = |n: f32| area.left() + 8.0 + n * ((width - NODE_W - 16.0) / 2.0).min(760.0);
-        let track_rect = |lane: usize| Rect::from_min_size(pos2(column(0.0), area.top() + lane as f32 * (TRACK_H + GAP)), vec2(NODE_W, TRACK_H));
+        // the middle of what is seen, not of a row wider than the window
+        let middle = area.left() + width.min(ui.clip_rect().width()) * 0.5;
         let ease = |salt: (&str, usize), value: f32| ui.ctx().animate_value_with_time(egui::Id::new(salt), value, 0.16);
-        let mut bus_rects = Vec::new();
-        let mut at = 0.0;
-        for &insert in &buses {
-            let h = bus_h(insert);
-            bus_rects.push((insert, Rect::from_min_size(pos2(column(1.0), area.top() + ease(("node_bus_y", insert), at)),
-                vec2(NODE_W, ease(("node_bus_h", insert), h)))));
-            at += h + GAP;
-        }
-        // the master sits level with the middle of the tracks, so straight wires pass under the buses
-        let visible_h = tracks_h.min(ui.clip_rect().height());
-        let master = Rect::from_min_size(pos2(column(2.0), area.top() + ease(("node_master_y", 0), ((visible_h - master_h) * 0.5).max(0.0))),
+        let strip_left = (middle - area.left() - row_w(lanes, STRIP_W) * 0.5).max(8.0);
+        let track_rect = |lane: usize| Rect::from_min_size(
+            pos2(area.left() + strip_left + lane as f32 * (STRIP_W + GAP), area.bottom() - STRIP_H - 4.0), vec2(STRIP_W, STRIP_H));
+        // spare room goes between the floors, so the wires have somewhere to bend
+        let spare_h = (height - needed).max(0.0);
+        let master = Rect::from_min_size(pos2(middle - NODE_W * 0.5, area.top() + 4.0),
             vec2(NODE_W, ease(("node_master_h", 0), master_h)));
-        let port_out = |r: Rect| pos2(r.right(), r.top() + HEAD * 0.5);
-        let port_in = |r: Rect| pos2(r.left(), r.top() + HEAD * 0.5);
+        let bus_y = area.top() + 4.0 + master_h + RISE + spare_h * 0.4;
+        // left of the master, so the straight wires up to it stay in sight
+        let bus_left = (middle - area.left() - 230.0 - row_w(buses.len(), NODE_W)).max(8.0);
+        let bus_rects: Vec<(usize, Rect)> = buses.iter().enumerate().map(|(n, &insert)| {
+            (insert, Rect::from_min_size(pos2(area.left() + ease(("node_bus_x", insert), bus_left + n as f32 * (NODE_W + GAP)), bus_y),
+                vec2(NODE_W, ease(("node_bus_h", insert), bus_h(insert)))))
+        }).collect();
+        let port_out = |r: Rect| pos2(r.center().x, r.top());
+        let port_in = |r: Rect| pos2(r.center().x, r.bottom());
         let target_of = |insert: Option<usize>| insert.and_then(|i| bus_rects.iter().find(|(n, _)| *n == i)).map_or(master, |(_, r)| *r);
 
         // the cutting stroke starts on the empty board
@@ -125,11 +126,11 @@ impl VinteriaApp {
             let hit = routes[lane].is_some() && cut.windows(2).any(|s| points.windows(2).any(|w| crosses(s[0], s[1], w[0], w[1])));
             if hit { severed.push(lane); }
             let over = ui.ctx().animate_bool_with_time(egui::Id::new(("node_wire", lane)), ui.rect_contains_pointer(track_rect(lane)), 0.12);
-            painter.add(Shape::line(points.to_vec(), Stroke::new(2.0 + over * 1.8,
+            painter.add(Shape::line(points.to_vec(), Stroke::new(1.5 + over * 1.5,
                 if hit { RED } else { theme::tint(lane_col(lane).gamma_multiply(0.85), lane_col(lane), over) })));
         }
         for &(_, r) in &bus_rects {
-            painter.add(Shape::line(wire_points(port_out(r), port_in(master)).to_vec(), Stroke::new(2.0, muted())));
+            painter.add(Shape::line(wire_points(port_out(r), port_in(master)).to_vec(), Stroke::new(1.5, muted())));
         }
         if cut.len() > 1 { painter.add(Shape::line(cut.clone(), Stroke::new(1.5, RED))); }
         let mut reroute: Vec<(usize, Option<usize>)> = Vec::new();
@@ -138,11 +139,11 @@ impl VinteriaApp {
             ui.data_mut(|d| d.remove::<Vec<Pos2>>(cut_id));
         }
 
-        let node = |r: Rect, title: &str, color: Color32| {
-            painter.rect_filled(r, rr(9.0), card_fill());
-            painter.rect_filled(Rect::from_min_size(r.min, vec2(r.width(), HEAD)), rr(9.0), lane_card(color, 0.55));
-            painter.rect_stroke(r, rr(9.0), Stroke::new(1.0, surface_edge()));
-            fit_label(&painter, Rect::from_min_max(r.min + vec2(12.0, 0.0), pos2(r.right() - 62.0, r.top() + HEAD)), r.top() + HEAD * 0.5, title, ink(), fs(12.0));
+        // the same card as a track header of the playlist: tinted, a stripe of its colour, the name on top
+        let node = |r: Rect, title: &str, fill: Color32, stripe: Color32| {
+            painter.rect_filled(r, rr(7.0), fill);
+            painter.rect_filled(Rect::from_min_size(r.min + vec2(2.0, 3.0), vec2(4.0, r.height() - 6.0)), 2.0, stripe);
+            fit_label(&painter, Rect::from_min_max(r.min + vec2(16.0, 0.0), pos2(r.right() - 12.0, r.top() + HEAD)), r.top() + HEAD * 0.5, title, ink(), fs(12.0));
         };
         let port = |centre: Pos2, color: Color32| {
             painter.circle_filled(centre, 5.5, color);
@@ -152,6 +153,7 @@ impl VinteriaApp {
             let hit = ui.interact(r, salt, Sense::click());
             if hit.clicked() { *state = !*state; }
             ui.painter().rect_filled(r, rr(5.0), if *state { on_color } else { theme::INSET().gamma_multiply(0.75) });
+            ui.painter().rect_stroke(r, rr(5.0), Stroke::new(1.0, if hit.hovered() { ink() } else { theme::MID() }));
             ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(fs(11.0)), if *state { theme::DARK_INK() } else { ink() });
         };
         let slider = |ui: &mut Ui, r: Rect, salt: egui::Id, value: &mut f32, color: Color32| {
@@ -160,17 +162,23 @@ impl VinteriaApp {
         };
 
         // tracks
+        // M and S at the bottom left with the slider beside them, as on a track header
+        let button = |r: Rect, n: f32| Rect::from_min_size(pos2(r.left() + 14.0 + n * 27.0, r.top() + HEAD + 1.0), vec2(24.0, 20.0));
+        let beside = |r: Rect| Rect::from_min_size(pos2(r.left() + 70.0, r.top() + HEAD), vec2(r.width() - 78.0, 22.0));
         for lane in 0..lanes {
             let r = track_rect(lane);
             let color = lane_col(lane);
             let salt = egui::Id::new(("node_track", lane));
             let name = self.project.arrangement.tracks[lane].name.clone();
-            node(r, &name, color);
+            painter.rect_filled(r, rr(7.0), lane_card(color, if lane == self.arr.sel_lane { 0.34 } else { 0.16 }));
+            painter.rect_filled(Rect::from_min_size(r.min + vec2(3.0, 2.0), vec2(r.width() - 6.0, 4.0)), 2.0, color);
+            fit_label(&painter, Rect::from_min_max(r.min + vec2(8.0, 0.0), pos2(r.right() - 8.0, r.top() + HEAD)), r.top() + 20.0, &name, ink(), fs(12.0));
             let track = &mut self.project.arrangement.tracks[lane];
-            let button = |n: f32| Rect::from_min_size(pos2(r.right() - 12.0 - n * 27.0 - 24.0, r.top() + 3.0), vec2(24.0, 20.0));
-            toggle(ui, button(1.0), salt.with("m"), "M", RED, &mut track.mute);
-            toggle(ui, button(0.0), salt.with("s"), "S", AMBER, &mut track.solo);
-            slider(ui, Rect::from_min_size(pos2(r.left() + 12.0, r.top() + HEAD + 9.0), vec2(r.width() - 24.0, 22.0)), salt.with("v"), &mut track.volume, color);
+            let pair = |n: f32| Rect::from_min_size(pos2(r.center().x - 25.5 + n * 27.0, r.top() + HEAD), vec2(24.0, 20.0));
+            toggle(ui, pair(0.0), salt.with("m"), "M", RED, &mut track.mute);
+            toggle(ui, pair(1.0), salt.with("s"), "S", AMBER, &mut track.solo);
+            slider(ui, Rect::from_min_max(pos2(r.center().x - 14.0, r.top() + HEAD + 26.0), pos2(r.center().x + 14.0, r.bottom() - 6.0)),
+                salt.with("v"), &mut track.volume, color);
             let dot = port_out(r);
             let pull = ui.interact(Rect::from_center_size(dot, vec2(22.0, 22.0)), salt.with("out"), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
             port(dot, color);
@@ -185,8 +193,8 @@ impl VinteriaApp {
         // buses and the master
         let mut action = None;
         let slots = |ui: &mut Ui, r: Rect, insert: usize, chain: &[FxSlot], action: &mut Option<(usize, SlotAction)>| {
-            let mut y = r.top() + HEAD + 30.0;
-            let row_at = |y: f32| Rect::from_min_size(pos2(r.left() + 8.0, y), vec2(r.width() - 16.0, ROW - 3.0));
+            let mut y = r.top() + HEAD + 28.0;
+            let row_at = |y: f32| Rect::from_min_size(pos2(r.left() + 12.0, y), vec2(r.width() - 20.0, ROW - 3.0));
             for (index, slot) in chain.iter().enumerate().filter(|(_, slot)| !slot.empty) {
                 let row = row_at(y);
                 y += ROW;
@@ -206,7 +214,10 @@ impl VinteriaApp {
             }
             let row = row_at(y);
             let add = ui.interact(row, egui::Id::new(("node_fx_add", insert)), Sense::click());
-            ui.painter().text(row.center(), Align2::CENTER_CENTER, "+ эффект", FontId::proportional(fs(11.0)), if add.hovered() { ink() } else { muted() });
+            // a row like "Дорожка +" under the tracks
+            ui.painter().rect_filled(row, rr(6.0), if add.hovered() { selected_fill() } else { surface_fill() });
+            ui.painter().text(row.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "Эффект", FontId::proportional(fs(11.0)), ink());
+            ui.painter().text(row.right_center() - vec2(12.0, 0.0), Align2::CENTER_CENTER, "+", FontId::proportional(fs(14.0)), p_accent());
             let menu = add.id.with("menu");
             if add.clicked() { ui.memory_mut(|m| m.toggle_popup(menu)); }
             egui::popup::popup_below_widget(ui, menu, &add, egui::PopupCloseBehavior::CloseOnClick, |ui| {
@@ -224,19 +235,19 @@ impl VinteriaApp {
         for &(insert, r) in &bus_rects {
             let salt = egui::Id::new(("node_bus", insert));
             let title = if spare == Some(insert) { "Новая шина".to_owned() } else { format!("Шина {}", insert + 1) };
-            node(r, &title, p_accent());
+            node(r, &title, card_fill(), p_accent());
             let channel = &mut self.project.channels[NUM_CH + insert];
-            let button = |n: f32| Rect::from_min_size(pos2(r.right() - 12.0 - n * 27.0 - 24.0, r.top() + 3.0), vec2(24.0, 20.0));
-            toggle(ui, button(1.0), salt.with("m"), "M", RED, &mut channel.mute);
-            toggle(ui, button(0.0), salt.with("s"), "S", AMBER, &mut channel.solo);
-            slider(ui, Rect::from_min_size(pos2(r.left() + 12.0, r.top() + HEAD + 3.0), vec2(r.width() - 24.0, 22.0)), salt.with("v"), &mut channel.volume, p_accent());
+            toggle(ui, button(r, 0.0), salt.with("m"), "M", RED, &mut channel.mute);
+            toggle(ui, button(r, 1.0), salt.with("s"), "S", AMBER, &mut channel.solo);
+            slider(ui, beside(r), salt.with("v"), &mut channel.volume, p_accent());
             let chain = self.project.insert_fx[insert].clone();
             slots(ui, r, insert, &chain, &mut action);
             port(port_in(r), muted());
             port(port_out(r), muted());
         }
-        node(master, "Мастер", p_accent());
-        slider(ui, Rect::from_min_size(pos2(master.left() + 12.0, master.top() + HEAD + 3.0), vec2(master.width() - 24.0, 22.0)), egui::Id::new("node_master_v"), &mut self.project.master_volume, p_accent());
+        node(master, "Мастер", card_fill(), p_accent());
+        painter.rect_stroke(master, rr(7.0), Stroke::new(1.0, surface_edge()));
+        slider(ui, Rect::from_min_size(pos2(master.left() + 10.0, master.top() + HEAD), vec2(master.width() - 18.0, 22.0)), egui::Id::new("node_master_v"), &mut self.project.master_volume, p_accent());
         let chain = self.project.master_chain.clone();
         slots(ui, master, NUM_INSERTS, &chain, &mut action);
         port(port_in(master), muted());

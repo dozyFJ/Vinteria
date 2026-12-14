@@ -11,6 +11,7 @@ mod mixer_nodes;
 pub(super) mod playlist_fx;
 mod patterns;
 mod piano_widgets;
+mod recording;
 
 pub(super) const DRUM_OPEN: &str = "album_drum_open";
 const MIX_CHANNEL: &str = "album_mixer_selected_bus";
@@ -67,6 +68,24 @@ pub(super) fn esc_layer(ctx:&egui::Context,id:egui::Id)->bool {
     })
 }
 
+/// The clip whose tools an editor is showing: (frame, clip).
+const CLIP_BLOCKS:&str="album_clip_blocks";
+
+/// One block of an editor: a small title and its buttons.
+fn block(ui:&mut Ui,title:&str,wide:bool,add:impl FnOnce(&mut Ui)) {
+    Frame::none().stroke(Stroke::new(1.0,surface_edge())).rounding(rr(8.0)).inner_margin(Margin::symmetric(8.0,4.0)).show(ui,|ui| {
+        ui.horizontal(|ui| {
+            if wide {
+                ui.set_min_width(ui.available_width());
+                ui.add_sized([44.0,24.0],egui::Label::new(RichText::new(title).size(fs(11.0)).color(muted())));
+            } else {
+                ui.label(RichText::new(title).size(fs(11.0)).color(muted()));
+            }
+            add(ui);
+        });
+    });
+}
+
 /// A tick box with a visible frame (the plain one melts into a dark panel).
 fn check(ui:&mut Ui,on:&mut bool,label:&str)->egui::Response {
     ui.scope(|ui| {
@@ -116,7 +135,9 @@ impl VinteriaApp {
             self.m_sec = SEC_PLAYLIST;
         }
         mobile_background(ctx);
+        self.album_record_end();
         self.album_dock(ctx);
+        self.album_voice_window(ctx);
         self.album_message_line(ctx);
         self.m_browser_sidebar(ctx);
         if !self.album_editor_sidebar(ctx) {self.album_patterns_panel(ctx);}
@@ -132,7 +153,7 @@ impl VinteriaApp {
             mobile_visuals(ui);
             let section = self.m_sec;
             self.m_sec = SEC_PLAYLIST;
-            self.m_playlist(ui);
+            self.album_playlist_alive(ui);
             self.m_sec = section;
         });
         self.album_one_left_panel(ctx);
@@ -408,11 +429,7 @@ impl VinteriaApp {
         if ui.add(state_button("Опции",options_open)).on_hover_text("Опции плейлиста · Ctrl+Alt+O").clicked() {
             ctx.data_mut(|d| {if options_open {d.remove::<bool>(options_id);}else{d.insert_temp(options_id,true);}});
         }
-        let fx_id=egui::Id::new(playlist_fx::PLAYLIST_FX);
-        let fx=ctx.data(|d|d.get_temp::<bool>(fx_id)).unwrap_or(false);
-        if ui.add(state_button("Визуал",fx)).on_hover_text("Свет и волны в плейлисте, пока играет трек").clicked() {
-            ctx.data_mut(|d|d.insert_temp(fx_id,!fx));
-        }
+        self.album_visual_button(ui);
     }
 
     /// The latest program or playlist message: a still line of text across the window, right above the player.
@@ -468,6 +485,10 @@ impl VinteriaApp {
     fn album_clip_bar(&mut self,ctx:&egui::Context,bottom:f32) {
         let selection=self.arr.selection();
         if selection.is_empty() || selection.iter().any(|&index|index>=self.project.arrangement.clips.len()) {return;}
+        let pass=ctx.cumulative_pass_nr();
+        if let [index]=selection[..] {
+            if ctx.data(|d|d.get_temp::<(u64,usize)>(egui::Id::new(CLIP_BLOCKS))).is_some_and(|(at,shown)|shown==index && at+1>=pass) {return;}
+        }
         let centre=ctx.data(|d|d.get_temp::<(Rect,Rect)>(egui::Id::new("album_clip_anchor")))
             .map_or(ctx.screen_rect().center().x,|anchor|anchor.1.center().x);
         egui::Area::new(egui::Id::new("album_clip_bar")).order(egui::Order::Middle)
@@ -525,6 +546,11 @@ impl VinteriaApp {
                 self.album_piano_widget_button(ui);
             });
         });
+        let edited=self.arr.sel_clip.filter(|&i|self.project.arrangement.clips.get(i).is_some_and(|c|!c.audio && c.pattern==pattern));
+        if let Some(index)=edited {
+            let clips=self.project.arrangement.clips.len();
+            if self.album_clip_blocks(ui,&ctx,index,false) && self.project.arrangement.clips.len()<clips {close=true;}
+        }
         ui.separator();
         self.project.current_pattern=pattern;
         let lane=self.arr.sel_lane;
@@ -560,7 +586,7 @@ impl VinteriaApp {
             .frame(Frame::none().fill(surface_fill()).inner_margin(Margin::symmetric(10.0,8.0))).show(ctx,|ui| {
                 mobile_visuals(ui);
                 ui.horizontal(|ui| {
-                    if studio_icon(ui,40.0,Icon::Record,self.record,"Arm recording").clicked(){self.m_toggle_studio_record(ctx);}
+                    self.album_record_controls(ui,ctx);
                     let playing=self.m_transport_playing(ctx);
                     if studio_icon(ui,40.0,if playing{Icon::Pause}else{Icon::Play},true,"Play / Pause · Space").clicked(){self.m_toggle_play(ctx);}
                     self.m_dock_transport_buttons(ui,ctx);
@@ -626,55 +652,35 @@ impl VinteriaApp {
             .is_some_and(|track|!track.playlist_locked));
         if let [index]=selection[..] {
             let clip=self.project.arrangement.clips[index];
-            if clip.audio && column_tool(ui,Icon::Settings,"Клип","Audio clip settings",false,true) {
-                self.m_open_playlist_clip(ctx,index);
+            if !self.is_drum_clip(index) {
+                // one clip: its tools live in its editor, the bar only opens it
+                let (icon,caption,hint)=if clip.audio {(Icon::Settings,"Клип","Открыть редактор клипа")} else {(Icon::Keys,"Ноты","Открыть ноты клипа")};
+                if column_tool(ui,icon,caption,hint,false,true) {self.m_open_playlist_clip(ctx,index);}
+                return;
             }
-            if !clip.audio && column_tool(ui,Icon::Keys,"Ноты","Открыть ноты клипа",false,true) {
-                self.m_open_playlist_clip(ctx,index);
+            if column_tool(ui,Icon::Steps,"Пэды","Открыть клип в драм-раке",false,free) {
+                self.project.current_pattern=clip.pattern;
+                ctx.data_mut(|d|d.insert_temp(egui::Id::new(DRUM_OPEN),true));
+            }
+            if column_tool(ui,Icon::Tracks,"По дорожкам","Каждый пэд на свою MIDI-дорожку",false,free && self.drum_clip_pads(index).len()>1) {
+                self.drum_split_pads(index);
+                return;
+            }
+            if column_tool(ui,Icon::Wave,"В аудио","Свести клип в аудиодорожку",false,free) {
+                self.m_stop(ctx);
+                ctx.data_mut(|d|d.insert_temp(egui::Id::new("render_selection_job"),vec![index]));
             }
             let step=self.arr.snap.max(1);
             for (symbol,caption,label,len) in [
                 (Icon::Plus,"Длиннее","Extend clip",clip.len.saturating_add(step)),
                 (Icon::Minus,"Короче","Shorten clip",clip.len.saturating_sub(step).max(1)),
             ] {
-                let changed=crate::arrangement::Clip {len,..clip};
-                let valid=free && len!=clip.len && self.project.arrangement.can_place(&changed,Some(index));
-                if column_tool(ui,symbol,caption,label,false,valid) {
-                    self.m_playlist_undo_step();
-                    self.project.arrangement.clips[index]=changed;
-                }
-            }
-        }
-        if let [index]=selection[..] {
-            if self.is_drum_clip(index) {
-                if column_tool(ui,Icon::Steps,"Пэды","Открыть клип в драм-раке",false,free) {
-                    self.project.current_pattern=self.project.arrangement.clips[index].pattern;
-                    ctx.data_mut(|d|d.insert_temp(egui::Id::new(DRUM_OPEN),true));
-                }
-                if column_tool(ui,Icon::Tracks,"По дорожкам","Каждый пэд на свою MIDI-дорожку",false,free && self.drum_clip_pads(index).len()>1) {
-                    self.drum_split_pads(index);
-                    return;
-                }
-                if column_tool(ui,Icon::Wave,"В аудио","Свести клип в аудиодорожку",false,free) {
-                    self.m_stop(ctx);
-                    ctx.data_mut(|d|d.insert_temp(egui::Id::new("render_selection_job"),vec![index]));
-                }
+                if column_tool(ui,symbol,caption,label,false,free && self.album_clip_fits(index,len)) {self.album_clip_resize(index,len);}
             }
         }
         if selection.iter().any(|&index|self.project.arrangement.clips[index].audio)
             && column_tool(ui,Icon::Keys,"В MIDI","Собрать выделенные звуки в один MIDI-клип",false,free) {
-            self.m_playlist_undo_step();
-            match crate::bounce::audio_clips_to_midi(&mut self.project,&selection) {
-                Ok((lane,notes))=>{
-                    self.arr.sel.clear();
-                    self.arr.sel_lane=lane;
-                    self.arr.sel_clip=self.project.arrangement.clips.iter().position(|clip|clip.lane==lane);
-                    self.action_sound(crate::Chime::Done);
-                    self.arr.msg=format!("Готово: нот {notes}, дорожка «{}»",self.project.arrangement.tracks[lane].name);
-                    self.publish_edits();
-                }
-                Err(error)=>self.arr.msg=error,
-            }
+            self.album_clips_to_midi(&selection);
             return;
         }
         if free && selection.iter().any(|&index|arrangement_ui::has_tone(&self.project,&self.project.arrangement.clips[index])) {
@@ -682,26 +688,94 @@ impl VinteriaApp {
                 (Icon::PitchDown,"Тон −","На полтона ниже · Shift+↓ (октава Ctrl+↓)",-1),
                 (Icon::PitchUp,"Тон +","На полтона выше · Shift+↑ (октава Ctrl+↑)",1),
             ] {
-                if column_tool(ui,symbol,caption,hint,false,true) {
-                    self.m_playlist_undo_step();
-                    arrangement_ui::transpose_clips(&mut self.project,&selection,d);
+                if column_tool(ui,symbol,caption,hint,false,true) {self.album_clip_tone(&selection,d);}
+            }
+        }
+        if column_tool(ui,Icon::CloneClips,"Дубль","Clone clips",false,free) {self.album_clips_duplicate(ctx);}
+        if column_tool(ui,Icon::Trash,"Удалить","Delete selected clip · Delete",false,free) {self.album_clips_delete(ctx);}
+    }
+
+    fn album_clip_fits(&self,index:usize,len:u32)->bool {
+        let clip=self.project.arrangement.clips[index];
+        len!=clip.len && self.project.arrangement.can_place(&crate::arrangement::Clip {len,..clip},Some(index))
+    }
+
+    fn album_clip_resize(&mut self,index:usize,len:u32) {
+        self.m_playlist_undo_step();
+        self.project.arrangement.clips[index].len=len;
+    }
+
+    fn album_clip_tone(&mut self,selection:&[usize],d:i32) {
+        self.m_playlist_undo_step();
+        arrangement_ui::transpose_clips(&mut self.project,selection,d);
+    }
+
+    fn album_clips_to_midi(&mut self,selection:&[usize]) {
+        self.m_playlist_undo_step();
+        match crate::bounce::audio_clips_to_midi(&mut self.project,selection) {
+            Ok((lane,notes))=>{
+                self.arr.sel.clear();
+                self.arr.sel_lane=lane;
+                self.arr.sel_clip=self.project.arrangement.clips.iter().position(|clip|clip.lane==lane);
+                self.action_sound(crate::Chime::Done);
+                self.arr.msg=format!("Готово: нот {notes}, дорожка «{}»",self.project.arrangement.tracks[lane].name);
+                self.publish_edits();
+            }
+            Err(error)=>self.arr.msg=error,
+        }
+    }
+
+    fn album_clips_duplicate(&mut self,ctx:&egui::Context) {
+        self.m_playlist_undo_step();
+        self.arr.msg.clear();
+        arrangement_ui::duplicate_selection(&mut self.project,&mut self.arr);
+        if let Some(clip)=self.arr.sel_clip.and_then(|index|self.project.arrangement.clips.get(index)) {
+            ctx.data_mut(|d|d.insert_temp(egui::Id::new("m_playlist_reveal_tick"),clip.start));
+        }
+    }
+
+    fn album_clips_delete(&mut self,ctx:&egui::Context) {
+        self.m_playlist_undo_step();
+        arrangement_ui::delete_selection(&mut self.project,&mut self.arr);
+        self.arr.sel_clip=None;self.arr.sel.clear();
+        ctx.data_mut(|d|d.remove::<usize>(egui::Id::new("m_clip_sheet_selection")));
+    }
+
+    /// The tools of one clip inside its editor, in blocks: length, tone, the clip itself. True when a clip was added or removed.
+    fn album_clip_blocks(&mut self,ui:&mut Ui,ctx:&egui::Context,index:usize,stacked:bool)->bool {
+        let Some(clip)=self.project.arrangement.clips.get(index).copied()else{return false;};
+        let pass=ctx.cumulative_pass_nr();
+        ctx.data_mut(|d|d.insert_temp(egui::Id::new(CLIP_BLOCKS),(pass,index)));
+        let free=self.project.arrangement.tracks.get(clip.lane).is_some_and(|track|!track.playlist_locked);
+        let before=self.project.arrangement.clips.len();
+        let selection=[index];
+        let step=self.arr.snap.max(1);
+        let mut blocks=|ui:&mut Ui,app:&mut Self| {
+            block(ui,"Длина",stacked,|ui| {
+                for (label,len) in [("− Короче",clip.len.saturating_sub(step).max(1)),("+ Длиннее",clip.len.saturating_add(step))] {
+                    if ui.add_enabled(free && app.album_clip_fits(index,len),egui::Button::new(label)).on_hover_text("На шаг сетки").clicked() {app.album_clip_resize(index,len);}
                 }
-            }
-        }
-        if column_tool(ui,Icon::CloneClips,"Дубль","Clone clips",false,free) {
-            self.m_playlist_undo_step();
-            self.arr.msg.clear();
-            arrangement_ui::duplicate_selection(&mut self.project,&mut self.arr);
-            if let Some(clip)=self.arr.sel_clip.and_then(|index|self.project.arrangement.clips.get(index)) {
-                ctx.data_mut(|d|d.insert_temp(egui::Id::new("m_playlist_reveal_tick"),clip.start));
-            }
-        }
-        if column_tool(ui,Icon::Trash,"Удалить","Delete selected clip · Delete",false,free) {
-            self.m_playlist_undo_step();
-            arrangement_ui::delete_selection(&mut self.project,&mut self.arr);
-            self.arr.sel_clip=None;self.arr.sel.clear();
-            ctx.data_mut(|d|d.remove::<usize>(egui::Id::new("m_clip_sheet_selection")));
-        }
+            });
+            block(ui,"Тон",stacked,|ui| {
+                let tone=free && arrangement_ui::has_tone(&app.project,&clip);
+                if ui.add_enabled(tone,egui::Button::new(" − ")).on_hover_text("На полтона ниже · Shift+↓").clicked() {app.album_clip_tone(&selection,-1);}
+                ui.label(RichText::new(format!("{:+}",app.project.arrangement.clips[index].pitch)).monospace().color(ink()));
+                if ui.add_enabled(tone,egui::Button::new(" + ")).on_hover_text("На полтона выше · Shift+↑").clicked() {app.album_clip_tone(&selection,1);}
+            });
+            block(ui,"Клип",stacked,|ui| {
+                for (label,hint) in [("Дубль","Ctrl+D"),("Удалить","Delete")] {
+                    if ui.add_enabled(free,egui::Button::new(label)).on_hover_text(hint).clicked() {
+                        app.arr.sel.clear();
+                        app.arr.sel.insert(index);
+                        app.arr.sel_clip=Some(index);
+                        if label=="Дубль" {app.album_clips_duplicate(ctx);} else {app.album_clips_delete(ctx);}
+                    }
+                }
+                if clip.audio && ui.add_enabled(free,egui::Button::new("В MIDI")).on_hover_text("Звук становится MIDI-клипом").clicked() {app.album_clips_to_midi(&selection);}
+            });
+        };
+        if stacked {blocks(ui,self);} else {ui.horizontal_wrapped(|ui|blocks(ui,self));}
+        self.project.arrangement.clips.len()!=before
     }
 
     /// "Опции": only what the header, the clip tools and "Меню" do not have.
@@ -1185,6 +1259,9 @@ impl VinteriaApp {
         let id=egui::Id::new("album_audio_context");
         mobile_scroll(egui::ScrollArea::vertical()).id_salt("album_audio_controls").auto_shrink([false,true])
             .max_height(height).show(ui,|ui| {
+            if self.album_clip_blocks(ui,&ui.ctx().clone(),index,true) {return;}
+            ui.add_space(6.0);
+            let Some(clip)=self.project.arrangement.clips.get(index).copied()else{return;};
             // the length on the slider is forgotten when the clip gets another length elsewhere
             let length_id=id.with("length");
             let mut bars=ui.data(|d|d.get_temp::<(usize,u32,f32)>(length_id)).filter(|old|old.0==index && old.1==clip.len)

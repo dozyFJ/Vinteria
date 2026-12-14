@@ -56,6 +56,23 @@ impl AudioRecorder {
         Ok(())
     }
 
+    /// Seconds captured so far, and how loud each of `columns` steps of the last `window` seconds was.
+    pub fn live(&self, window: f32, columns: usize) -> (f32, Vec<f32>) {
+        let mut peaks = vec![0.0; columns];
+        let Ok(buf) = self.buf.lock() else { return (0.0, peaks) };
+        if self.stream.is_none() || self.rate == 0 || columns == 0 {
+            return (0.0, peaks);
+        }
+        // steps start at whole multiples, so the picture slides without flickering
+        let per = ((window * self.rate as f32) as usize / columns).max(1);
+        let last = buf.len() / per;
+        for (i, peak) in peaks.iter_mut().enumerate() {
+            let Some(step) = (last + i).checked_sub(columns) else { continue };
+            *peak = buf[step * per..(step + 1) * per].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        }
+        (buf.len() as f32 / self.rate as f32, peaks)
+    }
+
     pub fn stop(&mut self) -> Option<(Vec<f32>, u32)> {
         self.stream.take()?;
         let data = std::mem::take(&mut *self.buf.lock().ok()?);
@@ -74,6 +91,7 @@ fn push(buf: &Arc<Mutex<Vec<f32>>>, it: impl Iterator<Item = f32>, ch: usize) {
 #[cfg(target_arch = "wasm32")]
 impl AudioRecorder {
     pub fn active(&self) -> bool { false }
+    pub fn live(&self, _window: f32, columns: usize) -> (f32, Vec<f32>) { (0.0, vec![0.0; columns]) }
     pub fn start(&mut self) -> Result<(), String> { Err("Use the browser microphone recorder".into()) }
     pub fn stop(&mut self) -> Option<(Vec<f32>, u32)> { None }
 }

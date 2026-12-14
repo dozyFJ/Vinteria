@@ -302,11 +302,16 @@ enum Icon {
     PitchUp,
     PitchDown,
     Trash,
+    Search,
 }
 
 fn icon(p: &Painter, kind: Icon, c: Pos2, col: Color32) {
     let s = Stroke::new(1.8, col);
     match kind {
+        Icon::Search => {
+            p.circle_stroke(c - vec2(2.0, 2.0), 6.5, s);
+            p.line_segment([c + vec2(3.0, 3.0), c + vec2(8.5, 8.5)], s);
+        }
         Icon::Repeat => {
             p.add(Shape::line(vec![
                 c + vec2(-9.0, 0.0), c + vec2(-9.0, -5.0), c + vec2(9.0, -5.0),
@@ -6075,10 +6080,8 @@ impl VinteriaApp {
                     // first, so the browser gets what is left above it
                     self.album_history_block(ui);
                     let top = ui.cursor().top();
-                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(ru("Browser")).size(fs(18.0)).strong().color(ink()));
-                    });
-                    ui.painter().hline(ui.clip_rect().x_range(), top + 39.5, Stroke::new(1.0, surface_edge()));
+                    self.browser_modes(ui);
+                    ui.painter().hline(ui.clip_rect().x_range(), top + 71.5, Stroke::new(1.0, surface_edge()));
                     ui.add_space(12.0);
                     self.m_browser_items(ui);
                 });
@@ -6153,6 +6156,38 @@ impl VinteriaApp {
         }
     }
 
+    /// PC: what the Browser shows, as round buttons with their names under them: the library, a search over everything, plugins.
+    fn browser_modes(&mut self, ui: &mut Ui) {
+        let cat_id = egui::Id::new("m_browser_category");
+        let category = ui.data(|d| d.get_temp::<u8>(cat_id)).unwrap_or(0);
+        let width = ui.available_width();
+        let (row, _) = ui.allocate_exact_size(vec2(width, 62.0), Sense::hover());
+        let cell = width / 3.0;
+        // one solid head across the whole sidebar, down to the hairline under it
+        let head = Rect::from_min_max(ui.clip_rect().min, pos2(ui.clip_rect().right(), row.top() + 71.0));
+        ui.painter().rect_filled(head, 0.0, surface_fill());
+        let modes = [(Icon::Folder, "Браузер", category < 2, 0u8), (Icon::Search, "Поиск", category == 4, 4), (Icon::Plug, "Плагины", category == 2 || category == 3, 2)];
+        for (i, (symbol, caption, on, to)) in modes.into_iter().enumerate() {
+            let area = Rect::from_min_size(pos2(row.left() + cell * i as f32, row.top()), vec2(cell, 62.0));
+            let hit = ui.interact(area, egui::Id::new(("browser_mode", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let centre = pos2(area.center().x, area.top() + 21.0);
+            let fill = if on { p_accent() } else if hit.hovered() { selected_fill() } else { card_fill() };
+            ui.painter().circle_filled(centre, 21.0, fill);
+            ui.painter().circle_stroke(centre, 21.0, Stroke::new(1.0, surface_edge()));
+            icon(ui.painter(), symbol, centre, if on { theme::DARK_INK() } else { ink() });
+            ui.painter().text(pos2(centre.x, area.top() + 53.0), Align2::CENTER_CENTER, caption, FontId::proportional(fs(11.0)), if on { ink() } else { muted() });
+            if hit.clicked() {
+                ui.data_mut(|d| {
+                    d.insert_temp(cat_id, to);
+                    d.insert_temp(egui::Id::new("m_browser_place"), String::new());
+                    if to != 4 { d.insert_temp(egui::Id::new("m_browser_query"), String::new()); }
+                });
+                if to == 4 { ui.memory_mut(|m| m.request_focus(egui::Id::new("m_browser_search"))); }
+            }
+        }
+        ui.add_space(4.0);
+    }
+
     /// Phone browser laid out like Ableton's: search on top, Categories and Places on the left, the items of the
     /// selected category or pack on the right (▷ previews a sample), the tap destination at the bottom.
     fn m_browser_items(&mut self, ui: &mut Ui) {
@@ -6161,13 +6196,13 @@ impl VinteriaApp {
         let place_id = egui::Id::new("m_browser_place");
         let preview_id = egui::Id::new("m_browser_preview");
         let mut query = ui.data(|d| d.get_temp::<String>(query_id)).unwrap_or_default();
-        // 0 Sounds, 1 Drums, 2 Instruments, 3 Effects
+        // 0 Sounds, 1 Drums, 2 Instruments, 3 Effects, 4 everything (the main search of the PC)
         let mut category = ui.data(|d| d.get_temp::<u8>(cat_id)).unwrap_or(0);
         let mut place = ui.data(|d| d.get_temp::<String>(place_id)).unwrap_or_default();
         // other screens open the browser on Sounds or on Plugins
         match ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("m_browser_plugins"))) {
             Some(true) if category < 2 => category = 2,
-            Some(false) if category >= 2 => category = 0,
+            Some(false) if category == 2 || category == 3 => category = 0,
             _ => {}
         }
         #[cfg(target_arch = "wasm32")]
@@ -6227,15 +6262,17 @@ impl VinteriaApp {
             ui.label(RichText::new(status).size(fs(11.0)).color(muted()));
         }
         let filter = query.trim().to_lowercase();
-        let plugins = category >= 2;
+        let plugins = category == 2 || category == 3;
         // packs = first folder under a library root
         #[cfg(target_arch = "wasm32")]
         let browser_root = std::path::Path::new("Browser samples");
+        // its own copy of the folders: a ZIP import below rescans the library while this is still in use
+        let library_dirs = self.lib.dirs.clone();
         let pack_of = |path: &std::path::Path| -> String {
             #[cfg(target_arch = "wasm32")]
-            let roots = self.lib.dirs.iter().map(PathBuf::as_path).chain(std::iter::once(browser_root));
+            let roots = library_dirs.iter().map(PathBuf::as_path).chain(std::iter::once(browser_root));
             #[cfg(not(target_arch = "wasm32"))]
-            let roots = self.lib.dirs.iter().map(PathBuf::as_path);
+            let roots = library_dirs.iter().map(PathBuf::as_path);
             roots.into_iter().find_map(|root| path.strip_prefix(root).ok())
                 .filter(|rel| rel.components().count() > 1)
                 .and_then(|rel| rel.components().next())
@@ -6296,7 +6333,7 @@ impl VinteriaApp {
                         self.action_sound(crate::Chime::Done);
                         self.status = format!("Загружено звуков: {count}, папка «{pack}»{}", if whole { "" } else { ". Часть архива не распаковалась" });
                         category = 0;
-                        place = pack;
+                        ui.data_mut(|d| d.insert_temp(egui::Id::new(("browser_folder", 0u8, pack.clone())), true));
                     }
                     Err(error) => {
                         self.action_sound(crate::Chime::Error);
@@ -6321,45 +6358,14 @@ impl VinteriaApp {
                     }
                 }
             });
-            let folders = packs.iter().any(|(pack, _)| !pack.is_empty());
-            if !plugins && (folders || cfg!(windows)) {
+            #[cfg(windows)]
+            if category == 0 {
                 ui.add_space(6.0);
-                // a click on the title hides the folders and leaves the room to the sounds
-                let fold_id = egui::Id::new("album_folders_folded");
-                let folded = ui.data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(true);
-                let (title, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
-                let chosen = match place.as_str() { "" => "все", "/" => "без папки", pack => pack };
-                let label = if folded { format!("Папки · {chosen}") } else { "Папки".to_owned() };
-                let color = if hit.hovered() { ink() } else { muted() };
-                ui.painter().with_clip_rect(Rect::from_min_max(title.min, title.max - vec2(24.0, 0.0)))
-                    .text(title.left_center() + vec2(2.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(fs(12.0)), color);
-                let c = pos2(title.right() - 10.0, title.center().y);
-                let arrow = if folded { [vec2(-3.5, -5.0), vec2(3.5, 0.0), vec2(-3.5, 5.0)] } else { [vec2(-5.0, -2.5), vec2(5.0, -2.5), vec2(0.0, 3.5)] };
-                ui.painter().add(Shape::convex_polygon(arrow.iter().map(|&d| c + d).collect(), color, Stroke::NONE));
-                if hit.on_hover_text(if folded { "Показать папки" } else { "Скрыть папки" }).clicked() {
-                    ui.data_mut(|d| d.insert_temp(fold_id, !folded));
-                }
-                if !folded { ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
-                    if folders {
-                        if browser_chip(ui, "Все папки", place.is_empty()) { place.clear(); }
-                        for (pack, count) in &packs {
-                            let name = if pack.is_empty() { "Без папки" } else { pack.as_str() };
-                            let key = if pack.is_empty() { "/".to_owned() } else { pack.clone() };
-                            if browser_chip(ui, &format!("{name} ({count})"), place == key) {
-                                category = 0;
-                                place = key;
-                            }
-                        }
-                    }
-                    #[cfg(windows)]
-                    {
-                        let plus = egui::Button::new(RichText::new(if zip_busy { "Распаковываю…" } else { "+ ZIP" }).size(fs(12.0)))
-                            .rounding(rr(12.0)).min_size(vec2(0.0, 24.0));
-                        add_zip |= ui.add_enabled(!zip_busy, plus).on_hover_text("Загрузить свой ZIP со звуками (WAV)").clicked();
-                    }
-                }); }
+                let plus = egui::Button::new(RichText::new(if zip_busy { "Распаковываю…" } else { "+ ZIP" }).size(fs(12.0)))
+                    .rounding(rr(12.0)).min_size(vec2(0.0, 24.0));
+                add_zip |= ui.add_enabled(!zip_busy, plus).on_hover_text("Загрузить свой ZIP со звуками (WAV)").clicked();
             }
+            place.clear();
         }
         let body = ui.available_rect_before_wrap();
         let body = Rect::from_min_max(body.min + vec2(0.0, if desktop_preview { 10.0 } else { 4.0 }),
@@ -6443,33 +6449,76 @@ impl VinteriaApp {
         list.horizontal(|ui| {
             ui.label(RichText::new(ru("Name")).size(fs(11.0)).color(muted()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let count = match category { 2 => Track::ALL.len(), 3 => crate::fx::ALL.len(), _ => files.len() };
+                let found = |name: &str| name.to_lowercase().contains(&filter);
+                let count = match category {
+                    2 => Track::ALL.len(),
+                    3 => crate::fx::ALL.len(),
+                    4 => files.len() + Track::ALL.iter().filter(|t| found(t.name())).count() + crate::fx::ALL.iter().filter(|k| found(k.name())).count(),
+                    _ => files.len(),
+                };
                 ui.label(RichText::new(count.to_string()).size(fs(11.0)).color(muted()));
             });
         });
         mobile_scroll(egui::ScrollArea::vertical()).id_salt(("m_browser_list", category, place.clone()))
             .auto_shrink([false, false]).show(&mut list, |ui| {
-                match category {
-                    2 => for track in Track::ALL {
-                        if track.name().to_lowercase().contains(&filter)
-                            && browser_list_row(ui, track.name(), None, browser::DragItem::Instrument(track),
+                // PC: each section keeps its own folders; a search shows what it found as one list
+                let folders = desktop_preview && filter.is_empty() && category != 4;
+                if category == 2 || category == 4 {
+                    let group = |track: Track| if !folders { "" } else { match track.name() {
+                        "808 Bass" => "Басы",
+                        "808 Sampler" => "Сэмплеры",
+                        "Drums (MIDI)" => "Ударные",
+                        _ => "Синты",
+                    } };
+                    let found: Vec<Track> = Track::ALL.into_iter().filter(|track| track.name().to_lowercase().contains(&filter)).collect();
+                    for (title, members) in grouped(&found, |&track| group(track).to_owned()) {
+                        if !title.is_empty() && !browser_folder(ui, category, &title, members.len()) { continue; }
+                        for track in members {
+                            if browser_list_row(ui, track.name(), None, browser::DragItem::Instrument(track),
                                 desktop_preview.then(|| lane_col(Track::ALL.iter().position(|&other| other == track).unwrap_or(0)))).0.clicked()
-                        {
-                            instrument = Some(track);
+                            {
+                                instrument = Some(track);
+                            }
                         }
-                    },
-                    3 => for kind in crate::fx::ALL {
-                        if kind.name().to_lowercase().contains(&filter) && browser_list_row(ui, kind.name(), None, kind,
-                            desktop_preview.then(|| lane_col(crate::fx::ALL.iter().position(|&other| other == kind).unwrap_or(0)))).0.clicked() {
-                            effect = Some(kind);
+                    }
+                }
+                if category == 3 || category == 4 {
+                    let found: Vec<crate::fx::FxKind> = crate::fx::ALL.into_iter().filter(|kind| kind.name().to_lowercase().contains(&filter)).collect();
+                    let group = |kind: &crate::fx::FxKind| if !folders { String::new() } else { match kind.category() {
+                        "EQ / Filter" => "Эквалайзеры и фильтры",
+                        "Dynamics" => "Динамика",
+                        "Space" => "Пространство",
+                        "Modulation" => "Модуляция",
+                        "Colour" => "Перегруз и окраска",
+                        "Utility" => "Утилиты",
+                        _ => "Время и громкость",
+                    }.to_owned() };
+                    for (title, members) in grouped(&found, group) {
+                        if !title.is_empty() && !browser_folder(ui, category, &title, members.len()) { continue; }
+                        for kind in members {
+                            if browser_list_row(ui, kind.name(), None, kind,
+                                desktop_preview.then(|| lane_col(crate::fx::ALL.iter().position(|&other| other == kind).unwrap_or(0)))).0.clicked() {
+                                effect = Some(kind);
+                            }
                         }
-                    },
-                    _ => {
-                        if files.is_empty() {
+                    }
+                }
+                if !plugins {
+                        if files.is_empty() && category != 4 {
                             ui.label(RichText::new(ru(if self.lib.files.is_empty() { "No WAV files in the sample library." } else { "Nothing matches." }))
                                 .size(fs(12.0)).color(muted()));
                         }
-                        for path in &files {
+                        // drums are sorted by what the name says, sounds by the pack they came in
+                        let group = |path: &PathBuf| if !folders { String::new() } else if category == 1 {
+                            let name = path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+                            [("808", "808"), ("kick", "Кики"), ("snare", "Снейры"), ("rim", "Снейры"), ("clap", "Клэпы"), ("hat", "Хэты")]
+                                .iter().find(|(word, _)| name.contains(word)).map_or("Перкуссия", |(_, title)| title).to_owned()
+                        } else {
+                            pack_of(path)
+                        };
+                        for (title, members) in grouped(&files, group) {
+                            if !title.is_empty() && !browser_folder(ui, category, &title, members.len()) { continue; }
+                        for path in &members {
                             let name = path.file_stem().unwrap_or_default().to_string_lossy();
                             let progress = f32::from_bits(self.shared.preview_pos.load(Ordering::Relaxed));
                             let playing = if desktop_preview {
@@ -6504,7 +6553,7 @@ impl VinteriaApp {
                                 }
                             }
                         }
-                    }
+                        }
                 }
             });
         if let Some((path, toggle)) = preview_toggle {
@@ -10750,6 +10799,35 @@ mod desktop_orientation_tests {
 /// A browser list row: ▷ (samples only, filled while previewing), the name, and a drag grip on the right.
 /// Returns the row response and whether ▷ was tapped.
 /// A category or folder switch of the PC browser.
+/// The items of one section split into folders, in the order the folders first appear; loose ones ("") come last.
+fn grouped<T: Clone>(items: &[T], folder: impl Fn(&T) -> String) -> Vec<(String, Vec<T>)> {
+    let mut groups: Vec<(String, Vec<T>)> = Vec::new();
+    for item in items {
+        let title = folder(item);
+        match groups.iter_mut().find(|(name, _)| *name == title) {
+            Some((_, members)) => members.push(item.clone()),
+            None => groups.push((title, vec![item.clone()])),
+        }
+    }
+    groups.sort_by_key(|(name, _)| name.is_empty());
+    groups
+}
+
+/// A folder of the browser: a row that opens and shuts. True while it is open.
+fn browser_folder(ui: &mut Ui, section: u8, title: &str, count: usize) -> bool {
+    let id = egui::Id::new(("browser_folder", section, title.to_owned()));
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let (rect, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    if hit.clicked() { open = !open; ui.data_mut(|d| d.insert_temp(id, open)); }
+    ui.painter().rect_filled(rect, rr(7.0), if hit.hovered() { selected_fill() } else { card_fill() });
+    let c = pos2(rect.left() + 15.0, rect.center().y);
+    let arrow = if open { [vec2(-5.0, -3.0), vec2(5.0, -3.0), vec2(0.0, 4.0)] } else { [vec2(-3.0, -5.0), vec2(4.0, 0.0), vec2(-3.0, 5.0)] };
+    ui.painter().add(Shape::convex_polygon(arrow.map(|offset| c + offset).to_vec(), muted(), Stroke::NONE));
+    fit_label(ui.painter(), Rect::from_min_max(pos2(rect.left() + 28.0, rect.top()), pos2(rect.right() - 34.0, rect.bottom())), rect.center().y, title, ink(), fs(13.0));
+    ui.painter().text(pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, count.to_string(), FontId::proportional(fs(11.0)), muted());
+    open
+}
+
 fn browser_chip(ui: &mut Ui, label: &str, active: bool) -> bool {
     let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(fs(12.0)), ink());
     let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 16.0, 26.0), Sense::click());

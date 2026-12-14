@@ -663,6 +663,7 @@ fn ru_exact(text: &str) -> Option<&'static str> {
         "Updated: your project was reopened" => "Обновлено: проект открыт снова",
         "A new version is ready, but the project could not be kept: save it and restart the program" => "Есть новая версия: сохрани проект и перезапусти программу",
         "Redo" => "Возвращено",
+        "Audio recording failed: no audio input device" => "Микрофон не найден",
         "New project" => "Новый проект",
         "Retro: nothing played yet - play on the keyboard / MIDI keys, then press RETRO" => "Ретро: ещё ничего не сыграно, поиграй и нажми снова",
         "Retro: those notes do not fit in a clip" => "Ретро: ноты не помещаются в клип",

@@ -218,6 +218,16 @@ impl Biquad {
         self.a1 = a1 / a0;
         self.a2 = a2 / a0;
     }
+    /// How much the filter lifts or cuts a frequency, in dB (for drawing its curve).
+    pub fn gain_at(&self, freq: f32, sr: f32) -> f32 {
+        let w = std::f32::consts::TAU * freq / sr;
+        let power = |k0: f32, k1: f32, k2: f32| {
+            let re = k0 + k1 * w.cos() + k2 * (2.0 * w).cos();
+            let im = k1 * w.sin() + k2 * (2.0 * w).sin();
+            re * re + im * im
+        };
+        10.0 * (power(self.b0, self.b1, self.b2) / power(1.0, self.a1, self.a2).max(1e-12)).max(1e-12).log10()
+    }
     pub fn low_shelf(&mut self, freq: f32, gain_db: f32, sr: f32) {
         let a = 10f32.powf(gain_db / 40.0);
         let w = std::f32::consts::TAU * freq / sr;

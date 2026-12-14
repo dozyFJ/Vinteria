@@ -17,6 +17,7 @@ pub mod session_ui;
 pub mod theme;
 pub mod track_ui;
 pub mod widgets;
+mod rec_session;
 mod mobile;
 mod desktop_layout;
 pub use mobile::CRASH_FILE;
@@ -352,6 +353,8 @@ pub struct VinteriaApp {
     record: bool,
     /// what the record button captures: 0 notes (keyboard / MIDI), 1 audio (input device), 2 both
     rec_mode: u8,
+    /// what the record button of the PC workspace records, and the take that is running
+    rec: rec_session::RecSession,
     recorder: crate::audio_rec::AudioRecorder,
     /// song position (ticks) where the audio recording began
     rec_from: u32,
@@ -470,6 +473,7 @@ impl VinteriaApp {
             record: false,
             rec_mode: 0,
             recorder: Default::default(),
+            rec: Default::default(),
             rec_from: 0,
             #[cfg(target_arch = "wasm32")]
             voice_lane: 0,
@@ -1299,26 +1303,14 @@ impl VinteriaApp {
         if !self.project.song_mode {
             return Some((self.project.current_pattern, pos));
         }
+        if let Some(clip) = self.rec.clip {
+            return rec_session::clip_target(&self.project, &clip, pos);
+        }
         let lane = self.project.arrangement.tracks.iter().position(|t| t.arm && t.kind == crate::arrangement::TrackKind::Midi).unwrap_or(self.arr.sel_lane);
         if self.project.arrangement.kind(lane) != crate::arrangement::TrackKind::Midi {
             return None;
         }
-        let pi = self.project.lane_pattern(lane);
-        let bar = pos / TICKS_PER_BAR;
-        let existing = self.project.arrangement.clips.iter().find(|c| c.lane == lane && !c.audio && c.start_tick() <= pos && pos < c.end_tick()).copied();
-        let clip = match existing {
-            Some(c) => c,
-            None => {
-                let bars = ((self.project.patterns[pi].len_ticks() + TICKS_PER_BAR - 1) / TICKS_PER_BAR).max(1);
-                let c = crate::arrangement::Clip::bars(pi, lane, bar, bars, false);
-                if !self.project.arrangement.can_place(&c, None) {
-                    return None;
-                }
-                self.project.arrangement.clips.push(c);
-                c
-            }
-        };
-        Some((clip.pattern, pos - clip.start_tick() + clip.offset))
+        rec_session::take_target(&mut self.project, lane, &mut self.rec.take, pos)
     }
 
     /// The input setting of the track that receives live notes (the armed MIDI track, else the selected one) decides which
