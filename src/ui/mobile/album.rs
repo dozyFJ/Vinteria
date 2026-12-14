@@ -4,6 +4,7 @@ mod home;
 mod listening;
 mod history;
 mod drum_view;
+mod drum_roll;
 pub(super) mod lanes;
 mod mixer_dock;
 mod patterns;

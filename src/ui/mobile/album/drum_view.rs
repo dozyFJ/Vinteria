@@ -1,6 +1,7 @@
 //! The Drum Rack on the PC: a left sidebar in the Browser's place, built like the Playlist inside: a card per drum,
 //! a ruler on top, the steps as lanes and the step graph under them. The Playlist stays in the middle.
 use super::*;
+use super::drum_roll;
 use crate::sequencer::MAX_STEPS;
 
 const NAMES_W: f32 = 156.0;
@@ -51,7 +52,7 @@ impl VinteriaApp {
     }
 
     /// Writes one step. The first step of an empty rack puts a Drum Rack clip into the Playlist.
-    fn drum_set_step(&mut self, lane: usize, step: usize, on: bool) {
+    pub(super) fn drum_set_step(&mut self, lane: usize, step: usize, on: bool) {
         let active = self.m_drum_rack_clip();
         let source = self.project.current_pattern;
         if !on && active.is_none() { return; }
@@ -82,9 +83,15 @@ impl VinteriaApp {
         }).clamp(1, MAX_STEPS as u32) as usize;
 
         let (view, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-        let lane_h = ((view.height() - RULER_H - STRIP_H - PLOT_H) / NUM_DRUMS as f32).clamp(52.0, 84.0);
+        // one pad can be opened: its mini Piano Roll stands under its lane and takes the place of the graph
+        let open_id = egui::Id::new("m_drum_roll_lane");
+        let mut open = ctx.data(|d| d.get_temp::<usize>(open_id)).filter(|lane| *lane < NUM_DRUMS);
+        let lane_h = if open.is_some() { 52.0 } else { ((view.height() - RULER_H - STRIP_H - PLOT_H) / NUM_DRUMS as f32).clamp(52.0, 84.0) };
+        let roll_h = if open.is_some() { (view.height() - RULER_H - STRIP_H - lane_h * NUM_DRUMS as f32 - 8.0).clamp(130.0, 600.0) } else { 0.0 };
         let grid = Rect::from_min_max(pos2(view.left() + NAMES_W, view.top() + RULER_H),
-            pos2(view.right(), view.top() + RULER_H + lane_h * NUM_DRUMS as f32));
+            pos2(view.right(), view.top() + RULER_H + lane_h * NUM_DRUMS as f32 + roll_h));
+        let shown = open;
+        let row_top = move |lane: usize| grid.top() + lane as f32 * lane_h + if shown.is_some_and(|o| lane > o) { roll_h } else { 0.0 };
         let plot = Rect::from_min_max(pos2(grid.left(), grid.bottom() + STRIP_H + 6.0),
             pos2(grid.right(), view.bottom().max(grid.bottom() + STRIP_H + 30.0)));
         let step_w = (grid.width() / len as f32).max(MIN_STEP_W);
@@ -92,7 +99,9 @@ impl VinteriaApp {
         let offset_id = id.with("offset");
         let mut offset = ctx.data(|d| d.get_temp::<f32>(offset_id)).unwrap_or(0.0).clamp(0.0, max_offset);
         let whole = Rect::from_min_max(pos2(grid.left(), view.top()), view.max);
-        if ui.rect_contains_pointer(whole) {
+        let roll_area = open.map(|lane| Rect::from_min_size(pos2(view.left(), row_top(lane) + lane_h), vec2(view.width(), roll_h)));
+        // over the mini roll the wheel moves through the pitches, Shift + wheel still goes sideways
+        if ui.rect_contains_pointer(whole) && !roll_area.is_some_and(|area| ui.rect_contains_pointer(area) && !ui.input(|input| input.modifiers.shift)) {
             let wheel = ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta));
             offset = (offset - wheel.x - wheel.y).clamp(0.0, max_offset);
         }
@@ -129,7 +138,7 @@ impl VinteriaApp {
         let light = theme::ocean_light();
         let pointer_at = ui.ctx().pointer_hover_pos().filter(|point| grid.contains(*point) && ui.rect_contains_pointer(grid));
         for lane in 0..NUM_DRUMS {
-            let row = Rect::from_min_size(pos2(grid.left(), grid.top() + lane as f32 * lane_h), vec2(grid.width(), lane_h));
+            let row = Rect::from_min_size(pos2(grid.left(), row_top(lane)), vec2(grid.width(), lane_h));
             let color = lane_col(lane);
             gp.rect_filled(row, 0.0, if lane == selected { tint(p_bg(), color, 0.09) } else { p_bg() });
             let muted_pad = self.project.channels[lane].mute;
@@ -155,6 +164,10 @@ impl VinteriaApp {
                     gp.rect_filled(key, rr(5.0), tint(base, neutral, shade));
                     gp.rect_stroke(key, rr(5.0), Stroke::new(1.0, neutral.gamma_multiply(if light { 0.60 } else { 0.30 })));
                 }
+                // a hit written by pitch says how far from the plain sound it is
+                if st.on && st.pitch != 0 && step_w >= 22.0 {
+                    gp.text(key.center(), Align2::CENTER_CENTER, format!("{:+}", st.pitch), FontId::proportional(fs(9.0)), theme::DARK_INK());
+                }
                 if hovered { gp.rect_stroke(key, rr(5.0), Stroke::new(1.6, ink())); }
             }
             gp.hline(row.x_range(), row.bottom(), Stroke::new(1.0, surface_edge()));
@@ -171,12 +184,11 @@ impl VinteriaApp {
         let hit = ui.interact(cells, id.with("cells"), Sense::click_and_drag());
         let paint_id = id.with("paint");
         let pointer = hit.interact_pointer_pos();
-        let lane_at = |y: f32| (((y - grid.top()) / lane_h).floor().max(0.0) as usize).min(NUM_DRUMS - 1);
+        let lane_at = |y: f32| (0..NUM_DRUMS).find(|&lane| y >= row_top(lane) && y < row_top(lane) + lane_h);
         let pressed = ui.input(|input| input.pointer.primary_pressed());
         if let Some(point) = pointer.filter(|_| hit.is_pointer_button_down_on() && ui.input(|input| input.pointer.primary_down())) {
             if pressed {
-                let lane = lane_at(point.y);
-                if let Some(step) = step_at(point.x) {
+                if let Some((lane, step)) = lane_at(point.y).zip(step_at(point.x)) {
                     let on = !self.project.patterns[pi].drums[lane][step].on;
                     ui.data_mut(|d| d.insert_temp(paint_id, (lane, on, step)));
                     selected = lane;
@@ -195,8 +207,8 @@ impl VinteriaApp {
         if !ui.input(|input| input.pointer.primary_down()) { ui.data_mut(|d| d.remove::<(usize, bool, usize)>(paint_id)); }
         if hit.secondary_clicked() {
             if let Some(point) = pointer {
-                if let Some(step) = step_at(point.x) {
-                    selected = lane_at(point.y);
+                if let Some((lane, step)) = lane_at(point.y).zip(step_at(point.x)) {
+                    selected = lane;
                     ctx.data_mut(|d| d.insert_temp(egui::Id::new("m_step_edit"), (pi, selected, step)));
                 }
             }
@@ -204,13 +216,13 @@ impl VinteriaApp {
 
         // the cards, drawn like the track cards of the Playlist
         for lane in 0..NUM_DRUMS {
-            let row = Rect::from_min_size(pos2(view.left(), grid.top() + lane as f32 * lane_h), vec2(NAMES_W, lane_h));
+            let row = Rect::from_min_size(pos2(view.left(), row_top(lane)), vec2(NAMES_W, lane_h));
             let card = row.shrink2(vec2(3.0, 2.0));
             let color = lane_col(lane);
             p.rect_filled(card, rr(7.0), tint(card_fill(), color, if lane == selected { 0.34 } else { 0.16 }));
             p.rect_filled(Rect::from_min_size(row.min + vec2(2.0, 3.0), vec2(4.0, lane_h - 6.0)), 2.0, color);
             let sample = self.project.drum_samples.get(lane).and_then(Option::as_ref).map_or("Встроенный".to_owned(), |s| s.name.clone());
-            let text = Rect::from_min_max(card.min + vec2(12.0, 0.0), card.max - vec2(30.0, 0.0));
+            let text = Rect::from_min_max(card.min + vec2(12.0, 0.0), card.max - vec2(56.0, 0.0));
             playlist_label(&p, text, card.top() + 12.0, DRUM_NAMES[lane], if self.project.channels[lane].mute { muted() } else { ink() });
             if lane_h >= 68.0 { fit_label(&p, text, card.top() + 29.0, &sample, muted(), fs(10.0)); }
 
@@ -226,6 +238,17 @@ impl VinteriaApp {
             if dots_hit.clicked() {
                 selected = lane;
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("m_drum_sound_sheet"), lane));
+            }
+            let notes = Rect::from_center_size(pos2(card.right() - 42.0, card.top() + 14.0), vec2(26.0, 22.0));
+            let opened = open == Some(lane);
+            let notes_hit = ui.interact(notes, id.with(("notes", lane)), Sense::click())
+                .on_hover_text(if opened { "Свернуть пиано-ролл" } else { "Пиано-ролл пэда" });
+            if opened { p.rect_filled(notes, rr(6.0), selected_fill()); }
+            icon(&p, Icon::Keys, notes.center(), if opened || notes_hit.hovered() { ink() } else { muted() });
+            if notes_hit.clicked() || body.double_clicked() {
+                open = if opened { None } else { Some(lane) };
+                selected = lane;
+                ctx.request_repaint();
             }
             // a sound dragged from the browser lands on the pad
             if body.contains_pointer() || ui.rect_contains_pointer(card) {
@@ -274,6 +297,10 @@ impl VinteriaApp {
                 (channel.mute, channel.solo, channel.volume) = (mute, solo, volume);
                 self.publish_edits();
             }
+        }
+
+        if let (Some(lane), Some(area)) = (shown, roll_area) {
+            self.album_drum_roll(ui, lane, drum_roll::RollSpace { area, steps_left: grid.left(), step_w, offset, len });
         }
 
         // under the lanes: what the graph shows, then the pad's own settings
@@ -349,7 +376,8 @@ impl VinteriaApp {
             }
         }
 
-        // the graph of the selected pad, one bar per step
+        // the graph of the selected pad, one bar per step; the opened mini roll takes its place
+        if shown.is_none() {
         let color = lane_col(selected);
         let label = Rect::from_min_max(pos2(view.left() + 3.0, plot.top()), pos2(view.left() + NAMES_W - 3.0, plot.bottom()));
         p.rect_filled(label, rr(7.0), tint(card_fill(), color, 0.16));
@@ -378,13 +406,15 @@ impl VinteriaApp {
             }
         }
 
+        }
+
         if let Some(step) = play {
             let x = x_of(step);
             if x >= grid.left() && x <= grid.right() {
                 // the keys being played flash
                 for lane in 0..NUM_DRUMS {
                     if !self.project.patterns[pi].drums[lane][step].on { continue; }
-                    let row = Rect::from_min_size(pos2(grid.left(), grid.top() + lane as f32 * lane_h), vec2(grid.width(), lane_h));
+                    let row = Rect::from_min_size(pos2(grid.left(), row_top(lane)), vec2(grid.width(), lane_h));
                     let key = step_key(x, step, step_w, row);
                     p.rect_filled(key, rr(5.0), Color32::from_white_alpha(80));
                     p.rect_stroke(key.expand(1.5), rr(6.0), Stroke::new(2.0, Color32::WHITE));
@@ -396,6 +426,7 @@ impl VinteriaApp {
 
         ctx.data_mut(|d| {
             d.insert_temp(offset_id, offset);
+            match open { Some(lane) => d.insert_temp(open_id, lane), None => d.remove::<usize>(open_id) }
             d.insert_temp(egui::Id::new("m_steps_selected"), selected);
             d.insert_temp(egui::Id::new("m_steps_graph"), graph);
         });

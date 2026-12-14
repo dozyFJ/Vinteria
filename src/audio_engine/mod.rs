@@ -33,6 +33,8 @@ pub enum Cmd {
     NoteOn { track: Track, pitch: u8, vel: u8 },
     NoteOff { track: Track, pitch: u8 },
     DrumHit { lane: usize, vel: u8 },
+    /// A pad played at a pitch, from the mini Piano Roll of the Drum Rack.
+    DrumPreview { lane: usize, vel: u8, pitch: i8 },
     Preview(Arc<SampleData>),
     /// start the preview player at a point of the sound (0..1)
     PreviewFrom(Arc<SampleData>, f32),
@@ -404,6 +406,11 @@ impl Engine {
             Cmd::DrumHit { lane, vel } => {
                 if lane < NUM_DRUMS {
                     self.banks[0].drums[lane].trigger(vel as f32 / 127.0);
+                }
+            }
+            Cmd::DrumPreview { lane, vel, pitch } => {
+                if lane < NUM_DRUMS {
+                    self.banks[0].drums[lane].trigger_ex(vel as f32 / 127.0, pitch as i32, false);
                 }
             }
             Cmd::Preview(s) => self.preview = Some((s, 0.0, true)),
