@@ -8008,7 +8008,9 @@ impl VinteriaApp {
                 for offset in [-4.0, 0.0, 4.0] {
                     labels.circle_filled(pos2(row.left() + 12.0, row.center().y + offset), 1.25, muted());
                 }
-                let handle = Rect::from_min_max(visible.min, label_rect.max);
+                // the whole card opens the track, not just the strip with its name; M, S and the volume stay their own
+                let body_bottom = if tracks_on_left { (row.bottom() - 30.0).min(visible.bottom()).max(visible.top()) } else { label_rect.max.y };
+                let handle = Rect::from_min_max(visible.min, pos2(label_rect.max.x, body_bottom));
                 let hit = ui.interact(handle, panel_id.with(lane), Sense::click_and_drag())
                     .on_hover_text("Swipe for actions or drag onto a track");
                 let gesture = hit.id.with("track_gesture");
