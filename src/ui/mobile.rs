@@ -5183,7 +5183,8 @@ impl VinteriaApp {
     }
 
     fn m_track_sheet(&mut self, ctx: &egui::Context) {
-        if self.m_desktop_landscape(){self.album_track_window(ctx);return;}
+        // the PC shows it as a sidebar, see `album_editor_sidebar`
+        if self.m_desktop_landscape(){return;}
         let id = egui::Id::new("m_track_sheet_open");
         let animation = id.with("animation");
         let presets = egui::Id::new(devices_ui::EFFECT_PRESETS);
