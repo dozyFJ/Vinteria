@@ -580,17 +580,26 @@ impl VinteriaApp {
 
     /// A floating bar next to the first selected clip: above it, or below when there is no room.
     fn album_clip_bar(&mut self,ctx:&egui::Context) {
+        let open_id=egui::Id::new("album_clip_menu");
+        if !ctx.data(|d|d.get_temp::<bool>(open_id)).unwrap_or(false) {return;}
         let selection=self.arr.selection();
         if selection.is_empty() || selection.iter().any(|&index|index>=self.project.arrangement.clips.len()) {return;}
         let Some((clip,grid))=ctx.data(|d|d.get_temp::<(Rect,Rect)>(egui::Id::new("album_clip_anchor"))) else {return;};
         if !clip.is_positive() || !clip.intersects(grid) {return;}
         let y=if clip.top()-64.0>=grid.top() {clip.top()-64.0} else {(clip.bottom()+6.0).min(grid.bottom()-64.0)};
-        egui::Area::new(egui::Id::new("album_clip_bar")).order(egui::Order::Middle)
+        let clips=self.project.arrangement.clips.len();
+        let menu=egui::Area::new(egui::Id::new("album_clip_bar")).order(egui::Order::Middle)
             .fixed_pos(pos2(clip.left().max(grid.left()),y)).constrain_to(grid).show(ctx,|ui| {
                 mobile_visuals(ui);
                 Frame::none().fill(surface_fill()).stroke(Stroke::new(1.0,surface_edge())).rounding(rr(12.0))
                     .inner_margin(Margin::same(4.0)).show(ui,|ui| ui.horizontal(|ui| self.album_clip_tools(ui,ctx)));
             });
+        // gone after a press anywhere else, Esc, or once clips were added or removed
+        let outside=ctx.input(|input| input.pointer.any_pressed()
+            && input.pointer.interact_pos().is_some_and(|pointer| !menu.response.rect.contains(pointer)));
+        if outside || esc_layer(ctx,open_id) || clips!=self.project.arrangement.clips.len() {
+            ctx.data_mut(|d|d.insert_temp(open_id,false));
+        }
     }
 
     /// What can be done with the selected clips.

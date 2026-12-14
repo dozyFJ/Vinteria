@@ -7470,8 +7470,17 @@ impl VinteriaApp {
                 } else if clip.clicked() && tracks_on_left && (select_mode || ui.input(|input| input.modifiers.shift)) {
                     selected_tap = Some(i);
                 } else if clip.clicked() || (album && clip.secondary_clicked()) {
-                    if tracks_on_left { self.arr.sel.clear(); }
-                    selection = Some((c.lane, Some(i), Some(c.start), false));
+                    // the right button on one of several selected clips acts on all of them
+                    let group = album && clip.secondary_clicked() && self.arr.is_sel(i) && self.arr.selection().len() > 1;
+                    if !group {
+                        if tracks_on_left { self.arr.sel.clear(); }
+                        selection = Some((c.lane, Some(i), Some(c.start), false));
+                    }
+                }
+                // the album's clip menu opens with the right button only
+                if album && (clip.clicked() || clip.secondary_clicked() || clip.drag_started()) {
+                    let open = clip.secondary_clicked();
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new("album_clip_menu"), open));
                 }
 
                 if clip.drag_started() {
