@@ -2527,7 +2527,10 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
                 let off_secs = c.offset as f32 / PPQ as f32 * 60.0 / cbpm;
                 let mut x = body.left();
                 while x < body.right() {
-                    let clip_secs = c.len as f32 / PPQ as f32 * 60.0 / bpm * speed;
+                    // a reversed clip longer than the sound starts from the sound's end, as the engine plays it
+                    let whole = d.mono.len() as f32 / d.rate.max(1) as f32;
+                    let clip_secs = (c.len as f32 / PPQ as f32 * 60.0 / bpm * speed).min(if c.reverse { (whole - off_secs).max(0.0) } else { f32::MAX });
+                    if c.reverse && x - body.left() >= clip_secs / secs_per_px { break; }
                     let (ta, tb) = if c.reverse { (off_secs + clip_secs - (x - body.left() + 2.0) * secs_per_px, off_secs + clip_secs - (x - body.left()) * secs_per_px) } else { (off_secs + (x - body.left()) * secs_per_px, off_secs + (x - body.left() + 2.0) * secs_per_px) };
                     let a0 = (ta.max(0.0) * d.rate as f32) as usize;
                     let a1 = (tb.max(0.0) * d.rate as f32) as usize;

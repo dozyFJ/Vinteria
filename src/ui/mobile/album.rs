@@ -1174,7 +1174,8 @@ impl VinteriaApp {
             let length_id=id.with("length");
             let mut bars=ui.data(|d|d.get_temp::<(usize,u32,f32)>(length_id)).filter(|old|old.0==index && old.1==clip.len)
                 .map_or(clip.len as f32/TICKS_PER_BAR as f32,|old|old.2);
-            let stretch=devices_ui::album_audio_clip(ui,&mut self.project,&mut self.arr,&mut self.lib,&self.shared,index,&mut bars);
+            let playhead=Some(self.playhead_tick(ui.ctx()));
+            let stretch=devices_ui::album_audio_clip(ui,&mut self.project,&mut self.arr,&mut self.lib,&self.shared,index,&mut bars,playhead);
             ui.data_mut(|d|d.insert_temp(length_id,(index,clip.len,bars)));
             if stretch {
                 self.m_playlist_undo_step();

@@ -723,14 +723,12 @@ fn clip_knobs(ui: &mut Ui, index: usize, project: &mut Project) {
 /// Audio clip editor of the PC album: one section with the wave, what can be done with the clip and its knobs.
 /// `bars` is the length asked for; true when the clip has to be stretched to it.
 pub(super) fn album_audio_clip(ui: &mut Ui, project: &mut Project, state: &mut ArrState, library: &mut Library,
-    shared: &crate::audio_engine::device::Shared, index: usize, bars: &mut f32) -> bool {
+    shared: &crate::audio_engine::device::Shared, index: usize, bars: &mut f32, playhead: Option<u32>) -> bool {
     if index >= project.arrangement.clips.len() { return false; }
     let mut stretch = false;
     let mut remove = false;
     track_settings_section(ui, "Звук", |ui| {
-        if let Some(sample) = project.audio_pool.get(project.arrangement.clips[index].pattern) {
-            super::track_ui::sample_waveform(ui, sample, project.bpm, shared);
-        }
+        super::track_ui::clip_waveform(ui, project, index, playhead, shared);
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.menu_button(ru("Replace sample"), |ui| {

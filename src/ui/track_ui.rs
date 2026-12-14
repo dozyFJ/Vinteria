@@ -11,7 +11,7 @@ use crate::audio_engine::Cmd;
 use crate::mixer::CH_AUDIO;
 use crate::piano_roll::Track;
 use crate::project::Project;
-use crate::sequencer::TICKS_PER_BAR;
+use crate::sequencer::{PPQ, TICKS_PER_BAR};
 use egui::{pos2, vec2, Align2, FontId, Sense, Stroke, Ui};
 
 /// One-line track strip. Returns the synth when the user (re)assigned the track's sound.
@@ -208,4 +208,119 @@ pub fn audio_clip_view(ui: &mut egui::Ui, project: &crate::project::Project, lan
             ui.add_space(8.0);
         }
     });
+}
+
+/// The seconds of the file an audio clip plays: (first, last). The same numbers the engine and the Playlist use.
+pub(super) fn clip_window(project: &Project, clip: &crate::arrangement::Clip) -> (f64, f64) {
+    let bpm = project.bpm.max(20.0) as f64;
+    let laid_out = if clip.warp > 0.0 { clip.warp as f64 } else { bpm };
+    let first = clip.offset as f64 / PPQ as f64 * 60.0 / laid_out;
+    (first, first + clip.len as f64 / PPQ as f64 * 60.0 / bpm * project.clip_speed(clip))
+}
+
+/// Peak columns of the file from second `from` to second `to` (backwards when `from > to`) across `rect`.
+fn wave_columns(p: &egui::Painter, rect: egui::Rect, d: &crate::project::SampleData, from: f64, to: f64, gain: f32, color: egui::Color32) {
+    let columns = rect.width().max(1.0) as usize;
+    let per_column = (to - from) / columns as f64;
+    let (mid, half) = (rect.center().y, rect.height() * 0.5 - 3.0);
+    for x in 0..columns {
+        let (a, b) = (from + per_column * x as f64, from + per_column * (x + 1) as f64);
+        let a0 = (a.min(b).max(0.0) * d.rate as f64) as usize;
+        if a0 >= d.mono.len() { continue; }
+        let a1 = ((a.max(b).max(0.0) * d.rate as f64) as usize).min(d.mono.len()).max(a0 + 1);
+        let peak = d.mono[a0..a1].iter().step_by(((a1 - a0) / 32).max(1)).fold(0.0f32, |peak, v| peak.max(v.abs()));
+        let h = (peak * gain).min(1.0) * half;
+        p.line_segment([pos2(rect.left() + x as f32, mid - h), pos2(rect.left() + x as f32, mid + h)], Stroke::new(1.0, color));
+    }
+}
+
+/// The clip as it sounds: left edge is its start in the song, right edge its end, with its trim, pitch, reverse,
+/// gain, fades and the playhead. A tap moves the playhead there. Under it, the whole file with the clip's part marked.
+pub(super) fn clip_waveform(ui: &mut Ui, project: &Project, index: usize, playhead: Option<u32>, shared: &Shared) {
+    let Some(clip) = project.arrangement.clips.get(index).copied() else { return };
+    let Some(sample) = project.audio_pool.get(clip.pattern) else { return };
+    let Some(d) = sample.data.clone() else {
+        ui.label(egui::RichText::new(super::ru("sound data is not loaded")).color(RED));
+        return;
+    };
+    let secs = d.mono.len() as f64 / d.rate.max(1) as f64;
+    let (first, last) = clip_window(project, &clip);
+    let file = std::path::Path::new(&sample.path).file_name().map_or_else(|| sample.name.clone(), |name| name.to_string_lossy().into_owned());
+    ui.add(egui::Label::new(egui::RichText::new(file).color(DIM())).truncate()).on_hover_text(&sample.path);
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 140.0), Sense::click());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, corner(), INSET());
+    let x_of = |tick: f64| rect.left() + (tick / clip.len.max(1) as f64) as f32 * rect.width();
+    // the song's beats, numbered like the Playlist ruler
+    let beat = (TICKS_PER_BAR / 4) as u32;
+    let every = if clip.len > TICKS_PER_BAR as u32 * 8 { TICKS_PER_BAR as u32 } else { beat };
+    let mut tick = clip.start.div_ceil(every) * every;
+    while tick < clip.end_tick() {
+        let x = x_of((tick - clip.start) as f64);
+        let bar = tick % TICKS_PER_BAR as u32 == 0;
+        p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, LIGHT().linear_multiply(if bar { 0.45 } else { 0.18 })));
+        if bar && clip.len <= TICKS_PER_BAR as u32 * 16 {
+            p.text(pos2(x + 4.0, rect.top() + 3.0), Align2::LEFT_TOP, (tick / TICKS_PER_BAR as u32 + 1).to_string(), FontId::proportional(10.0), DIM());
+        }
+        tick += every;
+    }
+    let color = if clip.mute { DIM() } else { TEAL() };
+    let (from, to) = if clip.reverse { (last.min(secs), first) } else { (first, last) };
+    // a reversed clip longer than what is left of the file starts at the end of the file and falls silent early, like
+    // the engine: the wave then fills only its share of the clip
+    let share = if clip.reverse { ((from - to) / (last - first).max(1e-9)).clamp(0.0, 1.0) as f32 } else { 1.0 };
+    wave_columns(&p, egui::Rect::from_min_size(rect.min, vec2(rect.width() * share, rect.height())), &d, from, to, clip.gain, color);
+    for (ticks, at_end) in [(clip.fade_in, false), (clip.fade_out, true)] {
+        if ticks == 0 { continue; }
+        let width = ticks.min(clip.len) as f32 / clip.len.max(1) as f32 * rect.width();
+        let (edge, inner) = if at_end { (rect.right(), rect.right() - width) } else { (rect.left(), rect.left() + width) };
+        p.add(egui::Shape::convex_polygon(vec![pos2(edge, rect.top()), pos2(inner, rect.top()), pos2(edge, rect.bottom())],
+            egui::Color32::from_black_alpha(120), Stroke::NONE));
+        p.line_segment([pos2(edge, rect.bottom()), pos2(inner, rect.top())], Stroke::new(1.2, TEXT()));
+    }
+    let inside = playhead.filter(|at| (clip.start..clip.end_tick()).contains(at));
+    if let Some(at) = inside {
+        let x = x_of((at - clip.start) as f64);
+        p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(2.0, egui::Color32::from_rgb(255, 184, 32)));
+    }
+    if let Some(point) = resp.on_hover_text("Нажми, чтобы поставить сюда курсор воспроизведения").interact_pointer_pos() {
+        let frac = ((point.x - rect.left()) / rect.width()).clamp(0.0, 0.999);
+        shared.send(Cmd::Seek(clip.start + (frac * clip.len as f32) as u32));
+    }
+
+    // the whole file: the lit part is what the clip plays
+    ui.add_space(4.0);
+    let (over, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+    let p = ui.painter_at(over);
+    p.rect_filled(over, corner(), INSET());
+    let at = |sec: f64| over.left() + (sec / secs.max(1e-9)).clamp(0.0, 1.0) as f32 * over.width();
+    let part = egui::Rect::from_min_max(pos2(at(first), over.top()), pos2(at(last).max(at(first) + 2.0), over.bottom()));
+    p.rect_filled(part, 2.0, TEAL().linear_multiply(0.22));
+    wave_columns(&p, over, &d, 0.0, secs, 1.0, DIM());
+    p.rect_stroke(part, 2.0, Stroke::new(1.2, TEAL()));
+    if let Some(tick) = inside {
+        let frac = (tick - clip.start) as f64 / clip.len.max(1) as f64;
+        let sec = if clip.reverse { (from - (last - first) * frac).max(first) } else { first + (last - first) * frac };
+        p.line_segment([pos2(at(sec), over.top()), pos2(at(sec), over.bottom())], Stroke::new(1.5, egui::Color32::from_rgb(255, 184, 32)));
+    }
+    if hit.on_hover_text(super::ru("click to preview")).clicked() { shared.send(Cmd::Preview(d.clone())); }
+    ui.label(egui::RichText::new(format!("В клипе {:.2}–{:.2} с из {secs:.2} с{}", first, last.min(secs),
+        if clip.reverse { " · задом наперёд" } else { "" })).color(DIM()).size(12.0));
+}
+
+#[cfg(test)]
+mod clip_window_tests {
+    use super::clip_window;
+    use crate::arrangement::Clip;
+
+    #[test]
+    fn follows_trim_and_pitch() {
+        let project = crate::project::Project { bpm: 120.0, ..Default::default() };
+        let mut clip: Clip = serde_json::from_str(r#"{"pattern":0,"lane":0,"start":0,"len":384,"audio":true,"offset":96}"#).unwrap();
+        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+        assert!(near(clip_window(&project, &clip), (0.5, 2.5)), "a bar at 120 BPM, a beat in");
+        clip.pitch = 12;
+        assert!(near(clip_window(&project, &clip), (0.5, 4.5)), "an octave up runs twice as far into the file");
+    }
 }
