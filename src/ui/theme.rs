@@ -38,10 +38,10 @@ pub fn greyed(colour: u32) -> u32 {
     let part = |shift: u32| ((colour >> shift) & 0xFF) as f32;
     let (r, g, b) = (part(16), part(8), part(0));
     let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-    if luma < 170.0 {
+    if luma < 130.0 {
         return colour;
     }
-    let dim = |c: f32| ((c * 0.55 + luma * 0.45) * 0.84).round() as u32;
+    let dim = |c: f32| ((c * 0.55 + luma * 0.45) * 0.72).round() as u32;
     (dim(r) << 16) | (dim(g) << 8) | dim(b)
 }
 /// Window title bar of the album workspace: fill, text, edge.
