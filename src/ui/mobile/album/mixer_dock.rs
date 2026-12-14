@@ -67,7 +67,7 @@ impl VinteriaApp {
         // the header: a tap folds or unfolds the card
         let (rect, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
         let strength = if expanded { 0.34 } else if hit.hovered() { 0.25 } else { 0.16 };
-        ui.painter().rect_filled(rect, rr(7.0), tint(card_fill(), color, strength));
+        ui.painter().rect_filled(rect, rr(7.0), lane_card(color, strength));
         ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(4.0, rect.height())), 2.0, color);
         let c = pos2(rect.left() + 15.0, rect.center().y);
         let arrow = if expanded { [vec2(-5.0, -3.0), vec2(5.0, -3.0), vec2(0.0, 4.0)] } else { [vec2(-3.0, -5.0), vec2(4.0, 0.0), vec2(-3.0, 5.0)] };

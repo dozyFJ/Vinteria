@@ -228,11 +228,11 @@ impl VinteriaApp {
                     gp.circle_filled(key.center_top() + vec2(0.0, key.width() * 0.45), key.width() * 0.16, Color32::from_white_alpha(120));
                     if st.is_smart() { gp.circle_filled(key.center_bottom() - vec2(0.0, 9.0), 2.5, Color32::WHITE); }
                 } else {
-                    let shade = match (odd_beat, light) { (false, false) => 0.20, (true, false) => 0.09, (false, true) => 0.42, (true, true) => 0.16 };
+                    let shade = match (odd_beat, light) { (false, false) => 0.32, (true, false) => 0.20, (false, true) => 0.42, (true, true) => 0.16 };
                     let base = if light { Color32::WHITE } else { p_bg() };
                     let neutral = if odd_beat { muted() } else { color };
                     gp.rect_filled(key, round, tint(base, neutral, shade));
-                    gp.rect_stroke(key, round, Stroke::new(1.0, neutral.gamma_multiply(if light { 0.60 } else { 0.30 })));
+                    gp.rect_stroke(key, round, Stroke::new(1.0, neutral.gamma_multiply(if light { 0.60 } else { 0.45 })));
                 }
                 // a hit written by pitch says how far from the plain sound it is
                 if st.on && st.pitch != 0 && step_w >= 22.0 {
@@ -298,7 +298,7 @@ impl VinteriaApp {
             let row = Rect::from_min_size(pos2(view.left(), row_top(lane)), vec2(NAMES_W, lane_h));
             let card = row.shrink2(vec2(3.0, 2.0));
             let color = lane_col(lane);
-            p.rect_filled(card, rr(7.0), tint(card_fill(), color, if lane == selected { 0.34 } else { 0.16 }));
+            p.rect_filled(card, rr(7.0), lane_card(color, if lane == selected { 0.34 } else { 0.16 }));
             p.rect_filled(Rect::from_min_size(row.min + vec2(2.0, 3.0), vec2(4.0, lane_h - 6.0)), 2.0, color);
             let sample = self.project.drum_samples.get(lane).and_then(Option::as_ref).map_or("Встроенный".to_owned(), |s| s.name.clone());
             let text = Rect::from_min_max(card.min + vec2(12.0, 0.0), card.max - vec2(56.0, 0.0));
@@ -471,7 +471,7 @@ impl VinteriaApp {
         if shown.is_none() {
         let color = lane_col(selected);
         let label = Rect::from_min_max(pos2(view.left() + 3.0, plot.top()), pos2(view.left() + NAMES_W - 3.0, plot.bottom()));
-        p.rect_filled(label, rr(7.0), tint(card_fill(), color, 0.16));
+        p.rect_filled(label, rr(7.0), lane_card(color, 0.16));
         p.text(label.center(), Align2::CENTER_CENTER, format!("{}\n{}", DRUM_NAMES[selected], labels[graph as usize]),
             FontId::proportional(fs(12.0)), muted());
         let pp = p.with_clip_rect(plot);

@@ -8,7 +8,7 @@ enum Action { Open(usize), OpenMain, Send(usize), New, Duplicate(usize), Delete(
 fn row_card(p: &egui::Painter, row: Rect, color: Color32, current: bool, hovered: bool) -> Rect {
     let body = row.shrink2(vec2(0.0, 2.0));
     let strength = if current { 0.34 } else if hovered { 0.25 } else { 0.16 };
-    p.rect_filled(body, rr(7.0), tint(card_fill(), color, strength));
+    p.rect_filled(body, rr(7.0), lane_card(color, strength));
     p.rect_filled(Rect::from_min_size(body.min, vec2(4.0, body.height())), 2.0, color);
     if current { p.rect_stroke(body, rr(7.0), Stroke::new(1.0, p_accent())); }
     body

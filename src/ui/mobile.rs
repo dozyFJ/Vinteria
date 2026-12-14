@@ -186,6 +186,12 @@ fn card_fill() -> Color32 {
     if theme::landscape_ocean() { return theme::PANEL2(); }
     mobile_color(0xFF252139, 0xFF323941, 0xFFFFFFFF, 0xFF29292C, 0xFF242D1D)
 }
+/// A card washed with its lane's colour. The dark theme takes only a little of it: a strong wash over the
+/// blue-grey cards turned orange and green into mud, and the stripe on the left already names the colour.
+fn lane_card(color: Color32, amount: f32) -> Color32 {
+    let amount = if theme::landscape_ocean() && !theme::ocean_light() { amount * 0.55 } else { amount };
+    theme::tint(card_fill(), color, amount)
+}
 fn selected_fill() -> Color32 {
     if theme::landscape_ocean() { return theme::PANEL3(); }
     mobile_color(0xFF463A80, 0xFF5A6878, 0xFFD4C9F7, 0xFF4A4845, 0xFF44592F)
@@ -7929,8 +7935,7 @@ impl VinteriaApp {
                 let track = &self.project.arrangement.tracks[lane];
                 let card = row.shrink2(vec2(3.0, 2.0));
                 if tracks_on_left {
-                    labels.rect_filled(card, rr(7.0), tint(card_fill(), lane_col(lane),
-                        if lane == self.arr.sel_lane { 0.34 } else { 0.16 }));
+                    labels.rect_filled(card, rr(7.0), lane_card(lane_col(lane), if lane == self.arr.sel_lane { 0.34 } else { 0.16 }));
                 } else if lane == self.arr.sel_lane {
                     labels.rect_filled(card, rr(7.0), selected_fill());
                 } else if lane % 2 == 0 {
@@ -10653,7 +10658,7 @@ fn browser_list_row<T: std::any::Any + Send + Sync>(ui: &mut Ui, label: &str, pr
         let body = rect.shrink2(vec2(0.0, 2.0));
         let strength = if response.is_pointer_button_down_on() || preview == Some(true) { 0.34 }
             else if response.hovered() { 0.25 } else { 0.16 };
-        p.rect_filled(body, rr(7.0), tint(card_fill(), color, strength));
+        p.rect_filled(body, rr(7.0), lane_card(color, strength));
         p.rect_filled(Rect::from_min_size(body.min, vec2(4.0, body.height())), 2.0, color);
     } else {
         if response.is_pointer_button_down_on() {
