@@ -1435,6 +1435,10 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
                         }
                     } else if s % 4 == 0 {
                         p.line_segment([pos2(x, rect.bottom() - 7.0), pos2(x, rect.bottom())], Stroke::new(1.0, MID()));
+                        // beats are numbered too while there is room for the text
+                        if st.zoom * 4.0 >= 40.0 && s < steps {
+                            p.text(pos2(x + 4.0, rect.center().y - 1.0), Align2::LEFT_CENTER, format!("{}.{}", s / 16 + 1, s % 16 / 4 + 1), FontId::monospace(9.0), TEXT().gamma_multiply(0.55));
+                        }
                     }
                 }
                 if let Some(c) = st.cursor {
@@ -1543,7 +1547,8 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
                         let x = gx + n.start as f32 * tw;
                         let v = lane_get(n, param);
                         let y = rect.bottom() - 4.0 - (h - 8.0) * v;
-                        let col = if sel_set.contains(&i) { Color32::WHITE } else { track_color(n.track) };
+                        // the chosen one stands out white on the dark ocean and in ink on the light one
+                        let col = if !sel_set.contains(&i) { track_color(n.track) } else if super::theme::ocean_light() { TEXT() } else { Color32::WHITE };
                         p.line_segment([pos2(x, rect.bottom() - 4.0), pos2(x, y)], Stroke::new(2.0, col));
                         p.circle_filled(pos2(x, y), 3.5, col);
                     }
@@ -1668,7 +1673,7 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
                 play_fill(&painter, r, base, (now - n.start) as f32, n.len as f32, ui.input(|i| i.time));
             }
             if active {
-                painter.rect_stroke(r, small(), if selected { Stroke::new(2.0, Color32::WHITE) } else { Stroke::new(1.0, base.linear_multiply(0.7)) });
+                painter.rect_stroke(r, small(), if selected { Stroke::new(2.0, if super::theme::ocean_light() { TEXT() } else { Color32::WHITE }) } else { Stroke::new(1.0, base.linear_multiply(0.7)) });
                 if n.slide {
                     // a slide note: diagonal hatching, and a glide line up from the note it slides away from
                     let hp = painter.with_clip_rect(r);
@@ -1762,6 +1767,8 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
             if st.drag.is_some() {
                 st.drag = None;
             }
+            // the keys were painted before the release was seen: draw once more so they do not stay lit
+            if !st.preview.is_empty() { ui.ctx().request_repaint(); }
             st.stop_preview(shared);
         }
         let track = st.track;
@@ -1782,7 +1789,9 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
             if pos.x >= gx && st.drag.is_none() {
                 // hover row + ghost note + pitch label
                 let hp = snap_p(to_pitch(pos.y));
-                painter.rect_filled(Rect::from_min_size(pos2(rect.left(), row_y(hp)), vec2(full_w, rh)), 0.0, TEAL().linear_multiply(0.10));
+                // quiet: a faint wash over the row and a mark on its key, so the notes stay the brightest things
+                painter.rect_filled(Rect::from_min_size(pos2(gx, row_y(hp)), vec2(full_w - KEYW, rh)), 0.0, TEAL().gamma_multiply(0.09));
+                painter.rect_filled(Rect::from_min_size(pos2(rect.left(), row_y(hp) + 2.0), vec2(4.0, rh - 4.0)), 1.0, TEAL());
                 if hit.is_none() && st.tool == Tool::Draw && !mods.shift {
                     let tick = snap_tick(to_tick(pos.x).max(0), false, &[]).clamp(0, total_ticks as i64 - 1) as u32;
                     let ghost = Rect::from_min_size(pos2(gx + tick as f32 * tw, row_y(hp)), vec2((st.note_len as f32 * tw).max(3.0), rh)).shrink2(vec2(0.0, 1.0));
@@ -1920,8 +1929,13 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
                     Some(Drag::Resize { orig, anchor }) => {
                         let moving: BTreeSet<usize> = orig.iter().map(|(i, _)| *i).collect();
                         let edges = edges_excluding(pat, &moving);
-                        if let Some((_, a)) = orig.iter().find(|(i, _)| *i == anchor) {
-                            let end = snap_tick(to_tick(pos.x), true, &edges).max(a.start as i64 + 1);
+                        // a plain press changes nothing: a length is dragged out only once the pointer has really moved
+                        // (the nearest grid line under a resting pointer can be the start of the note itself)
+                        let moved = ui.input(|i| i.pointer.press_origin()).is_some_and(|origin| origin.distance(pos) > 4.0)
+                            || orig.iter().any(|(i, o)| pat.notes.get(*i).is_some_and(|n| n.len != o.len));
+                        if let Some((_, a)) = orig.iter().find(|(i, _)| *i == anchor).filter(|_| moved) {
+                            // never shorter than one grid step (or than the note already was, if it was shorter)
+                            let end = snap_tick(to_tick(pos.x), true, &edges).max(a.start as i64 + unit.min(a.len as i64).max(1));
                             let delta = end - (a.start + a.len) as i64;
                             for (i, o) in &orig {
                                 if *i < pat.notes.len() {
