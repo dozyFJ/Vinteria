@@ -45,7 +45,7 @@ pub fn greyed(colour: u32) -> u32 {
     (dim(r) << 16) | (dim(g) << 8) | dim(b)
 }
 /// Window title bar of the album workspace: fill, text, edge.
-pub fn title_bar() -> (u32, u32, u32) { if ocean_light() { (greyed(0xF4F7FA), 0x070E13, greyed(0xB4C4D1)) } else { (0x111F2C, 0xF0F7FB, 0x33526A) } }
+pub fn title_bar() -> (u32, u32, u32) { if ocean_light() { (greyed(0xF4F7FA), 0x070E13, greyed(0xB4C4D1)) } else { (0x1F364A, 0xF0F7FB, 0x3E6480) } }
 /// Text and marks on the accent colour.
 pub fn ON_ACCENT() -> Color32 { if ocean_light() { Color32::WHITE } else { INSET() } }
 /// Dark ink for bright fills (clip headers, amber and red buttons) in both looks.

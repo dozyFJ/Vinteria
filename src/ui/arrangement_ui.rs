@@ -2305,7 +2305,7 @@ fn timeline(ui: &mut Ui, project: &mut Project, st: &mut ArrState, shared: &Shar
                     let right = to_x(c.end_tick());
                     let left = to_x(c.start);
                     let px_t = st.bar_w / TICKS_PER_BAR as f32;
-                    let hy = gy + y_of(c.lane) + 3.0 + 15.0;
+                    let hy = gy + y_of(c.lane) + 3.0 + 15.0 + FADE_DROP;
                     let near = |hx: f32| (pos.x - hx).abs() < 7.0 && (pos.y - hy).abs() < 5.0;
                     if near(left + 10.0 + c.fade_in as f32 * px_t) {
                         st.drag = Some(Drag::Fade { idx: i, out: false });
@@ -2501,8 +2501,8 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
                 let hot = selected;
                 let col = if hot { TEAL() } else { Color32::from_white_alpha(170) };
                 for hx in [body.left() + 10.0 + fi.min(body.width() / 2.0), body.right() - 10.0 - fo.min(body.width() / 2.0)] {
-                    p.circle_filled(pos2(hx, body.top()), 3.5, Color32::from_black_alpha(140));
-                    p.circle_stroke(pos2(hx, body.top()), 3.5, Stroke::new(1.2, col));
+                    p.circle_filled(pos2(hx, body.top() + FADE_DROP), 3.5, Color32::from_black_alpha(140));
+                    p.circle_stroke(pos2(hx, body.top() + FADE_DROP), 3.5, Stroke::new(1.2, col));
                 }
             }
             let mut tags = String::new();
@@ -2644,8 +2644,8 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
     if body.width() > 28.0 && (!album || selected) {
         let col = if selected { TEAL() } else { Color32::from_white_alpha(200) };
         for hx in [body.left() + 10.0 + fi.min(body.width() / 2.0), body.right() - 10.0 - fo.min(body.width() / 2.0)] {
-            p.circle_filled(pos2(hx, body.top()), 3.5, Color32::from_black_alpha(160));
-            p.circle_stroke(pos2(hx, body.top()), 3.5, Stroke::new(1.2, col));
+            p.circle_filled(pos2(hx, body.top() + FADE_DROP), 3.5, Color32::from_black_alpha(160));
+            p.circle_stroke(pos2(hx, body.top() + FADE_DROP), 3.5, Stroke::new(1.2, col));
         }
     }
 }
@@ -2734,6 +2734,9 @@ fn album_clip_title(p: &egui::Painter, r: Rect, view_left: f32, project: &Projec
 fn album_clip_fill(col: Color32, muted: bool) -> Color32 { tint(BG(), col, if muted { 0.20 } else { 0.46 }) }
 
 /// Coloured clip title bar: a flat soft fill whose top corners follow the clip's rounding.
+/// How far under a clip's title the fade handles sit.
+const FADE_DROP: f32 = 5.0;
+
 fn clip_header(p: &egui::Painter, r: Rect, col: Color32, muted: bool) {
     let hdr = Rect::from_min_size(r.min, vec2(r.width(), 14.0));
     let top = egui::Rounding { nw: small(), ne: small(), sw: 0.0, se: 0.0 };

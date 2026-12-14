@@ -331,7 +331,7 @@ impl VinteriaApp {
                         }
                         // the project that is still open
                         if self.path.is_some() || !self.project.arrangement.clips.is_empty() {
-                            let label = format!("← {}", self.project.name);
+                            let label = format!("‹ {}", self.project.name);
                             if ui.add(egui::Button::new(label).truncate()).on_hover_text("Вернуться в открытый проект").clicked() {
                                 self.album_stop_preview();
                                 self.m_open_studio(SEC_PLAYLIST);

@@ -67,6 +67,16 @@ pub(super) fn esc_layer(ctx:&egui::Context,id:egui::Id)->bool {
     })
 }
 
+/// A tick box with a visible frame (the plain one melts into a dark panel).
+fn check(ui:&mut Ui,on:&mut bool,label:&str)->egui::Response {
+    ui.scope(|ui| {
+        let widgets=&mut ui.visuals_mut().widgets;
+        for state in [&mut widgets.inactive,&mut widgets.hovered,&mut widgets.active] { state.rounding=egui::Rounding::same(3.0); }
+        widgets.inactive.bg_stroke=Stroke::new(1.2,muted());
+        ui.checkbox(on,label)
+    }).inner
+}
+
 /// Escape with no panel open: it clears the clip selection.
 fn esc_free(ctx:&egui::Context)->bool {
     let pass=ctx.cumulative_pass_nr();
@@ -206,10 +216,12 @@ impl VinteriaApp {
             ui.menu_button(ru("View"), |ui| {
                 let mut width = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("m_playlist_bar_width"))).unwrap_or(64.0);
                 let mut height = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("m_playlist_lane_shown"))).unwrap_or(72.0);
+                ui.spacing_mut().interact_size.y = 18.0;
+                ui.spacing_mut().slider_width = 170.0;
                 ui.label(ru("Timeline zoom"));
-                ui.add(egui::Slider::new(&mut width, 28.0..=1024.0).logarithmic(true));
+                ui.add(egui::Slider::new(&mut width, 28.0..=1024.0).logarithmic(true).fixed_decimals(0));
                 ui.label(ru("Track height"));
-                if ui.add(egui::Slider::new(&mut height, 24.0..=140.0)).changed() {
+                if ui.add(egui::Slider::new(&mut height, 24.0..=140.0).fixed_decimals(0)).changed() {
                     ctx.data_mut(|d| d.insert_temp(egui::Id::new("m_playlist_lane_height"), height));
                 }
                 if ui.button("Дорожки по высоте окна").clicked() {
@@ -495,7 +507,7 @@ impl VinteriaApp {
         ui.horizontal_wrapped(|ui| {
             let lane=self.arr.sel_lane;
             let name=self.project.arrangement.tracks.get(lane).map(|t|t.name.chars().take(24).collect::<String>()).unwrap_or_default();
-            ui.label(RichText::new(format!("Пиано-ролл · {name}")).strong().color(p_accent()));
+            ui.label(RichText::new(format!("Пиано-ролл · {name}")).size(fs(17.0)).strong().color(ink()));
             if let Some(track)=self.project.arrangement.tracks.get_mut(lane) {
                 toggle_button(ui,&mut track.mute,"M").on_hover_text(ru("Mute the track"));
                 toggle_button(ui,&mut track.solo,"S").on_hover_text(ru("Solo the track"));
@@ -615,6 +627,9 @@ impl VinteriaApp {
         if let [index]=selection[..] {
             let clip=self.project.arrangement.clips[index];
             if clip.audio && column_tool(ui,Icon::Settings,"Клип","Audio clip settings",false,true) {
+                self.m_open_playlist_clip(ctx,index);
+            }
+            if !clip.audio && column_tool(ui,Icon::Keys,"Ноты","Открыть ноты клипа",false,true) {
                 self.m_open_playlist_clip(ctx,index);
             }
             let step=self.arr.snap.max(1);
@@ -811,7 +826,7 @@ impl VinteriaApp {
                 ui.separator();
                 let tracks=self.project.arrangement.tracks.len();
                 self.export.pick.resize(tracks,true);
-                ui.checkbox(&mut self.export.only_picked,"Только выбранные дорожки").on_hover_text("Остальные дорожки в файле будут молчать, проект не изменится");
+                check(ui,&mut self.export.only_picked,"Только выбранные дорожки").on_hover_text("Остальные дорожки в файле будут молчать, проект не изменится");
                 let mut nothing=false;
                 if self.export.only_picked {
                     let audio:Vec<bool>=self.project.arrangement.tracks.iter().map(|track|track.kind==crate::arrangement::TrackKind::Audio).collect();
@@ -828,7 +843,7 @@ impl VinteriaApp {
                         ui.horizontal(|ui| {
                             let (mark,_)=ui.allocate_exact_size(vec2(4.0,20.0),Sense::hover());
                             ui.painter().rect_filled(mark,2.0,lane_col(lane));
-                            ui.checkbox(&mut self.export.pick[lane],self.project.arrangement.tracks[lane].name.as_str());
+                            check(ui,&mut self.export.pick[lane],self.project.arrangement.tracks[lane].name.as_str());
                         });
                     }
                     nothing=!self.export.pick.iter().any(|pick|*pick);
@@ -912,9 +927,9 @@ impl VinteriaApp {
                 });
                 ui.separator();
                 panel_title(ui,"Звук");
-                ui.checkbox(&mut self.project.metronome,"Метроном");
+                check(ui,&mut self.project.metronome,"Метроном");
                 let mut sounds=crate::sounds_on();
-                if ui.checkbox(&mut sounds,"Звуки программы").on_hover_text("Заставка, сохранение, экспорт и ошибки. Пока играет проект, они молчат").changed() {
+                if check(ui,&mut sounds,"Звуки программы").on_hover_text("Заставка, сохранение, экспорт и ошибки. Пока играет проект, они молчат").changed() {
                     crate::set_sounds(sounds);
                     if sounds {crate::chime(crate::Chime::Done);}
                 }
@@ -942,7 +957,7 @@ impl VinteriaApp {
                 let half=(wide-8.0)/2.0;
                 let mut reopen=false;
                 let mut sounds=crate::sounds_on();
-                if ui.checkbox(&mut sounds,"Звуки программы").on_hover_text("Заставка, сохранение, экспорт и ошибки. Пока играет проект, они молчат").changed() {
+                if check(ui,&mut sounds,"Звуки программы").on_hover_text("Заставка, сохранение, экспорт и ошибки. Пока играет проект, они молчат").changed() {
                     crate::set_sounds(sounds);
                     if sounds {crate::chime(crate::Chime::Done);}
                 }

@@ -471,9 +471,9 @@ impl VinteriaApp {
         if shown.is_none() {
         let color = lane_col(selected);
         let label = Rect::from_min_max(pos2(view.left() + 3.0, plot.top()), pos2(view.left() + NAMES_W - 3.0, plot.bottom()));
-        p.rect_filled(label, rr(7.0), lane_card(color, 0.16));
-        p.text(label.center(), Align2::CENTER_CENTER, format!("{}\n{}", DRUM_NAMES[selected], labels[graph as usize]),
-            FontId::proportional(fs(12.0)), muted());
+        p.rect_filled(Rect::from_min_size(label.min, vec2(3.0, label.height())), rr(1.5), color);
+        p.text(label.min + vec2(12.0, 8.0), Align2::LEFT_TOP, DRUM_NAMES[selected], FontId::proportional(fs(13.0)), ink());
+        p.text(label.min + vec2(12.0, 28.0), Align2::LEFT_TOP, labels[graph as usize], FontId::proportional(fs(11.0)), muted());
         let pp = p.with_clip_rect(plot);
         pp.rect_filled(plot, 0.0, bar_fill());
         for step in (0..=len).step_by(4) { pp.vline(x_of(step), plot.y_range(), Stroke::new(1.0, grid_line())); }

@@ -637,6 +637,60 @@ pub(super) fn par(text: &str) -> &str {
 
 
 /// Program messages: whole phrases from the table, plus the ones that end in a name, path or reason.
+/// What happened to some clips: "3 clip(s) quantized".
+fn ru_count(text: &str) -> Option<String> {
+    let (count, rest) = text.split_once(' ')?;
+    let count: usize = count.parse().ok()?;
+    if rest == "cut(s)" { return Some(format!("Разрезов: {count}")); }
+    let rest = rest.strip_prefix("clip(s) ")?;
+    let what = match rest {
+        "copied" => "Скопировано клипов",
+        "pasted" => "Вставлено клипов",
+        "pitched" => "Изменён тон клипов",
+        "repeated" | "repeated x2" => "Повторено клипов",
+        "quantized" => "Выровнено клипов",
+        _ => {
+            let shift = rest.strip_suffix(" semitone(s)").or_else(|| rest.strip_suffix(" semitones"))?;
+            return Some(format!("Тон {shift} пт, клипов: {count}"));
+        }
+    };
+    Some(format!("{what}: {count}"))
+}
+
+fn ru_exact(text: &str) -> Option<&'static str> {
+    Some(match text {
+        "Updated: your project was restored with its unsaved changes" => "Обновлено: проект вернулся вместе с несохранённым",
+        "Updated: your project was reopened" => "Обновлено: проект открыт снова",
+        "A new version is ready, but the project could not be kept: save it and restart the program" => "Есть новая версия: сохрани проект и перезапусти программу",
+        "Redo" => "Возвращено",
+        "New project" => "Новый проект",
+        "Retro: nothing played yet - play on the keyboard / MIDI keys, then press RETRO" => "Ретро: ещё ничего не сыграно, поиграй и нажми снова",
+        "Retro: those notes do not fit in a clip" => "Ретро: ноты не помещаются в клип",
+        "Microphone permission is required for voice recording" => "Нужен доступ к микрофону",
+        "Recording audio..." => "Идёт запись…",
+        "Voice recording added to Playlist" => "Запись добавлена в плейлист",
+        "Add clips to the Playlist before rendering." => "Сначала добавь клипы в плейлист",
+        "Select a clip first (click it, Shift+click for more, or drag a box)" => "Сначала выдели клип",
+        "Select a clip first" => "Сначала выдели клип",
+        "No room for a copy" => "Нет места для копии",
+        "No room for a copy on this track." => "На дорожке нет места для копии",
+        "No room to duplicate this clip." => "Нет места, чтобы дублировать клип",
+        "Nothing copied: select clips and press Ctrl+C" => "Нечего вставить: выдели клипы и нажми Ctrl+C",
+        "Cannot paste: the destination track is locked or no longer exists" => "Нельзя вставить: дорожка закрыта или удалена",
+        "No room there: paste on a free part of the grid" => "Там занято: вставь на свободное место",
+        "This track has no clips" => "На дорожке нет клипов",
+        "The copied clips are of the other track type" => "Клипы скопированы с дорожки другого типа",
+        "Rotate: no room" => "Сдвиг по кругу: нет места",
+        "Select an audio track again." => "Выбери аудио-дорожку ещё раз",
+        "No available track for this item." => "Нет подходящей дорожки",
+        "There is no room for a MIDI clip at this position." => "Здесь нет места для MIDI-клипа",
+        "Instrument set" => "Инструмент поставлен",
+        "Instrument set on the selected track" => "Инструмент поставлен на дорожку",
+        "Select a MIDI track in the Playlist first" => "Сначала выбери MIDI-дорожку",
+        _ => return None,
+    })
+}
+
 pub(super) fn ru_message(text: &str) -> String {
     const STARTS: &[(&str, &str)] = &[
         ("Saved to the hub: ", "Сохранено: "),
@@ -653,9 +707,16 @@ pub(super) fn ru_message(text: &str) -> String {
         ("Rendered to ", "Сведено в "),
         ("Audio recording failed: ", "Не удалось записать: "),
         ("Could not save the recording: ", "Запись не сохранена: "),
+        ("Restart failed: ", "Не удалось перезапустить: "),
+        ("Recorded ", "Записано "),
+        ("Could not start render: ", "Не удалось начать сведение: "),
+        ("Template: ", "Шаблон: "),
+        ("Pasted ", "Вставлено: "),
     ];
     let whole = ru(text);
     if whole != text || !theme::landscape_ocean() { return whole.to_owned(); }
+    if let Some(known) = ru_exact(text) { return known.to_owned(); }
+    if let Some(counted) = ru_count(text) { return counted; }
     STARTS.iter().find_map(|(from, to)| text.strip_prefix(from).map(|rest| format!("{to}{rest}")))
         .unwrap_or_else(|| text.to_owned())
 }

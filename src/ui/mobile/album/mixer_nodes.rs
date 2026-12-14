@@ -89,7 +89,7 @@ impl VinteriaApp {
             while x < area.right() { painter.rect_filled(Rect::from_center_size(pos2(x, y), vec2(1.6, 1.6)), 0.0, surface_edge()); x += 24.0; }
             y += 24.0;
         }
-        let column = |n: f32| area.left() + 8.0 + n * ((width - NODE_W - 16.0) / 2.0).min(440.0);
+        let column = |n: f32| area.left() + 8.0 + n * ((width - NODE_W - 16.0) / 2.0).min(760.0);
         let track_rect = |lane: usize| Rect::from_min_size(pos2(column(0.0), area.top() + lane as f32 * (TRACK_H + GAP)), vec2(NODE_W, TRACK_H));
         let ease = |salt: (&str, usize), value: f32| ui.ctx().animate_value_with_time(egui::Id::new(salt), value, 0.16);
         let mut bus_rects = Vec::new();

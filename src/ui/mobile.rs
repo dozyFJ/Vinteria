@@ -2489,9 +2489,11 @@ impl VinteriaApp {
                         ui.set_width(content_width);
                         ui.set_min_height((screen.height() - 22.0).max(1.0));
                         ui.horizontal(|ui| {
-                            ui.add_sized([(content_width - 52.0).max(1.0), TOUCH],
-                                egui::Label::new(RichText::new(if self.project.name == "Untitled" { "Без названия" } else { &self.project.name })
-                                    .size(fs(19.0)).strong()).truncate());
+                            ui.allocate_ui_with_layout(vec2((content_width - 52.0).max(1.0), TOUCH), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.set_min_width((content_width - 52.0).max(1.0));
+                                ui.add(egui::Label::new(RichText::new(if self.project.name == "Untitled" { "Без названия" } else { &self.project.name })
+                                    .size(fs(17.0)).strong()).truncate());
+                            });
                             close |= p_button(ui, "×", false, vec2(TOUCH, TOUCH)).clicked();
                         });
                         ui.separator();
