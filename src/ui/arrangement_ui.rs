@@ -469,12 +469,20 @@ pub fn repeat_clips(project: &mut Project, ids: &[usize], times: u32) -> usize {
     done
 }
 
+/// Drum hits keep their own tuning: a clip that holds only drum steps (or plays the drum instrument) has no pitch to move.
+pub fn has_tone(project: &Project, c: &Clip) -> bool {
+    if c.audio { return true; }
+    if project.arrangement.tracks.get(c.lane).is_some_and(|t| t.instrument == Some(crate::piano_roll::Track::Drums)) { return false; }
+    project.patterns.get(c.pattern).is_none_or(|p| !p.notes.is_empty() || !p.drums.iter().flatten().any(|s| s.on))
+}
+
 /// Change the pitch of the clips in `ids` by `d` semitones (audio clips resample, MIDI clips transpose), limited to +-24.
 /// `d == 0`... is not a move: use `reset_pitch`. Returns how many clips changed.
 pub fn transpose_clips(project: &mut Project, ids: &[usize], d: i32) -> usize {
     let mut n = 0;
     for &i in ids {
         if let Some(c) = project.arrangement.clips.get(i) {
+            if !has_tone(project, c) { continue; }
             let np = (c.pitch as i32 + d).clamp(-24, 24) as i8;
             if np != c.pitch {
                 project.set_clip_pitch(i, np);
@@ -2612,6 +2620,9 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
             }
         }
     }
+    if c.pitch != 0 {
+        p.with_clip_rect(r).text(r.right_top() + vec2(-4.0, 1.0), Align2::RIGHT_TOP, format!("{:+}st", c.pitch), FontId::proportional(9.5), if album && !muted { DARK_INK() } else if album { TEXT() } else { Color32::WHITE });
+    }
     let pxt = bar_w / TICKS_PER_BAR as f32;
     let (fi, fo) = (c.fade_in as f32 * pxt, c.fade_out as f32 * pxt);
     let body = Rect::from_min_max(pos2(r.left(), r.top() + 15.0), pos2(r.right(), r.bottom()));
@@ -2694,7 +2705,7 @@ fn album_clip_title(p: &egui::Painter, r: Rect, view_left: f32, project: &Projec
     // while scrolled, the name stays in the visible part
     let left = (r.left() + 5.0).max(view_left + 5.0);
     // the clip's own marks (REV, pitch, MUTE) keep the right end
-    let marks = if !c.audio { 0.0 } else {
+    let marks = if !c.audio { if c.pitch != 0 { 28.0 } else { 0.0 } } else {
         (if c.reverse { 24.0 } else { 0.0 }) + (if c.pitch != 0 { 28.0 } else { 0.0 }) + (if c.mute { 30.0 } else { 0.0 })
     };
     let room = r.right() - 4.0 - marks - left;

@@ -655,6 +655,17 @@ impl VinteriaApp {
             }
             return;
         }
+        if free && selection.iter().any(|&index|arrangement_ui::has_tone(&self.project,&self.project.arrangement.clips[index])) {
+            for (symbol,caption,hint,d) in [
+                (Icon::PitchDown,"Тон −","На полтона ниже · Shift+↓ (октава Ctrl+↓)",-1),
+                (Icon::PitchUp,"Тон +","На полтона выше · Shift+↑ (октава Ctrl+↑)",1),
+            ] {
+                if column_tool(ui,symbol,caption,hint,false,true) {
+                    self.m_playlist_undo_step();
+                    arrangement_ui::transpose_clips(&mut self.project,&selection,d);
+                }
+            }
+        }
         if column_tool(ui,Icon::CloneClips,"Дубль","Clone clips",false,free) {
             self.m_playlist_undo_step();
             self.arr.msg.clear();
@@ -838,7 +849,7 @@ impl VinteriaApp {
                 ("Ctrl+O","открыть"),("Ctrl+N","новый проект"),("Ctrl+E","экспорт WAV"),("Ctrl+Z","отменить"),("Ctrl+Y","вернуть"),("F10","звук и MIDI")]),
             ("Плейлист",&[("1  2  3","рисовать, резать, рука"),("Ctrl+A","выделить все клипы"),("Ctrl+C  X  V","копировать, вырезать, вставить"),
                 ("Ctrl+D","дублировать"),("Ctrl+R","повторить ещё раз"),("Ctrl+K","разрезать у курсора"),("Alt+2 3 4 6 8","разрезать на равные части"),
-                ("Ctrl+Q","выровнять по сетке"),("Ctrl+M","выключить клип"),("← →","сдвинуть по сетке"),("Shift+↑ ↓","выше / ниже на полтон"),("Delete","удалить")]),
+                ("Ctrl+Q","выровнять по сетке"),("Ctrl+M","выключить клип"),("← →","сдвинуть по сетке"),("Shift+↑ ↓","тон клипа на полтона"),("Ctrl+↑ ↓","тон клипа на октаву"),("Delete","удалить")]),
             ("Дорожки",&[("Ctrl+T","новая MIDI"),("Ctrl+Shift+T","новая аудио"),("Ctrl+Shift+M","новый MIDI-клип")]),
             ("Игра с клавиатуры",&[("Z S X D C V","нижняя октава"),("Q 2 W 3 E R","верхняя октава"),("-  =","октава ниже / выше")]),
         ];

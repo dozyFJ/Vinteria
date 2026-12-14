@@ -1492,12 +1492,13 @@ impl VinteriaApp {
                         Key::M if modifiers.shift => arrangement_ui::new_midi_clip(&mut self.project, &mut self.arr),
                         Key::K if modifiers.shift => self.retro_capture(),
                         Key::D if arr_keys => arrangement_ui::duplicate_selection(&mut self.project, &mut self.arr),
-                        // Ctrl+Shift+Up / Down: the selected clips a whole octave up / down
-                        Key::ArrowUp | Key::ArrowDown if arr_keys && modifiers.shift => {
+                        // Ctrl+Up / Down (FL's piano roll): the selected clips a whole octave up / down
+                        Key::ArrowUp | Key::ArrowDown if arr_keys => {
                             let ids = self.arr.selection();
                             let d = if key == Key::ArrowUp { 12 } else { -12 };
                             let n = arrangement_ui::transpose_clips(&mut self.project, &ids, d);
                             self.status = format!("{n} clip(s) {d:+} semitones");
+                            self.arr.msg = if n > 0 { format!("Тон {d:+}") } else { String::new() };
                         }
                         // Ctrl+K: cut the selected clips at the playhead (all clips under it when none is selected)
                         // Ctrl+M: mute / unmute the selected clips (FL's clip mute)

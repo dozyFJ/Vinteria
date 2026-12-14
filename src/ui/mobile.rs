@@ -299,6 +299,8 @@ enum Icon {
     CloneClips,
     Automation,
     Minus,
+    PitchUp,
+    PitchDown,
     Trash,
 }
 
@@ -327,6 +329,12 @@ fn icon(p: &Painter, kind: Icon, c: Pos2, col: Color32) {
             ], s));
             p.line_segment([c + vec2(0.0, 6.0), c + vec2(0.0, 10.0)], s);
             p.line_segment([c + vec2(-4.0, 10.0), c + vec2(4.0, 10.0)], s);
+        }
+        Icon::PitchUp | Icon::PitchDown => {
+            let up = if matches!(kind, Icon::PitchUp) { -1.0 } else { 1.0 };
+            for (from, to) in [(vec2(0.0, -6.0), vec2(0.0, 6.0)), (vec2(0.0, 6.0), vec2(-4.5, 1.5)), (vec2(0.0, 6.0), vec2(4.5, 1.5))] {
+                p.line_segment([c + vec2(from.x, from.y * up), c + vec2(to.x, to.y * up)], Stroke::new(1.7, col));
+            }
         }
         Icon::Minus => {
             p.line_segment([c - vec2(8.0, 0.0), c + vec2(8.0, 0.0)], s);
