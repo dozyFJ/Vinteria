@@ -31,9 +31,21 @@ pub fn set_ocean_light(on: bool) {
     save_prefs();
 }
 /// A colour of the album workspace: (dark, light) ocean.
-fn ocean(dark: u32, light: u32) -> Color32 { rgb(if ocean_light() { light } else { dark }) }
+fn ocean(dark: u32, light: u32) -> Color32 { rgb(if ocean_light() { greyed(light) } else { dark }) }
+/// The light look is grey, not white: a nearly white window glares. Pale surfaces and edges are turned
+/// down and lose part of their blue; inks and strong colours stay as they are.
+pub fn greyed(colour: u32) -> u32 {
+    let part = |shift: u32| ((colour >> shift) & 0xFF) as f32;
+    let (r, g, b) = (part(16), part(8), part(0));
+    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    if luma < 170.0 {
+        return colour;
+    }
+    let dim = |c: f32| ((c * 0.55 + luma * 0.45) * 0.84).round() as u32;
+    (dim(r) << 16) | (dim(g) << 8) | dim(b)
+}
 /// Window title bar of the album workspace: fill, text, edge.
-pub fn title_bar() -> (u32, u32, u32) { if ocean_light() { (0xF4F7FA, 0x070E13, 0xB4C4D1) } else { (0x111F2C, 0xF0F7FB, 0x33526A) } }
+pub fn title_bar() -> (u32, u32, u32) { if ocean_light() { (greyed(0xF4F7FA), 0x070E13, greyed(0xB4C4D1)) } else { (0x111F2C, 0xF0F7FB, 0x33526A) } }
 /// Text and marks on the accent colour.
 pub fn ON_ACCENT() -> Color32 { if ocean_light() { Color32::WHITE } else { INSET() } }
 /// Dark ink for bright fills (clip headers, amber and red buttons) in both looks.

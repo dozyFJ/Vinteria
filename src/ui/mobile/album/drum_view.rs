@@ -229,7 +229,7 @@ impl VinteriaApp {
                     if st.is_smart() { gp.circle_filled(key.center_bottom() - vec2(0.0, 9.0), 2.5, Color32::WHITE); }
                 } else {
                     let shade = match (odd_beat, light) { (false, false) => 0.32, (true, false) => 0.20, (false, true) => 0.42, (true, true) => 0.16 };
-                    let base = if light { Color32::WHITE } else { p_bg() };
+                    let base = if light { card_fill() } else { p_bg() };
                     let neutral = if odd_beat { muted() } else { color };
                     gp.rect_filled(key, round, tint(base, neutral, shade));
                     gp.rect_stroke(key, round, Stroke::new(1.0, neutral.gamma_multiply(if light { 0.60 } else { 0.45 })));
