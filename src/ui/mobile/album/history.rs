@@ -73,7 +73,7 @@ impl VinteriaApp {
     pub(in crate::ui::mobile) fn album_history_block(&mut self, ui: &mut Ui) {
         // a click on the title folds the history away and leaves the room to the browser
         let fold_id = egui::Id::new("album_history_folded");
-        let folded = ui.data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(false);
+        let folded = ui.data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(true);
         let height = if folded { 34.0 } else { (ui.ctx().screen_rect().height() * 0.2).clamp(120.0, 220.0) };
         let mut jump = None;
         egui::TopBottomPanel::bottom("album_history").exact_height(height).resizable(false)

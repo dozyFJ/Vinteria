@@ -21,15 +21,15 @@ impl VinteriaApp {
         let mut folded = ctx.data(|d| d.get_temp::<bool>(folded_id)).unwrap_or(false);
         let mut renaming = ctx.data(|d| d.get_temp::<usize>(rename_id));
         let mut action = None;
-        // until it is chosen by hand, a narrow window starts with the sidebar folded so the top bar keeps its tools
+        // hidden at every start: it opens with the arrow at the edge
         let hidden_id = egui::Id::new("album_patterns_hidden");
-        let hidden = ctx.data(|d| d.get_temp::<bool>(hidden_id)).unwrap_or(ctx.screen_rect().width() < 1400.0);
+        let hidden = ctx.data(|d| d.get_temp::<bool>(hidden_id)).unwrap_or(true);
         if hidden {
             egui::SidePanel::right("album_patterns_strip").exact_width(34.0).resizable(false)
                 .frame(Frame::none().fill(bar_fill()).inner_margin(Margin::symmetric(3.0, 10.0))).show(ctx, |ui| {
                     mobile_visuals(ui);
                     if ui.add(egui::Button::new(RichText::new("‹").size(fs(18.0))).min_size(vec2(28.0, 30.0)))
-                        .on_hover_text("Показать паттерны").clicked() {
+                        .on_hover_text("Показать паттерны и микшер").clicked() {
                         ctx.data_mut(|d| d.insert_temp(hidden_id, false));
                     }
                 });

@@ -149,11 +149,11 @@ impl VinteriaApp {
                     gp.hline(key.shrink2(vec2(4.0, 0.0)).x_range(), key.bottom() - 3.0, Stroke::new(2.0, Color32::from_black_alpha(70)));
                     if st.is_smart() { gp.circle_filled(key.center_bottom() - vec2(0.0, 9.0), 2.5, Color32::WHITE); }
                 } else {
-                    let shade = match (odd_beat, light) { (false, false) => 0.20, (true, false) => 0.09, (false, true) => 0.26, (true, true) => 0.13 };
+                    let shade = match (odd_beat, light) { (false, false) => 0.20, (true, false) => 0.09, (false, true) => 0.42, (true, true) => 0.16 };
                     let base = if light { Color32::WHITE } else { p_bg() };
                     let neutral = if odd_beat { muted() } else { color };
                     gp.rect_filled(key, rr(5.0), tint(base, neutral, shade));
-                    gp.rect_stroke(key, rr(5.0), Stroke::new(1.0, neutral.gamma_multiply(0.30)));
+                    gp.rect_stroke(key, rr(5.0), Stroke::new(1.0, neutral.gamma_multiply(if light { 0.60 } else { 0.30 })));
                 }
                 if hovered { gp.rect_stroke(key, rr(5.0), Stroke::new(1.6, ink())); }
             }

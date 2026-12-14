@@ -609,8 +609,9 @@ fn level_row(ui: &mut Ui, label: &str, value: &mut f32, max: f32) {
     if super::theme::landscape_ocean() {
         ui.label(RichText::new(ru(label)).color(DIM()));
         ui.horizontal(|ui| {
-            ui.spacing_mut().slider_width = (ui.available_width() - VALUE_W - ui.spacing().item_spacing.x).max(44.0);
-            ui.add(egui::Slider::new(value, 0.0..=max).show_value(false));
+            // the same slider as on the track cards and in the mixer
+            let width = (ui.available_width() - VALUE_W - ui.spacing().item_spacing.x).max(44.0);
+            super::mobile::rail_slider(ui, value, 0.0, max, egui::vec2(width, ui.spacing().interact_size.y), TEAL(), false);
             ui.add_sized([VALUE_W, ui.spacing().interact_size.y], egui::DragValue::new(value).range(0.0..=max).speed(0.01)
                 .custom_formatter(|value, _| format!("{:+.1} dB", super::widgets::db(value as f32)))
                 .custom_parser(|text| text.trim_end_matches(" dB").parse::<f64>().ok().map(|db| 10.0_f64.powf(db / 20.0))));

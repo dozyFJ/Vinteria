@@ -333,6 +333,7 @@ impl VinteriaApp {
                 if undo {self.undo();}
                 if redo {self.redo();}
                 if undo || redo {self.arr.sel_clip=None;self.arr.sel.clear();self.arr.msg.clear();}
+                ctx.data_mut(|d|d.insert_temp(egui::Id::new("album_compact_tools"),line.width()<1280.0));
                 self.album_editor_tools(&mut right,ctx,ctx.data(|d|d.get_temp::<f32>(tools_id)).unwrap_or(0.0));
                 if menu.clicked() || toolbar_requested(ctx,"Project actions") {
                     ctx.data_mut(|d|d.insert_temp(egui::Id::new("m_studio_project_drawer"),true));
@@ -340,7 +341,6 @@ impl VinteriaApp {
                 let end=right.min_rect().left()-right.spacing().item_spacing.x;
 
                 let middle=Rect::from_min_max(pos2(start,line.top()),pos2(end.max(start+40.0),line.bottom()));
-                ctx.data_mut(|d|d.insert_temp(egui::Id::new("album_compact_tools"),line.width()<1280.0));
                 let mut area=ui.new_child(egui::UiBuilder::new().id_salt("album_header_tools").max_rect(middle));
                 let mut scroll=egui::ScrollArea::horizontal().id_salt("album_header_scroll").auto_shrink([false,true])
                     .max_height(34.0).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
@@ -368,7 +368,9 @@ impl VinteriaApp {
     fn album_editor_tools(&mut self,right:&mut Ui,ctx:&egui::Context,tools:f32) {
         let width=|label:&str|right.painter().layout_no_wrap(label.to_owned(),egui::TextStyle::Button.resolve(right.style()),ink()).size().x+40.0;
         let needed=["Барабаны","Микшер","Громкость"].map(width).iter().sum::<f32>()+right.spacing().item_spacing.x*4.0;
-        let wide=right.available_width()-needed>=tools;
+        // one look for the whole bar: icons on the left mean icons on the right
+        let compact=ctx.data(|d|d.get_temp::<bool>(egui::Id::new("album_compact_tools"))).unwrap_or(false);
+        let wide=!compact && right.available_width()-needed>=tools;
         let automation=self.m_sec==SEC_PLAYLIST && self.arr.auto_edit;
         if header_tool(right,Icon::Automation,"Громкость","Draw volume automation",automation,wide)
             || toolbar_requested(ctx,"Draw volume automation") {self.m_toggle_automation(ctx);}
@@ -438,6 +440,7 @@ impl VinteriaApp {
                 });
             });
         ctx.data_mut(|d|d.insert_temp(id,notice));
+        ctx.data_mut(|d|d.insert_temp(egui::Id::new("album_work_bottom"),line.response.rect.top()));
         self.album_clip_bar(ctx,line.response.rect.top());
     }
 
@@ -1126,7 +1129,8 @@ impl VinteriaApp {
         let screen=ctx.screen_rect();
         // the same width as the Piano Roll, on the other side
         let width=(screen.width()*0.72).clamp(600.0,1200.0).min(screen.width());
-        let size=vec2(width,screen.height());
+        let floor=ctx.data(|d|d.get_temp::<f32>(egui::Id::new("album_work_bottom"))).unwrap_or(screen.bottom());
+        let size=vec2(width,floor-screen.top());
         let mut close=open && esc_layer(ctx,id);
         let mut selected=ctx.data(|d|d.get_temp::<usize>(egui::Id::new(MIX_CHANNEL))).unwrap_or(crate::mixer::NUM_STRIPS);
         self.project.insert_fx.resize_with(NUM_INSERTS,Vec::new);
@@ -1202,7 +1206,7 @@ impl VinteriaApp {
                 if ui.add_sized([width-14.0,26.0],egui::Button::new(RichText::new(name).size(fs(11.0)).color(if master{on_accent()}else{ink()})).fill(if master{p_accent()}else{lane_col(index).gamma_multiply(0.6)})).clicked(){tapped=true;}
                 let color=if master{p_accent()}else{lane_col(index)};
                 if !master {rail_slider(ui,&mut self.project.channels[index].pan,-1.0,1.0,vec2(width-14.0,22.0),color,true).on_hover_text(ru("Pan"));}
-                else {ui.label(ru("Output"));}
+                else {ui.add_sized([width-14.0,22.0],egui::Label::new(RichText::new(ru("Output")).size(fs(11.0)).color(muted())));}
                 let peak=self.shared.peak(index);
                 ui.horizontal(|ui| {
                     let value=if master{&mut self.project.master_volume}else{&mut self.project.channels[index].volume};
@@ -1293,7 +1297,7 @@ fn toggle(ui:&mut Ui,label:&str,on:bool,color:Color32)->Response {
 
 /// The slider of the workspace: a filled rail with a round knob; upright when it is taller than wide.
 /// `middle`: the fill starts at the middle, for pan.
-fn rail_slider(ui:&mut Ui,value:&mut f32,min:f32,max:f32,size:egui::Vec2,color:Color32,middle:bool)->Response {
+pub(in crate::ui) fn rail_slider(ui:&mut Ui,value:&mut f32,min:f32,max:f32,size:egui::Vec2,color:Color32,middle:bool)->Response {
     let (area,mut hit)=ui.allocate_exact_size(size,Sense::click_and_drag());
     let upright=size.y>size.x;
     let rail=if upright {Rect::from_center_size(area.center(),vec2(6.0,area.height()-12.0))}

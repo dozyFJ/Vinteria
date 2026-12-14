@@ -5,6 +5,7 @@ use crate::mixer::{NUM_CH, NUM_INSERTS};
 use crate::sequencer::{DRUM_NAMES, NUM_DRUMS, TICKS_PER_STEP};
 use egui::{Align2, FontId, Frame, Margin, Painter, Pos2, Rect, Response, RichText, Sense, Shape, Ui};
 mod album;
+pub(in crate::ui) use album::rail_slider;
 
 const TOUCH: f32 = 44.0;
 const GRID_VALUES: [(u32, &str); 6] = [
@@ -2459,7 +2460,8 @@ impl VinteriaApp {
                         ui.set_min_height((screen.height() - 22.0).max(1.0));
                         ui.horizontal(|ui| {
                             ui.add_sized([(content_width - 52.0).max(1.0), TOUCH],
-                                egui::Label::new(RichText::new(&self.project.name).size(fs(19.0)).strong()).truncate());
+                                egui::Label::new(RichText::new(if self.project.name == "Untitled" { "Без названия" } else { &self.project.name })
+                                    .size(fs(19.0)).strong()).truncate());
                             close |= p_button(ui, "×", false, vec2(TOUCH, TOUCH)).clicked();
                         });
                         ui.separator();
@@ -6265,7 +6267,7 @@ impl VinteriaApp {
                 ui.add_space(6.0);
                 // a click on the title hides the folders and leaves the room to the sounds
                 let fold_id = egui::Id::new("album_folders_folded");
-                let folded = ui.data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(false);
+                let folded = ui.data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(true);
                 let (title, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
                 let chosen = match place.as_str() { "" => "все", "/" => "без папки", pack => pack };
                 let label = if folded { format!("Папки · {chosen}") } else { "Папки".to_owned() };
