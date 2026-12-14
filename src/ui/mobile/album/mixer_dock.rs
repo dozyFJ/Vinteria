@@ -6,9 +6,9 @@ use crate::piano_roll::Track;
 
 /// The card that is open: the master, or a track by lane.
 #[derive(Clone, Copy, PartialEq)]
-enum Card { Master, Lane(usize) }
+pub(super) enum Card { Master, Lane(usize) }
 
-enum SlotAction { Add(FxKind), Remove(usize, usize), Toggle(usize, usize), Edit(usize, usize) }
+pub(super) enum SlotAction { Add(FxKind), Remove(usize, usize), Toggle(usize, usize), Edit(usize, usize) }
 
 impl VinteriaApp {
     /// The instrument channel a track sounds on when it has no insert of its own.
@@ -23,7 +23,7 @@ impl VinteriaApp {
     }
 
     /// The insert a track is heard through: its own, or the one its instrument channel is sent to.
-    fn track_insert(&self, lane: usize) -> Option<usize> {
+    pub(super) fn track_insert(&self, lane: usize) -> Option<usize> {
         self.project.arrangement.tracks[lane].output
             .or_else(|| self.track_channel(lane).and_then(|ch| self.project.channels[ch].output))
             .filter(|&insert| insert < NUM_INSERTS)
@@ -158,7 +158,7 @@ impl VinteriaApp {
         if let Some(action) = action { self.album_mixer_dock_action(ui.ctx(), card, insert, action); }
     }
 
-    fn album_mixer_dock_action(&mut self, ctx: &egui::Context, card: Card, insert: Option<usize>, action: SlotAction) {
+    pub(super) fn album_mixer_dock_action(&mut self, ctx: &egui::Context, card: Card, insert: Option<usize>, action: SlotAction) {
         fn chain_of(project: &mut crate::project::Project, insert: usize) -> Option<&mut Vec<FxSlot>> {
             if insert == NUM_INSERTS { Some(&mut project.master_chain) } else { project.insert_fx.get_mut(insert) }
         }

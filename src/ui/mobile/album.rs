@@ -7,6 +7,7 @@ mod drum_view;
 mod drum_roll;
 pub(super) mod lanes;
 mod mixer_dock;
+mod mixer_nodes;
 mod patterns;
 mod piano_widgets;
 
@@ -124,7 +125,7 @@ impl VinteriaApp {
             self.m_sec = section;
         });
         self.album_one_left_panel(ctx);
-        self.album_mixer_sheet(ctx);
+        self.album_node_sheet(ctx);
         if self.m_sec == SEC_PIANO {
             let anim=egui::Id::new("album_main_piano_animation");
             if self.m_piano_drawer(ctx, self.project.current_pattern, anim, egui::Id::new("album_main_piano_full")) {
@@ -468,7 +469,7 @@ impl VinteriaApp {
         let chain=if bus==NUM_INSERTS{&mut self.project.master_chain}else if let Some(chain)=self.project.insert_fx.get_mut(bus){chain}else{return;};
         let Some(slot)=chain.get_mut(index).filter(|s|!s.empty)else{ctx.data_mut(|d|d.remove::<(usize,usize)>(id));return;};
         let mut open=!esc_layer(ctx,id);
-        egui::Window::new(slot.kind.name()).id(id).open(&mut open).movable(true).resizable(true).default_size(vec2(640.0,430.0)).collapsible(false).show(ctx,|ui| {
+        egui::Window::new(slot.kind.name()).id(id).order(egui::Order::Foreground).open(&mut open).movable(true).resizable(true).default_size(vec2(640.0,430.0)).collapsible(false).show(ctx,|ui| {
             ui.set_opacity(album_popup_progress(ctx, id.with("entrance")));
             mobile_visuals(ui);plugin_ui::plugin_grid(ui,slot);
         });
@@ -1207,6 +1208,7 @@ impl VinteriaApp {
 
     /// The mixer, laid out the classic way: a panel along the bottom over the whole window, the channels in a row
     /// from the left and the effect slots of the chosen one in a column on the right.
+    #[allow(dead_code)] // the strip mixer, replaced by the node graph (mixer_nodes.rs)
     fn album_mixer_sheet(&mut self,ctx:&egui::Context) {
         let id=egui::Id::new(MIXER_SHEET);
         let open=ctx.data(|d|d.get_temp::<bool>(id)).unwrap_or(false);
