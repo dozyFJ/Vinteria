@@ -103,6 +103,26 @@ fn ago(time: std::time::SystemTime) -> String {
     }
 }
 
+/// The section of the gallery a project belongs to, by the day it was saved. `today` is the moment the day began.
+fn day_section(time: std::time::SystemTime, today: std::time::SystemTime) -> &'static str {
+    let back = |days: u64| today - std::time::Duration::from_secs(days * 86_400);
+    if time >= today { "Сегодня" }
+    else if time >= back(1) { "Вчера" }
+    else if time >= back(6) { "На этой неделе" }
+    else if time >= back(29) { "В этом месяце" }
+    else { "Раньше" }
+}
+
+/// The line over one section of the gallery: its name, how many projects, a hairline to the edge.
+fn day_header(ui: &mut Ui, width: f32, title: &str, count: usize) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(Rect::from_min_size(rect.left_center() - vec2(0.0, 8.0), vec2(3.0, 16.0)), 1.0, p_accent());
+    let name = p.text(rect.left_center() + vec2(11.0, 0.0), Align2::LEFT_CENTER, title, FontId::proportional(fs(15.0)), ink());
+    let number = p.text(pos2(name.right() + 8.0, rect.center().y), Align2::LEFT_CENTER, count.to_string(), FontId::proportional(fs(12.0)), muted());
+    p.hline(number.right() + 12.0..=rect.right(), rect.center().y, Stroke::new(1.0, surface_edge()));
+}
+
 // ── pinned and liked projects, albums ──
 
 /// Projects the user pinned or liked and the albums, kept beside the list of recent projects.
@@ -415,13 +435,23 @@ impl VinteriaApp {
             let columns = ((full + GAP) / (250.0 + GAP)).floor().max(1.0) as usize;
             let width = ((full - GAP * (columns - 1) as f32) / columns as f32).floor();
             let height = (width * 0.80).round();
-            // bento: the newest project is big, two more are wide
-            let spans: Vec<(usize, usize)> = (0..cards.len()).map(|index| match index {
-                0 if projects && columns >= 3 => (2, 2),
-                1 | 7 if projects && columns >= 4 => (2, 1),
-                _ => (1, 1),
-            }).collect();
-            let (places, rows) = bento(&spans, columns);
+            // the recent ones are cut into sections by day; elsewhere the cards are one block
+            let mut sections: Vec<(Option<&str>, Vec<&Card>)> = Vec::new();
+            if projects && tab == 0 && wanted.is_empty() {
+                let now = std::time::SystemTime::now();
+                let today = now - std::time::Duration::from_secs(theme::since_midnight());
+                let mut newest: Vec<&Card> = cards.iter().collect();
+                newest.sort_by_key(|card| std::cmp::Reverse(card.time));
+                for card in newest {
+                    let title = Some(day_section(card.time.unwrap_or(now), today));
+                    match sections.last_mut() {
+                        Some(section) if section.0 == title => section.1.push(card),
+                        _ => sections.push((title, vec![card])),
+                    }
+                }
+            } else {
+                sections.push((None, cards.iter().collect()));
+            }
             egui::ScrollArea::vertical().id_salt(("album_home_grid", self.m_sec, tab)).auto_shrink([false, false]).show(ui, |ui| {
                 let mut show = |ui: &mut Ui, rect: Rect, card| {
                     if !ui.is_rect_visible(rect) { return; }
@@ -455,9 +485,23 @@ impl VinteriaApp {
                     ui.add_space(26.0);
                     ui.vertical_centered(|ui| ui.label(RichText::new(nothing).size(fs(16.0)).color(muted())));
                 }
-                let (area, _) = ui.allocate_exact_size(vec2(full, rows as f32 * (height + GAP)), Sense::hover());
-                for ((card, &place), &span) in cards.iter().zip(&places).zip(&spans) {
-                    show(ui, cell(area, place, span), card);
+                for (section, (title, cards)) in sections.iter().enumerate() {
+                    if let Some(title) = title {
+                        day_header(ui, full, title, cards.len());
+                        ui.add_space(GAP - ui.spacing().item_spacing.y);
+                    }
+                    // bento: in the first section the newest project is big, two more are wide
+                    let lead = section == 0;
+                    let spans: Vec<(usize, usize)> = (0..cards.len()).map(|index| match index {
+                        0 if lead && projects && columns >= 3 => (2, 2),
+                        1 | 7 if lead && projects && columns >= 4 => (2, 1),
+                        _ => (1, 1),
+                    }).collect();
+                    let (places, rows) = bento(&spans, columns);
+                    let (area, _) = ui.allocate_exact_size(vec2(full, rows as f32 * (height + GAP)), Sense::hover());
+                    for ((&card, &place), &span) in cards.iter().zip(&places).zip(&spans) {
+                        show(ui, cell(area, place, span), card);
+                    }
                 }
             });
         });

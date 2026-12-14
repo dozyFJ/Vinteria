@@ -141,8 +141,8 @@ pub fn load_prefs() {
     }
 }
 
-/// Local hour of the day (0..23).
-pub fn local_hour() -> u32 {
+/// Seconds passed since the local midnight; off Windows the UTC one.
+pub fn since_midnight() -> u64 {
     #[cfg(windows)]
     {
         #[repr(C)]
@@ -161,8 +161,16 @@ pub fn local_hour() -> u32 {
         }
         let mut st = St { y: 0, mo: 0, dow: 0, d: 0, h: 12, mi: 0, s: 0, ms: 0 };
         unsafe { GetLocalTime(&mut st) };
-        return st.h as u32 % 24;
+        return u64::from(st.h % 24) * 3600 + u64::from(st.mi) * 60 + u64::from(st.s);
     }
+    #[allow(unreachable_code)]
+    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |passed| passed.as_secs() % 86_400)
+}
+
+/// Local hour of the day (0..23).
+pub fn local_hour() -> u32 {
+    #[cfg(windows)]
+    return (since_midnight() / 3600) as u32;
     #[allow(unreachable_code)]
     12
 }
