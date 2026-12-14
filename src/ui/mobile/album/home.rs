@@ -103,27 +103,68 @@ fn ago(time: std::time::SystemTime) -> String {
     }
 }
 
-// ── pinned and liked projects ──
+// ── pinned and liked projects, albums ──
 
-/// Projects the user pinned or liked, kept beside the list of recent projects.
+/// Projects the user pinned or liked and the albums, kept beside the list of recent projects.
 #[derive(Default)]
-struct Marks { pins: Vec<PathBuf>, likes: Vec<PathBuf> }
+struct Marks { pins: Vec<PathBuf>, likes: Vec<PathBuf>, albums: Vec<Album> }
+
+/// A named set of tracks; a track lies in one album at most.
+#[derive(Clone, Default)]
+struct Album { name: String, tracks: Vec<PathBuf> }
+
+impl Marks {
+    fn album_of(&self, path: &Path) -> Option<usize> {
+        self.albums.iter().position(|album| album.tracks.iter().any(|track| track == path))
+    }
+
+    /// Puts the track into an album (`None` makes a new one); choosing its own album takes it out.
+    fn send_to_album(&mut self, path: &Path, album: Option<usize>) {
+        let from = self.album_of(path);
+        for album in &mut self.albums { album.tracks.retain(|track| track != path); }
+        let to = match album {
+            Some(index) if from == Some(index) => return,
+            Some(index) => index,
+            None => {
+                let name = (1..).map(|number| format!("Альбом {number}"))
+                    .find(|name| !self.albums.iter().any(|album| &album.name == name)).unwrap_or_default();
+                self.albums.push(Album { name, tracks: Vec::new() });
+                self.albums.len() - 1
+            }
+        };
+        if let Some(album) = self.albums.get_mut(to) { album.tracks.push(path.to_path_buf()); }
+    }
+
+    fn parse(text: &str) -> Marks {
+        let mut marks = Marks::default();
+        for line in text.lines() {
+            match line.split_once('\t') {
+                Some(("pin", path)) => marks.pins.push(path.into()),
+                Some(("like", path)) => marks.likes.push(path.into()),
+                Some(("album", name)) => marks.albums.push(Album { name: name.to_owned(), tracks: Vec::new() }),
+                Some(("track", path)) => if let Some(album) = marks.albums.last_mut() { album.tracks.push(path.into()); },
+                _ => {}
+            }
+        }
+        // the gallery always offers one album to send a track to
+        if marks.albums.is_empty() { marks.albums.push(Album { name: "Альбом".into(), tracks: Vec::new() }); }
+        marks
+    }
+
+    fn text(&self) -> String {
+        let lines = |kind: &str, list: &[PathBuf]| list.iter().map(|path| format!("{kind}\t{}\n", path.display())).collect::<String>();
+        let albums = self.albums.iter().map(|album| format!("album\t{}\n{}", album.name, lines("track", &album.tracks))).collect::<String>();
+        lines("pin", &self.pins) + &lines("like", &self.likes) + &albums
+    }
+
+    fn save(&self) { let _ = std::fs::write(MARKS_FILE, self.text()); }
+}
 
 const MARKS_FILE: &str = "gallery_marks.txt";
 
 fn marks() -> &'static Mutex<Marks> {
     static MARKS: OnceLock<Mutex<Marks>> = OnceLock::new();
-    MARKS.get_or_init(|| {
-        let mut marks = Marks::default();
-        for line in std::fs::read_to_string(MARKS_FILE).unwrap_or_default().lines() {
-            match line.split_once('\t') {
-                Some(("pin", path)) => marks.pins.push(path.into()),
-                Some(("like", path)) => marks.likes.push(path.into()),
-                _ => {}
-            }
-        }
-        Mutex::new(marks)
-    })
+    MARKS.get_or_init(|| Mutex::new(Marks::parse(&std::fs::read_to_string(MARKS_FILE).unwrap_or_default())))
 }
 
 fn toggle_mark(path: &Path, pin: bool) {
@@ -133,8 +174,7 @@ fn toggle_mark(path: &Path, pin: bool) {
         Some(at) => { list.remove(at); }
         None => list.push(path.to_path_buf()),
     }
-    let lines = |kind: &str, list: &[PathBuf]| list.iter().map(|path| format!("{kind}\t{}\n", path.display())).collect::<String>();
-    let _ = std::fs::write(MARKS_FILE, lines("pin", &marks.pins) + &lines("like", &marks.likes));
+    marks.save();
 }
 
 // ── listening to a project on its card ──
@@ -324,13 +364,26 @@ impl VinteriaApp {
         if projects && (wanted.is_empty() || tab != 0) {
             if let Ok(marks) = marks().lock() {
                 cards.retain(|card| match &card.pick {
-                    Pick::Project(path) => match tab { 1 => marks.pins.contains(path), 2 => marks.likes.contains(path), _ => !marks.pins.contains(path) },
+                    Pick::Project(path) => match tab { 1 => marks.pins.contains(path), 2 => marks.likes.contains(path), _ => !marks.pins.contains(path) && marks.album_of(path).is_none() },
                     _ => true,
                 });
             }
         }
         if !wanted.is_empty() { cards.retain(|card| card.name.to_lowercase().contains(&wanted)); }
-        let files: Vec<_> = cards.iter().filter_map(|card| match &card.pick {
+        // the albums stand under the tabs, above the projects; a search looks through them as through everything else
+        let albums: Vec<(String, Vec<Card>)> = if projects && wanted.is_empty() {
+            let list = marks().lock().map_or_else(|_| Vec::new(), |marks| marks.albums.clone());
+            list.into_iter().enumerate().map(|(album, entry)| {
+                let tracks = entry.tracks.into_iter().enumerate().filter_map(|(index, path)| {
+                    let time = std::fs::metadata(&path).ok()?.modified().ok()?;
+                    Some(Card { name: name_of(&path), time: Some(time), pick: Pick::Project(path), accent: 1000 * (album + 1) + index })
+                }).collect();
+                (entry.name, tracks)
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        let files: Vec<_> = cards.iter().chain(albums.iter().flat_map(|album| &album.1)).filter_map(|card| match &card.pick {
             Pick::Project(path) | Pick::Backup(path) => card.time.map(|time| (path.clone(), time)),
             Pick::Template(_) => None,
         }).collect();
@@ -338,6 +391,7 @@ impl VinteriaApp {
 
         let mut picked = None;
         let mut action = None;
+        let mut album_edit = None;
         egui::CentralPanel::default().frame(Frame::none().fill(p_bg()).inner_margin(Margin { left: 16.0, right: 8.0, top: 14.0, bottom: 0.0 })).show(ctx, |ui| {
             mobile_visuals(ui);
             if let Some(error) = ui.data(|d| d.get_temp::<String>(error_id)) {
@@ -346,13 +400,14 @@ impl VinteriaApp {
             if !self.status.is_empty() && self.status.starts_with("Не играет") {
                 ui.colored_label(RED, &self.status);
             }
-            if cards.is_empty() {
+            let nothing = if !wanted.is_empty() { "Ничего не найдено" }
+                else if self.m_sec == SEC_BACKUPS { "Резервных копий пока нет" }
+                else if projects && tab == 1 { "Пока ничего не закреплено. Нажми на булавку на карточке" }
+                else if projects && tab == 2 { "Пока нет избранного. Нажми на сердечко на карточке" }
+                else { "Проектов пока нет. Нажми «Новый проект»" };
+            if cards.is_empty() && albums.is_empty() {
                 ui.add_space(40.0);
-                ui.vertical_centered(|ui| ui.label(RichText::new(if !wanted.is_empty() { "Ничего не найдено" }
-                    else if self.m_sec == SEC_BACKUPS { "Резервных копий пока нет" }
-                    else if projects && tab == 1 { "Пока ничего не закреплено. Нажми на булавку на карточке" }
-                    else if projects && tab == 2 { "Пока нет избранного. Нажми на сердечко на карточке" }
-                    else { "Проектов пока нет. Нажми «Новый проект»" }).size(fs(16.0)).color(muted())));
+                ui.vertical_centered(|ui| ui.label(RichText::new(nothing).size(fs(16.0)).color(muted())));
                 return;
             }
             const GAP: f32 = 14.0;
@@ -368,22 +423,61 @@ impl VinteriaApp {
             }).collect();
             let (places, rows) = bento(&spans, columns);
             egui::ScrollArea::vertical().id_salt(("album_home_grid", self.m_sec, tab)).auto_shrink([false, false]).show(ui, |ui| {
-                let (area, _) = ui.allocate_exact_size(vec2(full, rows as f32 * (height + GAP)), Sense::hover());
-                for ((card, &(column, row)), &(wide, tall)) in cards.iter().zip(&places).zip(&spans) {
-                    let rect = Rect::from_min_size(area.min + vec2(column as f32 * (width + GAP), row as f32 * (height + GAP)),
-                        vec2(wide as f32 * (width + GAP) - GAP, tall as f32 * (height + GAP) - GAP));
-                    if !ui.is_rect_visible(rect) { continue; }
+                let mut show = |ui: &mut Ui, rect: Rect, card| {
+                    if !ui.is_rect_visible(rect) { return; }
                     match project_card(ui, rect, card) {
                         Some(Act::Open) => picked = Some(card),
                         Some(other) => if let Pick::Project(path) | Pick::Backup(path) = &card.pick { action = Some((other, path.clone())); },
                         None => {}
                     }
+                };
+                let cell = |area: Rect, (column, row): (usize, usize), (wide, tall): (usize, usize)| {
+                    Rect::from_min_size(area.min + vec2(column as f32 * (width + GAP), row as f32 * (height + GAP)),
+                        vec2(wide as f32 * (width + GAP) - GAP, tall as f32 * (height + GAP) - GAP))
+                };
+                for (index, (name, tracks)) in albums.iter().enumerate() {
+                    let (open, edit) = album_header(ui, full, index, name, tracks.len(), albums.len() > 1);
+                    if edit.is_some() { album_edit = edit; }
+                    ui.add_space(GAP - ui.spacing().item_spacing.y);
+                    if !open { continue; }
+                    if tracks.is_empty() {
+                        ui.label(RichText::new("Пусто. Нажми на пластинку на карточке трека").color(muted()));
+                        ui.add_space(GAP);
+                        continue;
+                    }
+                    let lines = tracks.len().div_ceil(columns);
+                    let (area, _) = ui.allocate_exact_size(vec2(full, lines as f32 * (height + GAP)), Sense::hover());
+                    for (at, card) in tracks.iter().enumerate() {
+                        show(ui, cell(area, (at % columns, at / columns), (1, 1)), card);
+                    }
+                }
+                if cards.is_empty() {
+                    ui.add_space(26.0);
+                    ui.vertical_centered(|ui| ui.label(RichText::new(nothing).size(fs(16.0)).color(muted())));
+                }
+                let (area, _) = ui.allocate_exact_size(vec2(full, rows as f32 * (height + GAP)), Sense::hover());
+                for ((card, &place), &span) in cards.iter().zip(&places).zip(&spans) {
+                    show(ui, cell(area, place, span), card);
                 }
             });
         });
+        if let Some((index, edit)) = album_edit {
+            if let Ok(mut marks) = marks().lock() {
+                match edit {
+                    AlbumEdit::Rename(name) => if let Some(album) = marks.albums.get_mut(index) { album.name = name; },
+                    // its tracks go back to the recent ones
+                    AlbumEdit::Delete => if index < marks.albums.len() && marks.albums.len() > 1 { marks.albums.remove(index); },
+                }
+                marks.save();
+            }
+        }
         match action {
             Some((Act::Pin, path)) => toggle_mark(&path, true),
             Some((Act::Like, path)) => toggle_mark(&path, false),
+            Some((Act::Album(album), path)) => if let Ok(mut marks) = marks().lock() {
+                marks.send_to_album(&path, album);
+                marks.save();
+            },
             Some((Act::Listen, path)) => { self.status.clear(); self.album_toggle_preview(ctx, &path); }
             _ => {}
         }
@@ -404,7 +498,70 @@ impl VinteriaApp {
 }
 
 /// What was pressed on a card.
-enum Act { Open, Pin, Like, Listen }
+enum Act { Open, Pin, Like, Listen, Album(Option<usize>) }
+
+enum AlbumEdit { Rename(String), Delete }
+
+/// The accordion bar of an album: a click opens it, the pencil renames it. Returns whether it is open and what to change.
+fn album_header(ui: &mut Ui, width: f32, index: usize, name: &str, count: usize, removable: bool) -> (bool, Option<(usize, AlbumEdit)>) {
+    let id = egui::Id::new(("album_home_album", index));
+    let name_id = id.with("name");
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let mut typed = ui.data(|d| d.get_temp::<String>(name_id));
+    let mut edit = None;
+    let (rect, hit) = ui.allocate_exact_size(vec2(width, 46.0), Sense::click());
+    let p = ui.painter().clone();
+    p.rect_filled(rect, rr(11.0), if hit.hovered() { selected_fill() } else { card_fill() });
+    p.rect_filled(Rect::from_min_size(rect.min, vec2(5.0, rect.height())), rr(3.0), lane_col(index));
+    let c = pos2(rect.left() + 24.0, rect.center().y);
+    let corners = if open { [vec2(-6.0, -3.0), vec2(6.0, -3.0), vec2(0.0, 5.0)] } else { [vec2(-3.0, -6.0), vec2(5.0, 0.0), vec2(-3.0, 6.0)] };
+    p.add(Shape::convex_polygon(corners.iter().map(|&d| c + d).collect(), ink(), Stroke::NONE));
+    if hit.clicked() && typed.is_none() { open = !open; }
+
+    let mut right = rect.right() - 8.0;
+    if removable {
+        let r = Rect::from_min_size(pos2(right - 32.0, rect.top() + 7.0), vec2(32.0, 32.0));
+        let (button, p) = card_button(ui, id.with("delete"), r, "Удалить альбом. Треки вернутся в недавние");
+        p.text(r.center(), Align2::CENTER_CENTER, "×", FontId::proportional(fs(16.0)), muted());
+        if button.clicked() { edit = Some((index, AlbumEdit::Delete)); open = false; typed = None; }
+        right -= 40.0;
+    }
+    let r = Rect::from_min_size(pos2(right - 32.0, rect.top() + 7.0), vec2(32.0, 32.0));
+    let (button, painter) = card_button(ui, id.with("rename"), r, "Переименовать");
+    icon(&painter, Icon::Pencil, r.center(), muted());
+
+    let text_left = rect.left() + 42.0;
+    if let Some(mut text) = typed.take() {
+        let field = Rect::from_min_size(pos2(text_left, rect.top() + 8.0), vec2(280.0, 30.0));
+        let response = ui.put(field, egui::TextEdit::singleline(&mut text).id(id.with("field")).char_limit(60).margin(Margin::symmetric(8.0, 5.0)));
+        // Enter, Escape, the pencil or a click elsewhere finishes the name
+        if response.lost_focus() || button.clicked() {
+            let text = text.trim().replace(['\t', '\n', '\r'], " ");
+            if !text.is_empty() { edit = Some((index, AlbumEdit::Rename(text))); }
+        } else {
+            response.request_focus();
+            typed = Some(text);
+        }
+    } else {
+        let shown = p.text(pos2(text_left, rect.center().y), Align2::LEFT_CENTER, name, FontId::proportional(fs(15.0)), ink());
+        p.text(pos2(shown.right() + 12.0, rect.center().y), Align2::LEFT_CENTER, format!("треков: {count}"), FontId::proportional(fs(12.0)), muted());
+        if button.clicked() { typed = Some(name.to_owned()); }
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(id, open);
+        match typed {
+            Some(text) => d.insert_temp(name_id, text),
+            None => d.remove::<String>(name_id),
+        }
+    });
+    (open, edit)
+}
+
+/// A record: the button that sends a track to an album.
+fn draw_disc(p: &egui::Painter, c: Pos2, color: Color32) {
+    p.circle_stroke(c, 8.0, Stroke::new(2.0_f32, color));
+    p.circle_filled(c, 2.5, color);
+}
 
 /// Where each card goes: every one takes the first free place from the top. Returns the places and the rows used.
 fn bento(spans: &[(usize, usize)], columns: usize) -> (Vec<(usize, usize)>, usize) {
@@ -510,6 +667,23 @@ fn project_card(ui: &mut Ui, rect: Rect, card: &Card) -> Option<Act> {
             let (button, p) = card_button(ui, id.with("like"), like, if liked { "Убрать из избранного" } else { "В избранное" });
             draw_heart(&p, like.center(), if liked { theme::lane_col(0) } else { muted() });
             if button.clicked() { act = Some(Act::Like); }
+            let disc = like.translate(vec2(-40.0, 0.0));
+            let (albums, inside) = marks().lock().map_or((Vec::new(), None), |marks|
+                (marks.albums.iter().map(|album| album.name.clone()).collect(), marks.album_of(path)));
+            let (button, p) = card_button(ui, id.with("album"), disc, "В альбом");
+            draw_disc(&p, disc.center(), if inside.is_some() { p_accent() } else { muted() });
+            let menu = id.with("album_menu");
+            if button.clicked() { ui.memory_mut(|memory| memory.toggle_popup(menu)); }
+            egui::popup::popup_below_widget(ui, menu, &button, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                ui.set_min_width(200.0);
+                for (index, name) in albums.iter().enumerate() {
+                    let here = inside == Some(index);
+                    let label = if here { format!("Убрать из «{name}»") } else { format!("В «{name}»") };
+                    if ui.selectable_label(here, label).clicked() { act = Some(Act::Album(Some(index))); }
+                }
+                ui.separator();
+                if ui.selectable_label(false, "+ Новый альбом").clicked() { act = Some(Act::Album(None)); }
+            });
         }
         // the player row
         let (playing, loading, seconds, progress) = player().lock().map_or((false, false, 0.0, 0.0), |player| {
@@ -534,4 +708,25 @@ fn project_card(ui: &mut Ui, rect: Rect, card: &Card) -> Option<Act> {
     }
     if clicked && act.is_none() { act = Some(Act::Open); }
     act
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_track_lies_in_one_album_and_survives_the_file() {
+        let (a, b) = (Path::new("a.wd"), Path::new("b.wd"));
+        let mut marks = Marks::parse("pin\ta.wd\n");
+        assert_eq!(marks.albums.len(), 1);
+        marks.send_to_album(a, Some(0));
+        marks.send_to_album(b, None);
+        marks.send_to_album(a, Some(1));
+        assert_eq!((marks.album_of(a), marks.album_of(b)), (Some(1), Some(1)));
+        let read = Marks::parse(&marks.text());
+        assert_eq!(read.album_of(a), Some(1));
+        assert_eq!(read.pins, vec![a.to_path_buf()]);
+        marks.send_to_album(a, Some(1));
+        assert_eq!(marks.album_of(a), None);
+    }
 }
