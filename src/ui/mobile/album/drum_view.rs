@@ -124,35 +124,46 @@ impl VinteriaApp {
                 FontId::proportional(fs(if bar { 14.0 } else { 10.0 })), if bar { ink() } else { muted() });
         }
 
-        // the lanes
+        // the lanes: every step is a key, the beats alternate like on a hardware sequencer
         let gp = p.with_clip_rect(grid);
+        let light = theme::ocean_light();
+        let pointer_at = ui.ctx().pointer_hover_pos().filter(|point| grid.contains(*point) && ui.rect_contains_pointer(grid));
         for lane in 0..NUM_DRUMS {
             let row = Rect::from_min_size(pos2(grid.left(), grid.top() + lane as f32 * lane_h), vec2(grid.width(), lane_h));
-            let base = if theme::landscape_ocean() { theme::ROLL_WHITE() } else { card_fill() };
-            let fill = if lane == selected { tint(base, selected_fill(), 0.24) } else { base };
-            gp.rect_filled(row, 0.0, fill);
             let color = lane_col(lane);
+            gp.rect_filled(row, 0.0, if lane == selected { tint(p_bg(), color, 0.09) } else { p_bg() });
+            let muted_pad = self.project.channels[lane].mute;
             for step in 0..len {
                 let x = x_of(step);
                 if x + step_w < grid.left() || x > grid.right() { continue; }
-                let cell = Rect::from_min_size(pos2(x, row.top()), vec2(step_w, lane_h));
-                if (step / 4) % 2 == 1 { gp.rect_filled(cell, 0.0, Color32::from_black_alpha(if theme::ocean_light() { 12 } else { 34 })); }
+                let key = step_key(x, step, step_w, row);
+                let odd_beat = (step / 4) % 2 == 1;
+                let hovered = pointer_at.is_some_and(|point| row.contains(point) && point.x >= x && point.x < x + step_w);
                 let st = self.project.patterns[pi].drums[lane][step];
                 if st.on {
-                    let note = cell.shrink2(vec2(2.0, 7.0));
-                    gp.rect_filled(note, rr(5.0), color.gamma_multiply(0.45 + 0.55 * f32::from(st.vel) / 127.0));
-                    gp.hline(note.shrink(4.0).x_range(), note.top() + 7.0, Stroke::new(2.0, Color32::from_black_alpha(120)));
-                    if st.is_smart() { gp.circle_filled(note.right_bottom() - vec2(6.0, 6.0), 2.5, Color32::WHITE); }
+                    let strength = 0.6 + 0.4 * f32::from(st.vel) / 127.0;
+                    let body = if muted_pad { muted().gamma_multiply(0.6) } else { tint(p_bg(), color, strength) };
+                    gp.rect_filled(key, rr(5.0), body);
+                    // a lit top edge and a darker foot make the key look pressed in
+                    gp.hline(key.shrink2(vec2(4.0, 0.0)).x_range(), key.top() + 3.0, Stroke::new(2.0, Color32::from_white_alpha(110)));
+                    gp.hline(key.shrink2(vec2(4.0, 0.0)).x_range(), key.bottom() - 3.0, Stroke::new(2.0, Color32::from_black_alpha(70)));
+                    if st.is_smart() { gp.circle_filled(key.center_bottom() - vec2(0.0, 9.0), 2.5, Color32::WHITE); }
+                } else {
+                    let shade = match (odd_beat, light) { (false, false) => 0.20, (true, false) => 0.09, (false, true) => 0.26, (true, true) => 0.13 };
+                    let base = if light { Color32::WHITE } else { p_bg() };
+                    let neutral = if odd_beat { muted() } else { color };
+                    gp.rect_filled(key, rr(5.0), tint(base, neutral, shade));
+                    gp.rect_stroke(key, rr(5.0), Stroke::new(1.0, neutral.gamma_multiply(0.30)));
                 }
+                if hovered { gp.rect_stroke(key, rr(5.0), Stroke::new(1.6, ink())); }
             }
-            gp.hline(row.x_range(), row.bottom(), Stroke::new(1.0, outline()));
+            gp.hline(row.x_range(), row.bottom(), Stroke::new(1.0, surface_edge()));
         }
-        for step in 0..=len {
+        // bars are marked through all lanes, inside the gap between two beats
+        for step in (0..=len).step_by(16) {
             let x = x_of(step);
             if x < grid.left() || x > grid.right() { continue; }
-            let stroke = if step % 16 == 0 { Stroke::new(1.6, outline()) }
-                else if step % 4 == 0 { Stroke::new(1.0, outline()) } else { Stroke::new(0.6, grid_line()) };
-            gp.vline(x, grid.y_range(), stroke);
+            gp.vline(x, grid.y_range(), Stroke::new(1.6, outline()));
         }
 
         // a press switches a step, a drag along the lane paints the same way; the right button opens the step
@@ -370,6 +381,14 @@ impl VinteriaApp {
         if let Some(step) = play {
             let x = x_of(step);
             if x >= grid.left() && x <= grid.right() {
+                // the keys being played flash
+                for lane in 0..NUM_DRUMS {
+                    if !self.project.patterns[pi].drums[lane][step].on { continue; }
+                    let row = Rect::from_min_size(pos2(grid.left(), grid.top() + lane as f32 * lane_h), vec2(grid.width(), lane_h));
+                    let key = step_key(x, step, step_w, row);
+                    p.rect_filled(key, rr(5.0), Color32::from_white_alpha(80));
+                    p.rect_stroke(key.expand(1.5), rr(6.0), Stroke::new(2.0, Color32::WHITE));
+                }
                 p.rect_filled(Rect::from_min_size(pos2(x, grid.top()), vec2(step_w, grid.height())), 0.0, p_accent().gamma_multiply(0.14));
                 p.vline(x, egui::Rangef::new(view.top(), grid.bottom()), Stroke::new(2.0, AMBER));
             }
@@ -381,4 +400,12 @@ impl VinteriaApp {
             d.insert_temp(egui::Id::new("m_steps_graph"), graph);
         });
     }
+}
+
+/// The key of one step: a wider gap opens before every beat, so fours can be counted at a glance.
+fn step_key(x: f32, step: usize, step_w: f32, row: Rect) -> Rect {
+    let beat = if step % 4 == 0 { 3.0 } else { 1.5 };
+    let end = if step % 4 == 3 { 3.0 } else { 1.5 };
+    let inset = (row.height() * 0.14).clamp(6.0, 11.0);
+    Rect::from_min_max(pos2(x + beat, row.top() + inset), pos2(x + step_w - end, row.bottom() - inset))
 }
