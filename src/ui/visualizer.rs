@@ -195,6 +195,21 @@ fn alpha(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
+/// The columns of the Master card, low notes on the left, each 0..=1.
+pub fn master_bands(ctx: &egui::Context, st: &mut VizState, shared: &Shared, sr: f32) -> [f32; 16] {
+    let (now, dt) = ctx.input(|i| (i.time, i.stable_dt.clamp(0.001, 0.1)));
+    let id = egui::Id::new("master_bands_sample_time");
+    let last = ctx.data(|d| d.get_temp::<f64>(id)).unwrap_or(-1.0);
+    if now - last >= 1.0 / 60.0 {
+        st.analyze(&shared.wave_snapshot(FFT_N), sr, dt);
+        ctx.data_mut(|d| d.insert_temp(id, now));
+    }
+    std::array::from_fn(|column| {
+        let width = BANDS / 16;
+        st.bands[column * width..(column + 1) * width].iter().fold(0.0f32, |top, &band| top.max(band))
+    })
+}
+
 /// Compact live spectrum using the same FFT and audio snapshot as the full visualizer.
 pub fn dock_spectrum(ui: &mut Ui, st: &mut VizState, shared: &Shared, sr: f32, width: f32) {
     let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.1);

@@ -6263,7 +6263,22 @@ impl VinteriaApp {
             let folders = packs.iter().any(|(pack, _)| !pack.is_empty());
             if !plugins && (folders || cfg!(windows)) {
                 ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
+                // a click on the title hides the folders and leaves the room to the sounds
+                let fold_id = egui::Id::new("album_folders_folded");
+                let folded = ui.data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(false);
+                let (title, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                let chosen = match place.as_str() { "" => "все", "/" => "без папки", pack => pack };
+                let label = if folded { format!("Папки · {chosen}") } else { "Папки".to_owned() };
+                let color = if hit.hovered() { ink() } else { muted() };
+                ui.painter().with_clip_rect(Rect::from_min_max(title.min, title.max - vec2(24.0, 0.0)))
+                    .text(title.left_center() + vec2(2.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(fs(12.0)), color);
+                let c = pos2(title.right() - 10.0, title.center().y);
+                let arrow = if folded { [vec2(-3.5, -5.0), vec2(3.5, 0.0), vec2(-3.5, 5.0)] } else { [vec2(-5.0, -2.5), vec2(5.0, -2.5), vec2(0.0, 3.5)] };
+                ui.painter().add(Shape::convex_polygon(arrow.iter().map(|&d| c + d).collect(), color, Stroke::NONE));
+                if hit.on_hover_text(if folded { "Показать папки" } else { "Скрыть папки" }).clicked() {
+                    ui.data_mut(|d| d.insert_temp(fold_id, !folded));
+                }
+                if !folded { ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
                     if folders {
                         if browser_chip(ui, "Все папки", place.is_empty()) { place.clear(); }
@@ -6282,7 +6297,7 @@ impl VinteriaApp {
                             .rounding(rr(12.0)).min_size(vec2(0.0, 24.0));
                         add_zip |= ui.add_enabled(!zip_busy, plus).on_hover_text("Загрузить свой ZIP со звуками (WAV)").clicked();
                     }
-                });
+                }); }
             }
         }
         let body = ui.available_rect_before_wrap();
@@ -8094,7 +8109,9 @@ impl VinteriaApp {
                     .on_hover_text(if automation { "Edit Master volume automation" } else { "Open Master mixer" });
                 let p = ui.painter().with_clip_rect(clip);
                 p.rect_filled(master, rr(10.0), if self.arr.auto_master { selected_fill() } else { card_fill() });
-                p.rect_stroke(master, rr(10.0), Stroke::new(1.0, outline()));
+                // flat on the PC: a plain plate, no outline
+                let flat = self.m_desktop_landscape();
+                if !flat { p.rect_stroke(master, rr(10.0), Stroke::new(1.0, outline())); }
                 let title_y = if editing { 12.0 } else { 17.0 };
                 p.text(master.left_top() + vec2(7.0, title_y), Align2::LEFT_CENTER, if theme::landscape_ocean() { "Мастер" } else { "Master" }, FontId::proportional(fs(12.0)), ink());
                 p.text(master.right_top() + vec2(-7.0, title_y), Align2::RIGHT_CENTER,
@@ -8113,16 +8130,33 @@ impl VinteriaApp {
                         self.m_volume_curve(&mut plot, area, bar_width, bars, pinching, self.arr.sel_lane, true, false);
                     }
                 } else {
-                    let meter = Rect::from_min_size(master.left_bottom() + vec2(7.0, -21.0),
-                        vec2(master.width() - 14.0, 9.0));
-                    p.rect_filled(meter, 4.5, p_bg());
-                    let [left, right] = self.shared.peak(crate::mixer::NUM_STRIPS);
-                    let level = left.max(right).clamp(0.0, 1.0).sqrt();
-                    if level > 0.0 {
-                        let fill = Rect::from_min_size(meter.min, vec2(meter.width() * level, meter.height()));
-                        p.rect_filled(fill, 4.5, p_accent());
-                    }
-                    if level > 0.0 || self.playing() {
+                    let meter = if flat {
+                        Rect::from_min_max(master.left_top() + vec2(8.0, 32.0), master.right_bottom() - vec2(8.0, 8.0))
+                    } else {
+                        Rect::from_min_size(master.left_bottom() + vec2(7.0, -21.0), vec2(master.width() - 14.0, 9.0))
+                    };
+                    let level = if flat {
+                        // the sound as columns, like the graph of an equaliser
+                        let bands = super::visualizer::master_bands(ui.ctx(), &mut self.viz, &self.shared, self.audio.sample_rate as f32);
+                        let step = (meter.width() + 3.0) / bands.len() as f32;
+                        for (index, &band) in bands.iter().enumerate() {
+                            let left = meter.left() + index as f32 * step;
+                            let height = (band.powf(1.3) * meter.height()).max(3.0);
+                            p.rect_filled(Rect::from_min_max(pos2(left, meter.bottom() - height), pos2(left + step - 3.0, meter.bottom())),
+                                0.0, if height > 3.0 { p_accent() } else { muted().gamma_multiply(0.45) });
+                        }
+                        bands.iter().fold(0.0f32, |top, &band| top.max(band))
+                    } else {
+                        p.rect_filled(meter, 4.5, p_bg());
+                        let [left, right] = self.shared.peak(crate::mixer::NUM_STRIPS);
+                        let level = left.max(right).clamp(0.0, 1.0).sqrt();
+                        if level > 0.0 {
+                            let fill = Rect::from_min_size(meter.min, vec2(meter.width() * level, meter.height()));
+                            p.rect_filled(fill, 4.5, p_accent());
+                        }
+                        level
+                    };
+                    if level > 0.01 || self.playing() {
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
                     }
                     let slider = master.intersect(clip).intersect(Rect::from_min_max(
