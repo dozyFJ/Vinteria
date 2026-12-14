@@ -376,8 +376,13 @@ impl VinteriaApp {
         // the left column: the pad's own settings beside the lanes, what the graph shows beside the graph
         let side = Rect::from_min_max(full.min, pos2(view.left() - 6.0, full.bottom()));
         p.rect_filled(side, 0.0, bar_fill());
-        p.text(pos2(side.center().x, view.top() + RULER_H * 0.5), Align2::CENTER_CENTER, DRUM_NAMES[selected],
-            FontId::proportional(fs(12.0)), muted());
+        // the column reads as a nav menu: every block of it starts with a header
+        let head = |r: Rect, title: &str| {
+            p.rect_filled(r, 0.0, tint(bar_fill(), p_accent(), 0.24));
+            p.hline(r.x_range(), r.bottom(), Stroke::new(2.0, p_accent()));
+            p.text(r.center(), Align2::CENTER_CENTER, title, FontId::proportional(fs(12.0)), ink());
+        };
+        head(Rect::from_min_size(side.min, vec2(side.width(), RULER_H)), DRUM_NAMES[selected]);
         let labels = ["Velocity", "Pan", "Pitch", "Chance"].map(ru);
         let mut y = view.top() + RULER_H + 2.0;
         // drag a value sideways; a double click resets it
@@ -437,14 +442,18 @@ impl VinteriaApp {
             }
         }
         if active.is_some() { y += 32.0; }
-        // the graph's tabs, one under another, level with the graph
+        // the graph's tabs: a menu under its own header, level with the graph
         if shown.is_none() {
             let top = y.max(plot.top());
+            head(Rect::from_min_size(pos2(side.left(), top), vec2(side.width(), 28.0)), "График");
             for (index, label) in labels.iter().enumerate() {
-                let r = Rect::from_min_size(pos2(side.left(), top + index as f32 * 32.0), vec2(side.width(), 28.0));
+                let r = Rect::from_min_size(pos2(side.left(), top + 28.0 + index as f32 * 28.0), vec2(side.width(), 28.0));
                 let hit = ui.interact(r, id.with(("graph_tab", index)), Sense::click());
-                p.rect_filled(r, rr(7.0), if graph == index as u8 { selected_fill() } else if hit.hovered() { card_fill() } else { Color32::TRANSPARENT });
-                p.text(r.center(), Align2::CENTER_CENTER, *label, FontId::proportional(fs(12.0)), if graph == index as u8 { ink() } else { muted() });
+                let on = graph == index as u8;
+                p.rect_filled(r, 0.0, if on { selected_fill() } else if hit.hovered() { card_fill() } else { Color32::TRANSPARENT });
+                if on { p.rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), 0.0, p_accent()); }
+                p.hline(r.x_range(), r.bottom(), Stroke::new(1.0, surface_edge()));
+                p.text(r.center(), Align2::CENTER_CENTER, *label, FontId::proportional(fs(12.0)), if on { ink() } else { muted() });
                 if hit.clicked() { graph = index as u8; }
             }
         }
