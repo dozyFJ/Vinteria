@@ -2525,7 +2525,6 @@ impl VinteriaApp {
                             self.m_export.song = self.m_sec == SEC_PLAYLIST;
                             close = true;
                         }
-                        if drawer_row(ui, Icon::Wave, "Render mix to audio", false).clicked() { self.m_render_playlist_mix(ctx); close = true; }
                         ui.separator();
                         if drawer_row(ui, Icon::Settings, "Звук и MIDI", false).clicked() { self.show_audio = true; close = true; }
                         if drawer_row(ui, Icon::Repeat, &self.album_update_label(ctx), false).clicked() { self.album_update_click(); }

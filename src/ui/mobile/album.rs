@@ -748,7 +748,8 @@ impl VinteriaApp {
     pub(in crate::ui) fn album_export_panel(&mut self,ctx:&egui::Context) {
         use crate::audio_engine::export::{default_bars,BitDepth};
         let mut save=false;
-        let close=mobile_side_editor(ctx,egui::Id::new("album_export_settings"),"Экспорт WAV",egui::Align::Min,0.28,|ui| {
+        let mut to_audio=false;
+        let close=mobile_side_editor(ctx,egui::Id::new("album_export_settings"),"Экспорт",egui::Align::Min,0.28,|ui| {
             mobile_scroll(egui::ScrollArea::vertical()).id_salt("album_export_body").auto_shrink([false,true]).show(ui,|ui| {
                 ui.spacing_mut().item_spacing=vec2(8.0,8.0);
                 let wide=ui.available_width()-12.0;
@@ -820,10 +821,14 @@ impl VinteriaApp {
                 if self.export.result.starts_with("EXPORT FAILED") {
                     ui.colored_label(RED,lang::ru_message(&self.export.result));
                 }
+                ui.separator();
+                panel_title(ui,"Внутри проекта");
+                if ui.add_sized(vec2(wide,38.0),egui::Button::new("Свести микс в аудио")).on_hover_text("Весь плейлист станет одним аудиоклипом в проекте").clicked() {to_audio=true;}
             });
         });
-        if close {self.export.open=false;self.export.result.clear();}
+        if close||to_audio {self.export.open=false;self.export.result.clear();}
         if save {self.start_export_file();}
+        if to_audio {self.m_render_playlist_mix(ctx);}
     }
 
     /// F1: the keys that work in this workspace.
