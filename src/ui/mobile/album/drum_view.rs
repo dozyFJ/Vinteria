@@ -6,16 +6,18 @@ use crate::sequencer::MAX_STEPS;
 
 const NAMES_W: f32 = 156.0;
 const RULER_H: f32 = 40.0;
-const STRIP_H: f32 = 62.0;
-const PLOT_H: f32 = 110.0;
-const MIN_STEP_W: f32 = 16.0;
+/// The right column: the pad's settings beside the lanes, the graph's tabs beside the graph.
+const SIDE_W: f32 = 104.0;
+const PLOT_H: f32 = 150.0;
+const MIN_STEP_W: f32 = 15.0;
 
 impl VinteriaApp {
     /// The left sidebar while the Drum Rack is open; false when it is closed and the Browser belongs there.
     pub(in crate::ui::mobile) fn album_drum_sidebar(&mut self, ctx: &egui::Context) -> bool {
         let id = egui::Id::new(DRUM_OPEN);
         if !ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) { return false; }
-        let width = (ctx.screen_rect().width() * 0.355).clamp(560.0, 760.0);
+        // wide enough for two bars of steps beside the right column
+        let width = (ctx.screen_rect().width() * 0.355 + SIDE_W).clamp(560.0 + SIDE_W, 860.0);
         egui::SidePanel::left("album_drum_docked").resizable(true)
             .default_width(width).min_width(560.0).max_width(960.0)
             .frame(Frame::none().fill(bar_fill()).inner_margin(10.0))
@@ -152,26 +154,26 @@ impl VinteriaApp {
         // one pad can be opened: its mini Piano Roll stands under its lane and takes the place of the graph
         let open_id = egui::Id::new("m_drum_roll_lane");
         let mut open = ctx.data(|d| d.get_temp::<usize>(open_id)).filter(|lane| *lane < NUM_DRUMS);
-        let lane_h = if open.is_some() { 52.0 } else { ((view.height() - RULER_H - STRIP_H - PLOT_H) / NUM_DRUMS as f32).clamp(52.0, 84.0) };
-        let roll_h = if open.is_some() { (view.height() - RULER_H - STRIP_H - lane_h * NUM_DRUMS as f32 - 8.0).clamp(130.0, 600.0) } else { 0.0 };
+        let lane_h = if open.is_some() { 52.0 } else { ((view.height() - RULER_H - PLOT_H) / NUM_DRUMS as f32).clamp(52.0, 84.0) };
+        let roll_h = if open.is_some() { (view.height() - RULER_H - lane_h * NUM_DRUMS as f32 - 4.0).clamp(130.0, 600.0) } else { 0.0 };
         let grid = Rect::from_min_max(pos2(view.left() + NAMES_W, view.top() + RULER_H),
-            pos2(view.right(), view.top() + RULER_H + lane_h * NUM_DRUMS as f32 + roll_h));
+            pos2(view.right() - SIDE_W, view.top() + RULER_H + lane_h * NUM_DRUMS as f32 + roll_h));
         let shown = open;
         let row_top = move |lane: usize| grid.top() + lane as f32 * lane_h + if shown.is_some_and(|o| lane > o) { roll_h } else { 0.0 };
-        let plot = Rect::from_min_max(pos2(grid.left(), grid.bottom() + STRIP_H + 6.0),
-            pos2(grid.right(), view.bottom().max(grid.bottom() + STRIP_H + 30.0)));
+        let plot = Rect::from_min_max(pos2(grid.left(), grid.bottom() + 6.0),
+            pos2(grid.right(), view.bottom().max(grid.bottom() + 30.0)));
         let step_w = (grid.width() / len as f32).max(MIN_STEP_W);
         let max_offset = (len as f32 * step_w - grid.width()).max(0.0);
         let offset_id = id.with("offset");
         let mut offset = ctx.data(|d| d.get_temp::<f32>(offset_id)).unwrap_or(0.0).clamp(0.0, max_offset);
         let whole = Rect::from_min_max(pos2(grid.left(), view.top()), view.max);
-        let roll_area = open.map(|lane| Rect::from_min_size(pos2(view.left(), row_top(lane) + lane_h), vec2(view.width(), roll_h)));
+        let roll_area = open.map(|lane| Rect::from_min_size(pos2(view.left(), row_top(lane) + lane_h), vec2(view.width() - SIDE_W, roll_h)));
         // over the mini roll the wheel moves through the pitches, Shift + wheel still goes sideways
         if ui.rect_contains_pointer(whole) && !roll_area.is_some_and(|area| ui.rect_contains_pointer(area) && !ui.input(|input| input.modifiers.shift)) {
             let wheel = ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta));
             offset = (offset - wheel.x - wheel.y).clamp(0.0, max_offset);
         }
-        let ruler = Rect::from_min_max(pos2(grid.left(), view.top()), pos2(view.right(), grid.top()));
+        let ruler = Rect::from_min_max(pos2(grid.left(), view.top()), pos2(grid.right(), grid.top()));
         let ruler_hit = ui.interact(ruler, id.with("ruler"), Sense::drag());
         if ruler_hit.dragged() { offset = (offset - ruler_hit.drag_delta().x).clamp(0.0, max_offset); }
         let x_of = |step: usize| grid.left() + step as f32 * step_w - offset;
@@ -369,25 +371,16 @@ impl VinteriaApp {
             self.album_drum_roll(ui, lane, drum_roll::RollSpace { area, steps_left: grid.left(), step_w, offset, len });
         }
 
-        // under the lanes: what the graph shows, then the pad's own settings
-        let strip = Rect::from_min_size(pos2(view.left(), grid.bottom() + 4.0), vec2(view.width(), STRIP_H - 2.0));
-        p.rect_filled(strip, 0.0, bar_fill());
+        // the right column: the pad's own settings beside the lanes, what the graph shows beside the graph
+        let side = Rect::from_min_max(pos2(view.right() - SIDE_W + 6.0, view.top()), view.max);
+        p.rect_filled(side, 0.0, bar_fill());
+        p.text(pos2(side.center().x, view.top() + RULER_H * 0.5), Align2::CENTER_CENTER, DRUM_NAMES[selected],
+            FontId::proportional(fs(12.0)), muted());
         let labels = ["Velocity", "Pan", "Pitch", "Chance"].map(ru);
-        let tab_w = (strip.width() - 4.0) / 4.0;
-        for (index, label) in labels.iter().enumerate() {
-            let r = Rect::from_min_size(pos2(strip.left() + 2.0 + index as f32 * tab_w, strip.top() + 2.0), vec2(tab_w - 4.0, 26.0));
-            let hit = ui.interact(r, id.with(("graph_tab", index)), Sense::click());
-            p.rect_filled(r, rr(7.0), if graph == index as u8 { selected_fill() } else if hit.hovered() { card_fill() } else { Color32::TRANSPARENT });
-            p.text(r.center(), Align2::CENTER_CENTER, *label, FontId::proportional(fs(12.0)), if graph == index as u8 { ink() } else { muted() });
-            if hit.clicked() { graph = index as u8; }
-        }
-        let row_y = strip.top() + 32.0;
-        // four knobs, then "reverse" and "to audio" at the right end
-        let knob_w = ((strip.width() - 74.0 - 84.0 - 8.0) / 4.0 - 4.0).min(112.0);
-        let mut x = strip.left() + 2.0;
+        let mut y = view.top() + RULER_H + 2.0;
         // drag a value sideways; a double click resets it
-        let knob = |ui: &mut Ui, x: &mut f32, key: &str, title: &str, value: &mut f32, low: f32, high: f32, rest: f32| {
-            let r = Rect::from_min_size(pos2(*x, row_y), vec2(knob_w, 26.0));
+        let knob = |ui: &mut Ui, y: &mut f32, key: &str, title: &str, value: &mut f32, low: f32, high: f32, rest: f32| {
+            let r = Rect::from_min_size(pos2(side.left(), *y), vec2(side.width(), 28.0));
             let hit = ui.interact(r, id.with(("pad", key)), Sense::click_and_drag());
             if hit.dragged() { *value = (*value + hit.drag_delta().x * (high - low) / 200.0).clamp(low, high); }
             if hit.double_clicked() { *value = rest; }
@@ -395,16 +388,16 @@ impl VinteriaApp {
             let t = (*value - low) / (high - low);
             p.rect_filled(Rect::from_min_size(r.left_bottom() + vec2(4.0, -4.0), vec2((r.width() - 8.0) * t, 2.0)), 1.0, lane_col(selected));
             p.text(r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, format!("{title} {:.0}%", *value * 100.0), FontId::proportional(fs(11.0)), ink());
-            *x += knob_w + 4.0;
+            *y += 32.0;
         };
         let mut pan = self.project.channels[selected].pan;
-        knob(ui, &mut x, "pan", "Пан", &mut pan, -1.0, 1.0, 0.0);
+        knob(ui, &mut y, "pan", "Пан", &mut pan, -1.0, 1.0, 0.0);
         if pan != self.project.channels[selected].pan {
             self.project.channels[selected].pan = pan;
             self.publish_edits();
         }
         let mut swing = self.project.swing;
-        knob(ui, &mut x, "swing", "Свинг", &mut swing, 0.0, 1.0, 0.0);
+        knob(ui, &mut y, "swing", "Свинг", &mut swing, 0.0, 1.0, 0.0);
         if swing != self.project.swing {
             self.project.swing = swing;
             self.publish_edits();
@@ -412,13 +405,13 @@ impl VinteriaApp {
         if self.project.drum_samples[selected].is_some() {
             let before = self.project.drum_fx[selected];
             let mut fx = before;
-            knob(ui, &mut x, "start", "Старт", &mut fx.start, 0.0, 0.9, 0.0);
-            knob(ui, &mut x, "fade", "Фейд", &mut fx.fade_out, 0.0, 1.0, 0.0);
-            let r = Rect::from_min_size(pos2(x, row_y), vec2(70.0, 26.0));
+            knob(ui, &mut y, "start", "Старт", &mut fx.start, 0.0, 0.9, 0.0);
+            knob(ui, &mut y, "fade", "Фейд", &mut fx.fade_out, 0.0, 1.0, 0.0);
+            let r = Rect::from_min_size(pos2(side.left(), y), vec2(side.width(), 28.0));
             if ui.interact(r, id.with("reverse"), Sense::click()).on_hover_text("Проиграть сэмпл задом наперёд").clicked() { fx.reverse = !fx.reverse; }
             p.rect_filled(r, rr(7.0), if fx.reverse { selected_fill() } else { card_fill() });
             p.text(r.center(), Align2::CENTER_CENTER, "Реверс", FontId::proportional(fs(11.0)), ink());
-            x += 74.0;
+            y += 32.0;
             if fx.start >= fx.end - 0.01 { fx.start = (fx.end - 0.02).max(0.0); }
             if fx != before {
                 self.project.drum_fx[selected] = fx;
@@ -431,7 +424,7 @@ impl VinteriaApp {
             }
         }
         if let Some(index) = active {
-            let r = Rect::from_min_size(pos2((strip.right() - 82.0).max(x), row_y), vec2(80.0, 26.0));
+            let r = Rect::from_min_size(pos2(side.left(), y), vec2(side.width(), 28.0));
             let hit = ui.interact(r, id.with("to_audio"), Sense::click()).on_hover_text("Свести клип в аудио");
             p.rect_filled(r, rr(7.0), if hit.hovered() { selected_fill() } else { card_fill() });
             p.text(r.center(), Align2::CENTER_CENTER, "В аудио", FontId::proportional(fs(11.0)), ink());
@@ -439,6 +432,18 @@ impl VinteriaApp {
                 self.m_stop(&ctx);
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("render_selection_job"), vec![index]));
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new(DRUM_OPEN), false));
+            }
+        }
+        if active.is_some() { y += 32.0; }
+        // the graph's tabs, one under another, level with the graph
+        if shown.is_none() {
+            let top = y.max(plot.top());
+            for (index, label) in labels.iter().enumerate() {
+                let r = Rect::from_min_size(pos2(side.left(), top + index as f32 * 32.0), vec2(side.width(), 28.0));
+                let hit = ui.interact(r, id.with(("graph_tab", index)), Sense::click());
+                p.rect_filled(r, rr(7.0), if graph == index as u8 { selected_fill() } else if hit.hovered() { card_fill() } else { Color32::TRANSPARENT });
+                p.text(r.center(), Align2::CENTER_CENTER, *label, FontId::proportional(fs(12.0)), if graph == index as u8 { ink() } else { muted() });
+                if hit.clicked() { graph = index as u8; }
             }
         }
 
