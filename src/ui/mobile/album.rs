@@ -12,6 +12,7 @@ pub(super) mod playlist_fx;
 mod patterns;
 mod piano_widgets;
 mod recording;
+mod plugin_picker;
 
 pub(super) const DRUM_OPEN: &str = "album_drum_open";
 const MIX_CHANNEL: &str = "album_mixer_selected_bus";
@@ -429,7 +430,9 @@ impl VinteriaApp {
         if ui.add(state_button("Опции",options_open)).on_hover_text("Опции плейлиста · Ctrl+Alt+O").clicked() {
             ctx.data_mut(|d| {if options_open {d.remove::<bool>(options_id);}else{d.insert_temp(options_id,true);}});
         }
+        self.album_plugin_button(ui);
         self.album_visual_button(ui);
+        self.album_plugin_picker(ctx);
     }
 
     /// The latest program or playlist message: a still line of text across the window, right above the player.

@@ -1711,6 +1711,14 @@ impl VinteriaApp {
                 d.remove::<usize>(destination_id);
             }
         });
+        self.m_plugin_apply(ui, destination, instrument, effect);
+        ui.data_mut(|d| { d.remove::<usize>(destination_id); });
+    }
+
+    /// Put the chosen built-in instrument (on a new or the given MIDI track) or effect (on the given track) in the project
+    /// and open the track settings on it.
+    pub(in crate::ui::mobile) fn m_plugin_apply(&mut self, ui: &mut Ui, destination: Option<usize>, instrument: Option<Track>, effect: Option<crate::fx::FxKind>) {
+        let destination_id = egui::Id::new("m_plugin_store_destination");
         let (lane, page): (usize, usize) = if let Some(track) = instrument {
             let lane = destination.unwrap_or_else(|| {
                 self.project.arrangement.add_track(crate::arrangement::TrackKind::Midi);
