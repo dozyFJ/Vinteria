@@ -129,10 +129,19 @@ fn show(ui: &mut Ui, p: &mut Project, st: &mut ArrState, dc: &mut DetailCtx, plu
                 let clip = st.sel_clip.filter(|&i| p.arrangement.clips.get(i)
                     .is_some_and(|clip| !clip.audio && clip.lane == lane));
                 let mut source = |source: &mut Ui, p: &mut Project| {
-                    let title = current.map_or(ru("Choose instrument"), |track| Inst::from_track(track).title());
+                    let title = current.map_or("＋ Добавить плагин".to_string(), |track| Inst::from_track(track).title().to_string());
                     let button = egui::Button::new(RichText::new(title).strong()).wrap_mode(egui::TextWrapMode::Wrap);
                     if source.add_sized([source.available_width(), 32.0], button).clicked() {
-                        open_panel(0);
+                        if current.is_some() {
+                            open_panel(0);
+                        } else {
+                            // an empty track: the user picks a plugin themselves in the Плагины window
+                            ctx.data_mut(|d| d.insert_temp(egui::Id::new("m_plugin_picker_open"), true));
+                        }
+                    }
+                    if current.is_none() {
+                        source.label(RichText::new("Пусто. Выбери инструмент в «Плагины».").small().color(DIM()));
+                        return;
                     }
                     let mut actions = |ui: &mut Ui, size: egui::Vec2| {
                         if ui.add(egui::Button::new(ru("Load WAV")).min_size(size)).clicked() { open_panel(1); }

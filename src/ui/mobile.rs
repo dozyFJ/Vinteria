@@ -9166,11 +9166,7 @@ impl VinteriaApp {
         match self.project.arrangement.kind(lane) {
             TrackKind::Midi => {
                 if arrangement_ui::new_midi_clip_at(&mut self.project, &mut self.arr, lane, start, TICKS_PER_BAR) {
-                    let track = &mut self.project.arrangement.tracks[lane];
-                    if track.blank {
-                        track.blank = false;
-                        track.instrument = Some(Track::Synth);
-                    }
+                    // the track stays empty (silent) until the user adds a plugin themselves
                 } else {
                     self.arr.msg = "There is no room for a MIDI clip at this position.".into();
                 }
