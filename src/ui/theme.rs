@@ -42,7 +42,8 @@ fn redden(colour: u32) -> u32 {
     if d < 1e-4 { return colour; }
     let mut h = if max == r { ((g - b) / d).rem_euclid(6.0) } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 } * 60.0;
     h = (h + 152.0).rem_euclid(360.0);
-    let (v, sat) = (max, d / max);
+    // dark surfaces keep only part of their colour: a red surface looks much stronger than a blue one
+    let (v, sat) = (max, d / max * if max < 0.75 { 0.42 } else { 1.0 });
     let f = |n: f32| { let k = (n + h / 60.0).rem_euclid(6.0); (v - v * sat * k.min(4.0 - k).clamp(0.0, 1.0)) };
     let to = |x: f32| (x * 255.0).round() as u32;
     (to(f(5.0)) << 16) | (to(f(3.0)) << 8) | to(f(1.0))
