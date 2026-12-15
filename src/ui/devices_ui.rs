@@ -129,7 +129,7 @@ fn show(ui: &mut Ui, p: &mut Project, st: &mut ArrState, dc: &mut DetailCtx, plu
                 let clip = st.sel_clip.filter(|&i| p.arrangement.clips.get(i)
                     .is_some_and(|clip| !clip.audio && clip.lane == lane));
                 let mut source = |source: &mut Ui, p: &mut Project| {
-                    let title = current.map_or("＋ Добавить плагин".to_string(), |track| Inst::from_track(track).title().to_string());
+                    let title = current.map_or("+ Добавить плагин".to_string(), |track| Inst::from_track(track).title().to_string());
                     let button = egui::Button::new(RichText::new(title).strong()).wrap_mode(egui::TextWrapMode::Wrap);
                     if source.add_sized([source.available_width(), 32.0], button).clicked() {
                         if current.is_some() {
@@ -312,7 +312,7 @@ fn show(ui: &mut Ui, p: &mut Project, st: &mut ArrState, dc: &mut DetailCtx, plu
                 ui.add_space(10.0);
                 if mobile_effects {
                     // no built-in list here: effects come from the Плагины window
-                    if super::mobile::p_button(ui, "＋ Добавить плагин", false, vec2(ui.available_width(), 42.0)).clicked() {
+                    if super::mobile::p_button(ui, "+ Добавить плагин", false, vec2(ui.available_width(), 42.0)).clicked() {
                         ui.data_mut(|d| d.insert_temp(egui::Id::new("m_plugin_picker_open"), true));
                     }
                 } else {

@@ -308,10 +308,29 @@ pub struct RetroNote {
     pub vel: u8,
 }
 
+/// A sticky note. `lane == None`: lies free in the Notes menu; `lane` only: on the track; `lane` + `start`: on the clip that starts there.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sticky {
+    pub text: String,
+    pub color: u8,
+    #[serde(default)]
+    pub lane: Option<usize>,
+    #[serde(default)]
+    pub start: Option<u32>,
+}
+
+pub const STICKY_COLORS: [(u8, u8, u8); 6] = [(255, 226, 110), (255, 160, 190), (150, 225, 140), (130, 200, 255), (255, 175, 110), (200, 170, 255)];
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Project {
     pub name: String,
+    /// sticky notes: free, glued to a track (`lane`) or to a clip (`lane` + `start`)
+    #[serde(default)]
+    pub stickies: Vec<Sticky>,
+    /// the free-text notepad of the project
+    #[serde(default)]
+    pub notepad: String,
     /// Patterns: each one is its own arrangement (tracks + clips). The ACTIVE one lives in `arrangement`; the others are stored here.
     pub scenes: Vec<Scene>,
     pub active_scene: usize,
@@ -373,6 +392,8 @@ impl Default for Project {
             metronome: false,
             master_volume: 0.65,
             punch: 0.6,
+            stickies: Vec::new(),
+            notepad: String::new(),
             master_auto: Vec::new(),
             duck: vec![0.0; crate::mixer::NUM_INSERTS],
             song_mode: false,

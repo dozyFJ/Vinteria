@@ -1856,6 +1856,9 @@ fn timeline(ui: &mut Ui, project: &mut Project, st: &mut ArrState, shared: &Shar
             let r = Rect::from_min_size(pos2(gx + c.start as f32 * px_t, gy + y_of(c.lane)), vec2(c.len as f32 * px_t, lane_h())).shrink2(vec2(1.0, 3.0));
             let now = (playing && pos >= c.start && pos < c.end_tick()).then(|| (pos - c.start) as f32);
             paint_clip(&p, r, project, c, st.is_sel(ci), st.bar_w, now);
+            if !project.stickies.is_empty() {
+                super::mobile::album::notes::clip_widgets(ui, &p, project, c.lane, c.start, r);
+            }
         }
         // lane names ride on the lanes (the track list itself lives in the Patterns panel on the left)
         for l in 0..lanes {

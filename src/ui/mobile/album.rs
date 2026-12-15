@@ -13,6 +13,7 @@ mod patterns;
 mod piano_widgets;
 mod recording;
 mod plugin_picker;
+pub(in crate::ui) mod notes;
 
 pub(super) const DRUM_OPEN: &str = "album_drum_open";
 const MIX_CHANNEL: &str = "album_mixer_selected_bus";
@@ -433,6 +434,7 @@ impl VinteriaApp {
         self.album_plugin_button(ui);
         self.album_visual_button(ui);
         self.album_plugin_picker(ctx);
+        self.album_notes_panel(ctx);
     }
 
     /// The latest program or playlist message: a still line of text across the window, right above the player.
@@ -595,6 +597,7 @@ impl VinteriaApp {
                     self.m_dock_transport_buttons(ui,ctx);
                     #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
                     self.album_screen_controls(ui);
+                    self.album_notes_button(ui);
                     ui.add_space(6.0);
                     self.m_studio_tempo(ui,68.0,true,false);
                     ui.add_space(10.0);

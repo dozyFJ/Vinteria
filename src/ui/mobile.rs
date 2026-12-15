@@ -4,7 +4,7 @@ use super::*;
 use crate::mixer::{NUM_CH, NUM_INSERTS};
 use crate::sequencer::{DRUM_NAMES, NUM_DRUMS, TICKS_PER_STEP};
 use egui::{Align2, FontId, Frame, Margin, Painter, Pos2, Rect, Response, RichText, Sense, Shape, Ui};
-mod album;
+pub(in crate::ui) mod album;
 pub(in crate::ui) use album::rail_slider;
 
 const TOUCH: f32 = 44.0;
@@ -264,6 +264,7 @@ fn logo(ui: &Ui, rect: Rect) {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Icon {
+    Note,
     Folder,
     Camera,
     Clock,
@@ -516,6 +517,13 @@ fn icon(p: &Painter, kind: Icon, c: Pos2, col: Color32) {
         Icon::Pause => {
             for x in [-3.0, 3.0] {
                 p.rect_filled(Rect::from_center_size(c + vec2(x, 0.0), vec2(3.0, 13.0)), 1.0, col);
+            }
+        }
+        Icon::Note => {
+            let paper = Rect::from_center_size(c, vec2(15.0, 17.0));
+            p.rect_stroke(paper, 2.0, Stroke::new(1.6, col));
+            for y in [-3.0, 0.5, 4.0] {
+                p.line_segment([c + vec2(-4.0, y), c + vec2(4.0 - if y > 3.0 { 3.0 } else { 0.0 }, y)], Stroke::new(1.3, col));
             }
         }
         Icon::Camera => {
@@ -7529,6 +7537,7 @@ impl VinteriaApp {
                         album::playlist_fx::clip_glow(&p, r, lane_col(c.lane), pulse);
                     }
                 }
+                if !self.project.stickies.is_empty() && !locked { album::notes::clip_widgets(ui, &p, &self.project, c.lane, c.start, r); }
                 } else {
                     let pastel = if c.audio { argb(0xFFD6EEF5) } else { argb(0xFFDED1F3) };
                     let fill = tint(col, pastel, if MobileTheme::current() == MobileTheme::Day { 0.42 } else { 0.38 });
@@ -8146,6 +8155,9 @@ impl VinteriaApp {
                             labels.circle_filled(button_rect.center() + vec2(offset, 0.0), 1.4, dot_color);
                         }
                     }
+                }
+                if !self.project.stickies.is_empty() && row.height() > 70.0 {
+                    album::notes::sticky_badges(ui, &labels, &self.project, lane, None, pos2(row.right() - 8.0, row.top() + 26.0));
                 }
                 if tracks_on_left && !track.playlist_locked {
                     let has_lanes = !track.auto_vol.is_empty() || !track.fx_automation.is_empty();
