@@ -27,7 +27,7 @@ impl Visual {
     pub(in crate::ui::mobile) fn any(self) -> bool { self.glow || self.shake || self.flash || self.sparks || self.pixels }
 }
 
-/// Where the Playlist is thrown to on this frame: hardest on the beat.
+/// Where the Playlist is thrown to on this frame: hardest on a hit.
 pub(in crate::ui::mobile) fn shake_offset(visual: Visual, pulse: Pulse) -> egui::Vec2 {
     let force = visual.strength * 9.0 * pulse.beat * (0.4 + 0.6 * pulse.level);
     vec2((pulse.time * 91.0).sin(), (pulse.time * 73.0).cos()) * force
@@ -38,8 +38,10 @@ pub(in crate::ui::mobile) fn shake_offset(visual: Visual, pulse: Pulse) -> egui:
 pub(in crate::ui::mobile) struct Pulse {
     /// 0..1, the loudness of the mix: up at once, down slowly
     pub level: f32,
-    /// 1 on the beat, fading to 0 before the next
+    /// 1 on a hit in the sound, fading after it
     pub beat: f32,
+    /// counts the hits
+    pub hits: u32,
     /// seconds, for what moves by itself
     pub time: f32,
     pub glow: bool,
@@ -87,16 +89,16 @@ pub(in crate::ui::mobile) fn clip_glow(p: &egui::Painter, clip: Rect, color: Col
     }
 }
 
-/// Square pixels that burst over the Playlist on every beat and fade before the next.
-fn pixel_burst(p: &egui::Painter, area: Rect, colors: &[Color32], beat_number: u32, pulse: Pulse, strength: f32) {
+/// Square pixels that burst over the Playlist on every hit in the sound and fade after it.
+fn pixel_burst(p: &egui::Painter, area: Rect, colors: &[Color32], pulse: Pulse, strength: f32) {
     let cell = 16.0;
     let columns = (area.width() / cell).max(1.0) as u32;
     let rows = (area.height() / cell).max(1.0) as u32;
     let count = (60.0 + 340.0 * strength * (0.4 + 0.6 * pulse.level)) as u32;
     let fade = pulse.beat.sqrt();
     for i in 0..count {
-        // the same pixels for the whole beat, new ones on the next
-        let mut n = (beat_number.wrapping_mul(0x9E37_79B9) ^ i.wrapping_mul(0x85EB_CA6B)).wrapping_add(0x1656_67B1);
+        // the same pixels until the next hit, then new ones
+        let mut n = (pulse.hits.wrapping_mul(0x9E37_79B9) ^ i.wrapping_mul(0x85EB_CA6B)).wrapping_add(0x1656_67B1);
         n = (n ^ (n >> 15)).wrapping_mul(0x2C1B_3C6D);
         n ^= n >> 13;
         let size = cell * if n % 9 == 0 { 2.0 } else { 1.0 };
@@ -109,7 +111,7 @@ fn pixel_burst(p: &egui::Painter, area: Rect, colors: &[Color32], beat_number: u
 
 impl VinteriaApp {
     /// None while the switch is off or nothing plays.
-    pub(in crate::ui::mobile) fn playlist_pulse(&self, ctx: &egui::Context, tick: u32, playing: bool) -> Option<Pulse> {
+    pub(in crate::ui::mobile) fn playlist_pulse(&mut self, ctx: &egui::Context, playing: bool) -> Option<Pulse> {
         let visual = Visual::load(ctx);
         if !playing || !visual.any() { return None; }
         let peak = self.shared.peak(crate::mixer::NUM_STRIPS);
@@ -118,12 +120,13 @@ impl VinteriaApp {
         let fall = ctx.input(|i| i.stable_dt).min(0.1) * 2.5;
         let level = heard.max(ctx.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0) - fall);
         ctx.data_mut(|d| d.insert_temp(id, level));
-        let beat = TICKS_PER_BAR / 4;
-        let left = 1.0 - (tick % beat) as f32 / beat as f32;
-        Some(Pulse { level, beat: left * left, time: ctx.input(|i| i.time % 1000.0) as f32, glow: visual.glow, sparks: visual.sparks })
+        // the beat comes from what is actually heard, not from the tempo: a break stays calm, a drop hits hard
+        let heard = super::super::visualizer::hear(ctx, &mut self.viz, &self.shared, self.audio.sample_rate as f32);
+        let beat = heard.punch * heard.punch * (0.55 + 0.45 * heard.bass);
+        Some(Pulse { level, beat, hits: heard.hits, time: ctx.input(|i| i.time % 1000.0) as f32, glow: visual.glow, sparks: visual.sparks })
     }
 
-    /// The Playlist with what "Визуал" does to the whole of it: the shake and the flash on the beat.
+    /// The Playlist with what "Визуал" does to the whole of it: the shake and the flash on a hit.
     pub(in crate::ui::mobile) fn album_playlist_alive(&mut self, ui: &mut Ui) {
         let visual = Visual::load(ui.ctx());
         let layer = ui.layer_id();
@@ -132,7 +135,7 @@ impl VinteriaApp {
         if !(visual.shake || visual.flash || visual.pixels) { return; }
         let pos = self.playhead_tick(ui.ctx());
         let playing = self.playing() && self.project.song_mode;
-        let Some(pulse) = self.playlist_pulse(ui.ctx(), pos, playing) else { return; };
+        let Some(pulse) = self.playlist_pulse(ui.ctx(), playing) else { return; };
         if visual.flash {
             ui.painter().rect_filled(ui.max_rect(), 0.0, p_accent().gamma_multiply(0.16 * visual.strength * pulse.beat * pulse.beat));
         }
@@ -141,7 +144,7 @@ impl VinteriaApp {
                 .filter(|c| !c.mute && (c.start..c.end_tick()).contains(&pos) && !self.project.arrangement.silent(c.lane))
                 .map(|c| lane_col(c.lane)).collect();
             if colors.is_empty() { colors.push(p_accent()); }
-            pixel_burst(ui.painter(), ui.max_rect(), &colors, pos / (TICKS_PER_BAR / 4), pulse, visual.strength);
+            pixel_burst(ui.painter(), ui.max_rect(), &colors, pulse, visual.strength);
         }
         if visual.shake {
             let offset = shake_offset(visual, pulse);
@@ -163,7 +166,7 @@ impl VinteriaApp {
             ui.set_min_width(190.0);
             super::check(ui, &mut visual.glow, "Свет и волны");
             super::check(ui, &mut visual.shake, "Тряска");
-            super::check(ui, &mut visual.flash, "Вспышки на долю");
+            super::check(ui, &mut visual.flash, "Вспышки в удар");
             super::check(ui, &mut visual.sparks, "Искры");
             super::check(ui, &mut visual.pixels, "Пиксели в бит");
             ui.separator();

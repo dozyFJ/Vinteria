@@ -34,6 +34,11 @@ pub struct VizState {
     beat: f32,
     cooldown: f32,
     energy: f32,
+    avg_energy: f32,
+    /// a hit in the sound (kick, snare, a stab): 1 when it lands, then fading
+    punch: f32,
+    punch_wait: f32,
+    hits: u32,
     t: f32,
     particles: Vec<Particle>,
     seed: u32,
@@ -57,6 +62,10 @@ impl VizState {
             beat: 0.0,
             cooldown: 0.0,
             energy: 0.0,
+            avg_energy: 0.0,
+            punch: 0.0,
+            punch_wait: 0.0,
+            hits: 0,
             t: 0.0,
             particles: vec![],
             seed: 12345,
@@ -114,7 +123,31 @@ impl VizState {
             self.cooldown = 0.16;
         }
         self.beat = (self.beat - dt * 3.2).max(0.0);
+        self.punch = (self.punch - dt * 3.6).max(0.0);
+        self.punch_wait -= dt;
+        let kick = self.bass > self.avg_bass * 1.12 + 0.03 && self.bass > 0.25;
+        let stab = self.energy > self.avg_energy * 1.12 + 0.02 && self.energy > 0.12;
+        if (kick || stab) && self.punch_wait <= 0.0 {
+            self.punch = if kick { 1.0 } else { 0.7 };
+            self.punch_wait = 0.14;
+            self.hits = self.hits.wrapping_add(1);
+        }
+        self.avg_energy += (self.energy - self.avg_energy) * 0.08;
     }
+}
+
+/// What the master output sounds like on this frame, for effects that follow the track.
+pub struct Heard {
+    /// 1 on a hit, fading after it
+    pub punch: f32,
+    pub bass: f32,
+    /// counts the hits, so each one can look different
+    pub hits: u32,
+}
+
+pub fn hear(ctx: &egui::Context, st: &mut VizState, shared: &Shared, sr: f32) -> Heard {
+    master_bands(ctx, st, shared, sr);
+    Heard { punch: st.punch, bass: st.bass, hits: st.hits }
 }
 
 /// In-place iterative radix-2 FFT.

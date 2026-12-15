@@ -7306,7 +7306,7 @@ impl VinteriaApp {
             };
             let mut box_hits = Vec::new();
             let mut selected_tap = None;
-            let pulse = self.playlist_pulse(ui.ctx(), pos, playing);
+            let pulse = self.playlist_pulse(ui.ctx(), playing);
             p.rect_filled(rect, 0.0, p_bg());
             for (index, item) in rows.iter().enumerate() {
                 let y = gy + index as f32 * lane_h;
