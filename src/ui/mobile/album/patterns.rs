@@ -43,7 +43,10 @@ impl VinteriaApp {
                 // the title line is as high as the top bar beside it
                 let top = ui.cursor().top();
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("Паттерны").size(fs(18.0)).strong().color(ink()));
+                    // the same head as the equalizer section below: a colour mark and a 14 pt title
+                    let (mark, _) = ui.allocate_exact_size(vec2(4.0, 18.0), Sense::hover());
+                    ui.painter().rect_filled(mark, 2.0, p_accent());
+                    ui.label(RichText::new("Паттерны").size(fs(14.0)).strong().color(ink()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(egui::Button::new(RichText::new("›").size(fs(18.0))).min_size(vec2(28.0, 28.0)))
                             .on_hover_text("Свернуть панель").clicked() {
@@ -63,20 +66,6 @@ impl VinteriaApp {
                     });
                 });
                 ui.spacing_mut().item_spacing.y = 0.0;
-                // the main arrangement: everything else lives inside it
-                let (rect, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-                let p = ui.painter();
-                let body = row_card(p, rect, p_accent(), main_open, hit.hovered());
-                let c = pos2(body.left() + 17.0, body.center().y);
-                let arrow = if folded { [vec2(-3.0, -5.0), vec2(4.0, 0.0), vec2(-3.0, 5.0)] } else { [vec2(-5.0, -3.0), vec2(5.0, -3.0), vec2(0.0, 4.0)] };
-                p.add(Shape::convex_polygon(arrow.map(|offset| c + offset).to_vec(), muted(), Stroke::NONE));
-                playlist_label(p, Rect::from_min_max(pos2(body.left() + 30.0, body.top()), body.max), body.center().y,
-                    "Основная аранжировка", ink());
-                // the arrow folds the list, the rest of the row opens the arrangement
-                if hit.clicked() {
-                    if hit.interact_pointer_pos().is_some_and(|at| at.x < rect.left() + 30.0) { folded = !folded; }
-                    else if !main_open { action = Some(Action::OpenMain); }
-                }
                 egui::ScrollArea::vertical().id_salt("album_patterns_list").auto_shrink([false, true])
                     .max_height((ui.available_height() - 48.0).max(60.0)).show(ui, |ui| {
                         if folded { return; }
@@ -88,8 +77,7 @@ impl VinteriaApp {
                             let (row, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
                             let color = lane_col(number);
                             number += 1;
-                            // indented: the patterns live inside the arrangement above
-                            let inset = Rect::from_min_max(pos2(row.left() + 14.0, row.top()), row.max);
+                                                        let inset = row;
                             let card = row_card(ui.painter(), inset, color, current, hit.hovered());
                             // the live arrangement belongs to the open pattern, its slot in the list is empty
                             let arrangement = if current { &self.project.arrangement } else { &self.project.scenes[index].arrangement };
@@ -141,11 +129,10 @@ impl VinteriaApp {
                         }
                     });
                 ui.add_space(8.0);
-                // shaped like the browser's category chips
-                let new = egui::Button::new(RichText::new("+  Новый паттерн").size(fs(12.0)).color(ink()))
-                    .fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, outline())).rounding(rr(13.0))
-                    .min_size(vec2(ui.available_width(), 28.0));
-                if ui.add(new).clicked() { action = Some(Action::New); folded = false; }
+                // a filled button like the ones in the mixer section
+                let width = ui.available_width();
+                let new_clicked = p_button(ui, "+ Новый паттерн", false, vec2(width, 32.0)).clicked();
+                if new_clicked { action = Some(Action::New); folded = false; }
             });
         if let Some(Action::Rename(index)) = action {
             self.m_playlist_undo_step();
