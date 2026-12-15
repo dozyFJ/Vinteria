@@ -7,6 +7,9 @@ use crate::sequencer::MAX_STEPS;
 const NAMES_W: f32 = 156.0;
 const RULER_H: f32 = 40.0;
 /// The left column: the pad's settings beside the lanes, the graph's tabs beside the graph.
+const STRIP_ROW: f32 = 30.0;
+const STRIP_H: f32 = STRIP_ROW * 2.0 + 12.0;
+#[allow(dead_code)]
 const SIDE_W: f32 = 104.0;
 const PLOT_H: f32 = 150.0;
 const MIN_STEP_W: f32 = 15.0;
@@ -152,18 +155,19 @@ impl VinteriaApp {
 
         let (full, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
         // everything else stands to the right of the column with the pad's settings
-        let view = full.with_min_x(full.left() + SIDE_W);
+        let view = full;
+        let strip = Rect::from_min_max(pos2(view.left(), view.bottom() - STRIP_H), view.max);
         // one pad can be opened: its mini Piano Roll stands under its lane and takes the place of the graph
         let open_id = egui::Id::new("m_drum_roll_lane");
         let mut open = ctx.data(|d| d.get_temp::<usize>(open_id)).filter(|lane| *lane < NUM_DRUMS);
-        let lane_h = if open.is_some() { 52.0 } else { ((view.height() - RULER_H - PLOT_H) / NUM_DRUMS as f32).clamp(52.0, 84.0) };
-        let roll_h = if open.is_some() { (view.height() - RULER_H - lane_h * NUM_DRUMS as f32 - 4.0).clamp(130.0, 600.0) } else { 0.0 };
+        let lane_h = if open.is_some() { 52.0 } else { ((view.height() - RULER_H - PLOT_H - STRIP_H) / NUM_DRUMS as f32).clamp(52.0, 84.0) };
+        let roll_h = if open.is_some() { (view.height() - RULER_H - STRIP_H - lane_h * NUM_DRUMS as f32 - 4.0).clamp(110.0, 600.0) } else { 0.0 };
         let grid = Rect::from_min_max(pos2(view.left() + NAMES_W, view.top() + RULER_H),
             pos2(view.right(), view.top() + RULER_H + lane_h * NUM_DRUMS as f32 + roll_h));
         let shown = open;
         let row_top = move |lane: usize| grid.top() + lane as f32 * lane_h + if shown.is_some_and(|o| lane > o) { roll_h } else { 0.0 };
         let plot = Rect::from_min_max(pos2(grid.left(), grid.bottom() + 6.0),
-            pos2(grid.right(), view.bottom().max(grid.bottom() + 30.0)));
+            pos2(grid.right(), (strip.top() - 4.0).max(grid.bottom() + 30.0)));
         let step_w = (grid.width() / len as f32).max(MIN_STEP_W);
         let max_offset = (len as f32 * step_w - grid.width()).max(0.0);
         let offset_id = id.with("offset");
@@ -386,52 +390,69 @@ impl VinteriaApp {
             self.album_drum_roll(ui, lane, drum_roll::RollSpace { area, steps_left: grid.left(), step_w, offset, len });
         }
 
-        // the left column: the pad's own settings beside the lanes, what the graph shows beside the graph
-        let side = Rect::from_min_max(full.min, pos2(view.left() - 6.0, full.bottom()));
-        p.rect_filled(side, 0.0, bar_fill());
-        // the column reads as a nav menu: every block of it starts with a header
-        let head = |r: Rect, title: &str| {
-            p.rect_filled(r, 0.0, tint(bar_fill(), p_accent(), 0.24));
-            p.hline(r.x_range(), r.bottom(), Stroke::new(2.0, p_accent()));
-            p.text(r.center(), Align2::CENTER_CENTER, title, FontId::proportional(fs(12.0)), ink());
-        };
-        head(Rect::from_min_size(side.min, vec2(side.width(), RULER_H)), DRUM_NAMES[selected]);
+        // the bottom panel, built like the mixer's: the pad's own settings and the graph's tabs as cards
+        p.rect_filled(strip, 0.0, bar_fill());
+        p.hline(strip.x_range(), strip.top(), Stroke::new(2.0, p_accent()));
         let labels = ["Velocity", "Pan", "Pitch", "Chance"].map(ru);
-        let mut y = view.top() + RULER_H + 2.0;
-        // drag a value sideways; a double click resets it
-        let knob = |ui: &mut Ui, y: &mut f32, key: &str, title: &str, value: &mut f32, low: f32, high: f32, rest: f32| {
-            let r = Rect::from_min_size(pos2(side.left(), *y), vec2(side.width(), 28.0));
+        let gap = 4.0;
+        let cell = |row: usize, index: usize, count: usize, span: usize| {
+            let width = (strip.width() - gap * (count as f32 + 1.0)) / count as f32;
+            Rect::from_min_size(pos2(strip.left() + gap + index as f32 * (width + gap), strip.top() + gap + row as f32 * (STRIP_ROW + gap)),
+                vec2(width * span as f32 + gap * (span as f32 - 1.0), STRIP_ROW))
+        };
+        // first row: the selected pad and the tabs of the graph
+        let name = cell(0, 0, 6, 2);
+        p.rect_filled(name, rr(7.0), tint(bar_fill(), p_accent(), 0.24));
+        p.rect_filled(Rect::from_min_size(name.min, vec2(3.0, name.height())), rr(1.5), lane_col(selected));
+        p.text(name.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, DRUM_NAMES[selected], FontId::proportional(fs(13.0)), ink());
+        if shown.is_none() {
+            for (index, label) in labels.iter().enumerate() {
+                let r = cell(0, 2 + index, 6, 1);
+                let hit = ui.interact(r, id.with(("graph_tab", index)), Sense::click());
+                let on = graph == index as u8;
+                p.rect_filled(r, rr(7.0), if on { selected_fill() } else if hit.hovered() { tint(card_fill(), p_accent(), 0.12) } else { card_fill() });
+                if on { p.rect_filled(Rect::from_min_size(r.left_bottom() + vec2(6.0, -3.0), vec2(r.width() - 12.0, 2.0)), 1.0, p_accent()); }
+                p.text(r.center(), Align2::CENTER_CENTER, *label, FontId::proportional(fs(12.0)), if on { ink() } else { muted() });
+                if hit.clicked() { graph = index as u8; }
+            }
+        }
+        // second row: drag a value sideways, a double click resets it
+        let has_sample = self.project.drum_samples[selected].is_some();
+        let cells = 2 + if has_sample { 3 } else { 0 } + usize::from(active.is_some());
+        let mut slot = 0usize;
+        let knob = |ui: &mut Ui, slot: &mut usize, key: &str, title: &str, value: &mut f32, low: f32, high: f32, rest: f32| {
+            let r = cell(1, *slot, cells, 1);
+            *slot += 1;
             let hit = ui.interact(r, id.with(("pad", key)), Sense::click_and_drag());
             if hit.dragged() { *value = (*value + hit.drag_delta().x * (high - low) / 200.0).clamp(low, high); }
             if hit.double_clicked() { *value = rest; }
             p.rect_filled(r, rr(7.0), card_fill());
             let t = (*value - low) / (high - low);
-            p.rect_filled(Rect::from_min_size(r.left_bottom() + vec2(4.0, -4.0), vec2((r.width() - 8.0) * t, 2.0)), 1.0, lane_col(selected));
-            p.text(r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, format!("{title} {:.0}%", *value * 100.0), FontId::proportional(fs(11.0)), ink());
-            *y += 32.0;
+            p.rect_filled(Rect::from_min_size(r.left_bottom() + vec2(5.0, -5.0), vec2((r.width() - 10.0) * t, 3.0)), 1.5, lane_col(selected));
+            p.text(r.center() - vec2(0.0, 2.0), Align2::CENTER_CENTER, format!("{title} {:.0}%", *value * 100.0), FontId::proportional(fs(11.0)), ink());
         };
         let mut pan = self.project.channels[selected].pan;
-        knob(ui, &mut y, "pan", "Пан", &mut pan, -1.0, 1.0, 0.0);
+        knob(ui, &mut slot, "pan", "Пан", &mut pan, -1.0, 1.0, 0.0);
         if pan != self.project.channels[selected].pan {
             self.project.channels[selected].pan = pan;
             self.publish_edits();
         }
         let mut swing = self.project.swing;
-        knob(ui, &mut y, "swing", "Свинг", &mut swing, 0.0, 1.0, 0.0);
+        knob(ui, &mut slot, "swing", "Свинг", &mut swing, 0.0, 1.0, 0.0);
         if swing != self.project.swing {
             self.project.swing = swing;
             self.publish_edits();
         }
-        if self.project.drum_samples[selected].is_some() {
+        if has_sample {
             let before = self.project.drum_fx[selected];
             let mut fx = before;
-            knob(ui, &mut y, "start", "Старт", &mut fx.start, 0.0, 0.9, 0.0);
-            knob(ui, &mut y, "fade", "Фейд", &mut fx.fade_out, 0.0, 1.0, 0.0);
-            let r = Rect::from_min_size(pos2(side.left(), y), vec2(side.width(), 28.0));
+            knob(ui, &mut slot, "start", "Старт", &mut fx.start, 0.0, 0.9, 0.0);
+            knob(ui, &mut slot, "fade", "Фейд", &mut fx.fade_out, 0.0, 1.0, 0.0);
+            let r = cell(1, slot, cells, 1);
+            slot += 1;
             if ui.interact(r, id.with("reverse"), Sense::click()).on_hover_text("Проиграть сэмпл задом наперёд").clicked() { fx.reverse = !fx.reverse; }
             p.rect_filled(r, rr(7.0), if fx.reverse { selected_fill() } else { card_fill() });
             p.text(r.center(), Align2::CENTER_CENTER, "Реверс", FontId::proportional(fs(11.0)), ink());
-            y += 32.0;
             if fx.start >= fx.end - 0.01 { fx.start = (fx.end - 0.02).max(0.0); }
             if fx != before {
                 self.project.drum_fx[selected] = fx;
@@ -444,7 +465,7 @@ impl VinteriaApp {
             }
         }
         if let Some(index) = active {
-            let r = Rect::from_min_size(pos2(side.left(), y), vec2(side.width(), 28.0));
+            let r = cell(1, slot, cells, 1);
             let hit = ui.interact(r, id.with("to_audio"), Sense::click()).on_hover_text("Свести клип в аудио");
             p.rect_filled(r, rr(7.0), if hit.hovered() { selected_fill() } else { card_fill() });
             p.text(r.center(), Align2::CENTER_CENTER, "В аудио", FontId::proportional(fs(11.0)), ink());
@@ -452,22 +473,6 @@ impl VinteriaApp {
                 self.m_stop(&ctx);
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("render_selection_job"), vec![index]));
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new(DRUM_OPEN), false));
-            }
-        }
-        if active.is_some() { y += 32.0; }
-        // the graph's tabs: a menu under its own header, level with the graph
-        if shown.is_none() {
-            let top = y.max(plot.top());
-            head(Rect::from_min_size(pos2(side.left(), top), vec2(side.width(), 28.0)), "График");
-            for (index, label) in labels.iter().enumerate() {
-                let r = Rect::from_min_size(pos2(side.left(), top + 28.0 + index as f32 * 28.0), vec2(side.width(), 28.0));
-                let hit = ui.interact(r, id.with(("graph_tab", index)), Sense::click());
-                let on = graph == index as u8;
-                p.rect_filled(r, 0.0, if on { selected_fill() } else if hit.hovered() { card_fill() } else { Color32::TRANSPARENT });
-                if on { p.rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), 0.0, p_accent()); }
-                p.hline(r.x_range(), r.bottom(), Stroke::new(1.0, surface_edge()));
-                p.text(r.center(), Align2::CENTER_CENTER, *label, FontId::proportional(fs(12.0)), if on { ink() } else { muted() });
-                if hit.clicked() { graph = index as u8; }
             }
         }
 
