@@ -24,6 +24,42 @@ impl VinteriaApp {
         });
     }
 
+    /// "Запись экрана": the window with the sound of the DAW goes into a video file.
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    pub(super) fn album_screen_controls(&mut self, ui: &mut Ui) {
+        let on = self.screen_rec.is_some();
+        if studio_icon(ui, 40.0, Icon::Camera, on, if on { "Остановить запись экрана" } else { "Записать экран со звуком" }).clicked() {
+            if on {
+                self.screen_record_stop();
+            } else {
+                match crate::screen_rec::ScreenRecorder::start(&self.shared, self.audio.sample_rate) {
+                    Ok(recorder) => { self.screen_rec = Some(recorder); self.status = "Идёт запись экрана".into(); }
+                    Err(error) => self.status = error,
+                }
+            }
+        }
+        if studio_icon(ui, 34.0, Icon::Folder, false, "Папка с записями экрана").clicked() { crate::screen_rec::open_folder(); }
+        if let Some(recorder) = &self.screen_rec {
+            let seconds = recorder.seconds();
+            ui.label(RichText::new(format!("● {:02}:{:02}", seconds / 60, seconds % 60)).monospace().size(fs(13.0)).color(RED));
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    fn screen_record_stop(&mut self) {
+        let Some(recorder) = self.screen_rec.take() else { return; };
+        self.status = match recorder.stop() {
+            Ok(path) => format!("Видео сохранено: {}", path.display()),
+            Err(error) => error,
+        };
+    }
+
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    pub(in crate::ui) fn screen_record_tick(&mut self, ctx: &egui::Context) {
+        if self.screen_rec.as_ref().is_some_and(|recorder| recorder.failed()) { self.screen_record_stop(); }
+        if let Some(recorder) = &mut self.screen_rec { recorder.tick(ctx, &self.shared); }
+    }
+
     /// Start recording what was chosen, or stop it.
     fn album_record(&mut self, ctx: &egui::Context) {
         if self.record {

@@ -15,6 +15,8 @@ pub mod instruments;
 pub mod midi_in;
 pub mod mixer;
 pub mod piano_roll;
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+pub mod screen_rec;
 pub mod project;
 pub mod sequencer;
 pub mod session;

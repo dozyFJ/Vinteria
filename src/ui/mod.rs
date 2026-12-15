@@ -332,6 +332,9 @@ pub struct VinteriaApp {
     arr: arrangement_ui::ArrState,
     lib: library::Library,
     viz: visualizer::VizState,
+    /// "Запись экрана" while it runs
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    screen_rec: Option<crate::screen_rec::ScreenRecorder>,
     inst: instruments_ui::Inst,
     show_help: bool,
     browser_open: bool,
@@ -454,6 +457,8 @@ impl VinteriaApp {
             arr: arrangement_ui::ArrState::new(),
             lib,
             viz: visualizer::VizState::new(),
+            #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+            screen_rec: None,
             inst: instruments_ui::Inst::Poly,
             show_help: false,
             browser_open: true,
@@ -2434,6 +2439,9 @@ impl eframe::App for VinteriaApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // closing with unsaved work keeps a copy in the Backups folder
         self.backup_if_dirty();
+        // a video that is still being recorded gets its ending, or it could not be played
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        if let Some(recorder) = self.screen_rec.take() { let _ = recorder.stop(); }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -2460,6 +2468,8 @@ impl eframe::App for VinteriaApp {
         }
         paint_glass_background(ctx);
         self.audio.keep_alive();
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        self.screen_record_tick(ctx);
         crate::silence_system_beeps();
         self.check_update(ctx);
         self.toasts_ui(ctx);

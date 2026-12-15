@@ -590,6 +590,8 @@ impl VinteriaApp {
                     let playing=self.m_transport_playing(ctx);
                     if studio_icon(ui,40.0,if playing{Icon::Pause}else{Icon::Play},true,"Play / Pause · Space").clicked(){self.m_toggle_play(ctx);}
                     self.m_dock_transport_buttons(ui,ctx);
+                    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+                    self.album_screen_controls(ui);
                     ui.add_space(6.0);
                     self.m_studio_tempo(ui,68.0,true,false);
                     ui.add_space(10.0);

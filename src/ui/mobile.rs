@@ -265,6 +265,7 @@ fn logo(ui: &Ui, rect: Rect) {
 #[derive(Clone, Copy, PartialEq)]
 enum Icon {
     Folder,
+    Camera,
     Clock,
     Layout,
     Wave,
@@ -516,6 +517,11 @@ fn icon(p: &Painter, kind: Icon, c: Pos2, col: Color32) {
             for x in [-3.0, 3.0] {
                 p.rect_filled(Rect::from_center_size(c + vec2(x, 0.0), vec2(3.0, 13.0)), 1.0, col);
             }
+        }
+        Icon::Camera => {
+            let body = Rect::from_min_size(c + vec2(-9.0, -6.0), vec2(12.0, 12.0));
+            p.rect_stroke(body, 2.0, Stroke::new(1.6, col));
+            p.add(Shape::convex_polygon(vec![pos2(c.x + 4.0, c.y), pos2(c.x + 10.0, c.y - 5.0), pos2(c.x + 10.0, c.y + 5.0)], col, Stroke::NONE));
         }
         Icon::Record => {
             p.circle_filled(c, 6.0, col);

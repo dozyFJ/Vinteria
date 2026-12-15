@@ -2855,6 +2855,7 @@ dependencies = [
  "serde",
  "serde_json",
  "web-time",
+ "windows 0.54.0",
  "winit",
 ]
 

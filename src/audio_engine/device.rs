@@ -12,6 +12,8 @@ use std::sync::Arc;
 pub const SCOPE_LEN: usize = 512;
 /// raw mono samples for the spectrum analyser / visualizer (power of two)
 pub const WAVE_LEN: usize = 8192;
+/// stereo frames of the mix kept for the screen recorder: well over a second, the UI takes them every frame
+const TAP_LEN: usize = 1 << 17;
 
 /// State shared between UI thread and audio thread. Only atomics / lock-free structures.
 pub struct Shared {
@@ -37,6 +39,9 @@ pub struct Shared {
     scope: Vec<AtomicU32>,
     wave: Vec<AtomicU32>,
     wave_idx: AtomicUsize,
+    tap: Vec<AtomicU32>,
+    /// frames written into `tap` since the start
+    tap_pos: AtomicUsize,
     scope_idx: AtomicUsize,
 }
 
@@ -63,6 +68,8 @@ impl Shared {
             scope: (0..SCOPE_LEN).map(|_| AtomicU32::new(0)).collect(),
             wave: (0..WAVE_LEN).map(|_| AtomicU32::new(0)).collect(),
             wave_idx: AtomicUsize::new(0),
+            tap: (0..TAP_LEN * 2).map(|_| AtomicU32::new(0)).collect(),
+            tap_pos: AtomicUsize::new(0),
             scope_idx: AtomicUsize::new(0),
         })
     }
@@ -77,6 +84,18 @@ impl Shared {
         let end = self.wave_idx.load(Ordering::Relaxed);
         let n = n.min(WAVE_LEN);
         (0..n).map(|i| f32::from_bits(self.wave[(end + WAVE_LEN - n + i) & (WAVE_LEN - 1)].load(Ordering::Relaxed))).collect()
+    }
+    /// The stereo mix since `from` (interleaved), which moves up to now.
+    pub fn tap_read(&self, from: &mut usize) -> Vec<f32> {
+        let end = self.tap_pos.load(Ordering::Acquire);
+        let start = if end.wrapping_sub(*from) > TAP_LEN / 2 { end.wrapping_sub(TAP_LEN / 2) } else { *from };
+        *from = end;
+        (0..end.wrapping_sub(start))
+            .flat_map(|i| {
+                let at = (start.wrapping_add(i) & (TAP_LEN - 1)) * 2;
+                [f32::from_bits(self.tap[at].load(Ordering::Relaxed)), f32::from_bits(self.tap[at + 1].load(Ordering::Relaxed))]
+            })
+            .collect()
     }
     pub fn scope_snapshot(&self) -> Vec<f32> {
         let idx = self.scope_idx.load(Ordering::Relaxed);
@@ -489,6 +508,9 @@ mod io {
                         }
                     }
                     self.shared.wave[self.wave_pos & (WAVE_LEN - 1)].store(((l + r) * 0.5).to_bits(), Ordering::Relaxed);
+                    let at = (self.wave_pos & (TAP_LEN - 1)) * 2;
+                    self.shared.tap[at].store(l.to_bits(), Ordering::Relaxed);
+                    self.shared.tap[at + 1].store(r.to_bits(), Ordering::Relaxed);
                     self.wave_pos = self.wave_pos.wrapping_add(1);
                     self.scope_counter += 1;
                     if self.scope_counter >= 16 {
@@ -515,6 +537,7 @@ mod io {
                 self.shared.session_queue[lane].store(q, Ordering::Relaxed);
             }
             self.shared.wave_idx.store(self.wave_pos & (WAVE_LEN - 1), Ordering::Relaxed);
+            self.shared.tap_pos.store(self.wave_pos, Ordering::Release);
             self.shared.gr.store(self.engine.take_gr().to_bits(), Ordering::Relaxed);
             // load: time spent on this buffer / time the buffer lasts, smoothed
             let avail = (out.len() / channels.max(1)) as f32 / self.engine.sr.max(1.0);
