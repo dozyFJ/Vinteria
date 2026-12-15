@@ -782,9 +782,10 @@ pub(super) fn album_audio_clip(ui: &mut Ui, project: &mut Project, state: &mut A
             super::toggle_button(ui, &mut clip.reverse, ru("Reverse"));
             super::toggle_button(ui, &mut clip.mute, "Без звука");
             let changed = (*bars * crate::sequencer::TICKS_PER_BAR as f32).round().max(1.0) as u32 != clip.len;
-            stretch = ui.add_enabled(changed, egui::Button::new(ru("Apply stretch")))
-                .on_hover_text("Звук станет этой длины, высота останется прежней")
-                .on_disabled_hover_text("Сначала поверни «Длина»").clicked();
+            // only offered once «Длина» was turned: a button that stays grey is just noise
+            if changed {
+                stretch = ui.button(ru("Apply stretch")).on_hover_text("Звук станет этой длины, высота останется прежней").clicked();
+            }
         });
         let clip = project.arrangement.clips[index];
         ui.horizontal_wrapped(|ui| {
@@ -982,11 +983,12 @@ pub(super) fn mobile_track_settings(
                                 let track = &mut project.arrangement.tracks[lane];
                                 super::widgets::knob(ui, "Дорожка", &mut track.volume, 0.0, 1.5, false,
                                     |v| if v < 0.001 { "-inf".to_owned() } else { format!("{:+.1} dB", super::widgets::db(v)) });
-                                if let Some(i) = clip {
-                                    clip_knobs(ui, i, project);
-                                } else if let Some(v) = step_knob(ui, egui::Id::new(("album_track_pitch", lane)), "Высота", track.transpose as f32,
-                                    (-24.0, 24.0), false, f32::round, |v| format!("{v:+.0} пт")) {
-                                    track.transpose = v as _;
+                                // the clip's own knobs (gain, pitch, fades) live in the Clip tab, not here
+                                if clip.is_none() {
+                                    if let Some(v) = step_knob(ui, egui::Id::new(("album_track_pitch", lane)), "Высота", track.transpose as f32,
+                                        (-24.0, 24.0), false, f32::round, |v| format!("{v:+.0} пт")) {
+                                        track.transpose = v as _;
+                                    }
                                 }
                             });
                         });

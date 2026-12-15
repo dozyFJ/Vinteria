@@ -759,17 +759,18 @@ impl VinteriaApp {
         let selection=[index];
         let step=self.arr.snap.max(1);
         let mut blocks=|ui:&mut Ui,app:&mut Self| {
-            block(ui,"Длина",stacked,|ui| {
+            // an audio clip has the «Длина» and «Высота» knobs in its sound panel: no second set of buttons for it
+            if !clip.audio {block(ui,"Длина",stacked,|ui| {
                 for (label,len) in [("− Короче",clip.len.saturating_sub(step).max(1)),("+ Длиннее",clip.len.saturating_add(step))] {
                     if ui.add_enabled(free && app.album_clip_fits(index,len),egui::Button::new(label)).on_hover_text("На шаг сетки").clicked() {app.album_clip_resize(index,len);}
                 }
-            });
-            block(ui,"Тон",stacked,|ui| {
+            });}
+            if !clip.audio {block(ui,"Тон",stacked,|ui| {
                 let tone=free && arrangement_ui::has_tone(&app.project,&clip);
                 if ui.add_enabled(tone,egui::Button::new(" − ")).on_hover_text("На полтона ниже · Shift+↓").clicked() {app.album_clip_tone(&selection,-1);}
                 ui.label(RichText::new(format!("{:+}",app.project.arrangement.clips[index].pitch)).monospace().color(ink()));
                 if ui.add_enabled(tone,egui::Button::new(" + ")).on_hover_text("На полтона выше · Shift+↑").clicked() {app.album_clip_tone(&selection,1);}
-            });
+            });}
             block(ui,"Клип",stacked,|ui| {
                 for (label,hint) in [("Дубль","Ctrl+D"),("Удалить","Delete")] {
                     if ui.add_enabled(free,egui::Button::new(label)).on_hover_text(hint).clicked() {
@@ -1228,11 +1229,7 @@ impl VinteriaApp {
                 if ui.add_sized(size,egui::Button::new(ru("Cancel"))).clicked() {ui.data_mut(|d|d.remove::<usize>(confirm_id));}
             });
         } else {
-            ui.horizontal(|ui| {
-                mute=ui.add_sized(size,state_button(if muted_track {"Выключена"} else {"Выключить"},muted_track))
-                    .on_hover_text(ru(if muted_track {"Enable track"} else {"Disable track"})).clicked();
-                soloed=ui.add_sized(size,state_button("Соло",solo)).on_hover_text(ru("Solo the track")).clicked();
-            });
+            // mute and solo are the M and S buttons on the track card: not repeated here
             ui.horizontal(|ui| {
                 lock=ui.add_sized(size,state_button(if locked {"Заблокирована"} else {"Заблокировать"},locked))
                     .on_hover_text(ru(if locked {"Unlock track"} else {"Lock track"})).clicked();
