@@ -148,6 +148,14 @@ impl VinteriaApp {
         egui::Area::new(egui::Id::new("album_voice_window")).order(egui::Order::Foreground).fixed_pos(screen.min).movable(false).show(ctx, |ui| {
             let (all, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             ui.painter().rect_filled(all, 0.0, Color32::from_black_alpha(150));
+            // layered waves in the accent colour rise with the voice (the idea of the AOS voice waves)
+            let heard = peaks.iter().rev().take(8).fold(0.0f32, |m, v| m.max(*v)).min(1.0).sqrt();
+            let id = egui::Id::new("album_voice_wave_level");
+            let level = heard.max(ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0) - ui.input(|i| i.stable_dt).min(0.1) * 1.6);
+            ui.ctx().data_mut(|d| d.insert_temp(id, level));
+            super::playlist_fx::rising_waves(ui.painter(), all, p_accent(), super::playlist_fx::Pulse {
+                level, beat: level * level, hits: 0, time: ui.input(|i| (i.time % 1000.0) as f32), glow: false, sparks: false,
+            }, 1.0);
             let size = vec2(640.0f32.min(screen.width() - 32.0), 330.0);
             let card = Rect::from_center_size(screen.center(), size);
             ui.painter().rect_filled(card, rr(14.0), surface_fill());
@@ -195,4 +203,35 @@ impl VinteriaApp {
         }
         ctx.request_repaint();
     }
+
+    /// The take that is being recorded, drawn on its track while it grows: a red block from where it began to the playhead,
+    /// with the sound as it comes in.
+    pub(in crate::ui::mobile) fn album_live_take(&self, p: &egui::Painter, lane_rect: Rect, gx: f32, bar_w: f32, position: u32, time: f64) {
+        if !(self.record && self.rec_mode == 1 && self.recorder.active()) { return; }
+        let x = |tick: u32| gx + tick as f32 / TICKS_PER_BAR as f32 * bar_w;
+        let (from, to) = (x(self.rec_from), x(position.max(self.rec_from)));
+        let block = Rect::from_min_max(pos2(from, lane_rect.top() + 3.0), pos2(to.max(from + 6.0), lane_rect.bottom() - 3.0))
+            .intersect(lane_rect);
+        if !block.is_positive() { return; }
+        let pulse = 0.5 + 0.5 * (time * 5.0).sin() as f32;
+        let p = p.with_clip_rect(block.expand(3.0));
+        p.rect_filled(block, 5.0, RED.gamma_multiply(0.20 + 0.08 * pulse));
+        p.rect_stroke(block, 5.0, Stroke::new(1.5, RED.gamma_multiply(0.65 + 0.35 * pulse)));
+        let columns = (block.width() / 3.0).clamp(2.0, 600.0) as usize;
+        let (taken, peaks) = self.recorder.live(taken_window(&self.recorder), columns);
+        let _ = taken;
+        let step = block.width() / columns as f32;
+        for (i, peak) in peaks.iter().enumerate() {
+            let half = (peak.min(1.0).sqrt() * (block.height() * 0.5 - 4.0)).max(0.5);
+            let cx = block.left() + (i as f32 + 0.5) * step;
+            p.line_segment([pos2(cx, block.center().y - half), pos2(cx, block.center().y + half)], Stroke::new((step * 0.7).max(1.0), RED.gamma_multiply(0.95)));
+        }
+        p.circle_filled(block.left_top() + vec2(10.0, 11.0), 4.0, RED.gamma_multiply(0.4 + 0.6 * pulse));
+        p.text(block.left_top() + vec2(18.0, 11.0), Align2::LEFT_CENTER, "REC", FontId::proportional(fs(10.0)), RED);
+    }
+}
+
+/// How many seconds the live picture spans: all of the take so far, so the block shows the whole of it.
+fn taken_window(recorder: &crate::audio_rec::AudioRecorder) -> f32 {
+    recorder.live(1.0, 1).0.max(0.1)
 }

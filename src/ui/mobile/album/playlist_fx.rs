@@ -97,7 +97,7 @@ pub(in crate::ui::mobile) fn clip_glow(p: &egui::Painter, clip: Rect, color: Col
 
 /// Square pixels that burst over the Playlist on every hit in the sound and fade after it.
 /// Layered translucent waves in the accent colour: they rise with the loudness of the mix and swell on a hit.
-fn rising_waves(p: &egui::Painter, area: Rect, color: Color32, pulse: Pulse, strength: f32) {
+pub(in crate::ui::mobile) fn rising_waves(p: &egui::Painter, area: Rect, color: Color32, pulse: Pulse, strength: f32) {
     let p = p.with_clip_rect(area);
     let heights = [0.55, 0.42, 0.30, 0.20];
     let height = area.height() * (0.10 + 0.34 * pulse.level + 0.10 * pulse.beat);

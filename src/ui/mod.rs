@@ -2147,6 +2147,15 @@ impl VinteriaApp {
                 Ok(()) => {
                     self.rec_from = self.shared.position.load(Ordering::Relaxed);
                     self.status = "Recording audio...".into();
+                    // a voice take gets a track of its own, named Voice, unless an audio track is armed or selected
+                    if self.rec_mode == 1 {
+                        use crate::arrangement::TrackKind;
+                        let arr = &self.project.arrangement;
+                        let lane = arr.tracks.iter().position(|t| t.kind == TrackKind::Audio && t.arm)
+                            .or_else(|| arr.tracks.get(self.arr.sel_lane).filter(|t| t.kind == TrackKind::Audio).map(|_| self.arr.sel_lane))
+                            .or_else(|| browser::resolve_lane(&mut self.project, usize::MAX, TrackKind::Audio, "Voice"));
+                        if let Some(lane) = lane { self.arr.sel_lane = lane; }
+                    }
                 }
                 Err(e) => {
                     self.status = format!("Audio recording failed: {e}");

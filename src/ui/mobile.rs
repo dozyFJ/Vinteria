@@ -7385,6 +7385,10 @@ impl VinteriaApp {
                     if active_lanes[lane].is_some() { pulse.level = pulse.level.max(0.85); }
                     album::playlist_fx::lane_glow(&p, r, gx + pos as f32 / TICKS_PER_BAR as f32 * bar_w, lane_col(lane), pulse);
                 }
+                // a voice take grows on its track while it is being recorded
+                if lane == self.arr.sel_lane {
+                    self.album_live_take(&p, r, gx, bar_w, pos, ui.input(|i| i.time));
+                }
             }
             for (index, item) in rows.iter().enumerate() {
                 let y = gy + index as f32 * lane_h;
