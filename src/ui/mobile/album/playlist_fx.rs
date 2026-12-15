@@ -10,6 +10,8 @@ pub(in crate::ui::mobile) struct Visual {
     pub flash: bool,
     pub sparks: bool,
     pub pixels: bool,
+    /// layered translucent waves rise from the bottom with the loudness
+    pub waves: bool,
     /// the Playlist scrolls along with the song
     pub follow: bool,
     /// how hard it shakes and flashes, 0..1
@@ -19,7 +21,7 @@ pub(in crate::ui::mobile) struct Visual {
 impl Visual {
     pub(in crate::ui::mobile) fn load(ctx: &egui::Context) -> Self {
         ctx.data(|d| d.get_temp(egui::Id::new("m_playlist_visual")))
-            .unwrap_or(Self { glow: false, shake: false, flash: false, sparks: false, pixels: false, follow: true, strength: 0.6 })
+            .unwrap_or(Self { glow: false, shake: false, flash: false, sparks: false, pixels: false, waves: false, follow: true, strength: 0.6 })
     }
     pub(in crate::ui::mobile) fn store(self, ctx: &egui::Context) {
         ctx.data_mut(|d| {
@@ -28,7 +30,7 @@ impl Visual {
             d.insert_temp(egui::Id::new("m_playlist_follow"), self.follow);
         });
     }
-    pub(in crate::ui::mobile) fn any(self) -> bool { self.glow || self.shake || self.flash || self.sparks || self.pixels }
+    pub(in crate::ui::mobile) fn any(self) -> bool { self.glow || self.shake || self.flash || self.sparks || self.pixels || self.waves }
 }
 
 /// Where the Playlist is thrown to on this frame: hardest on a hit.
@@ -94,6 +96,33 @@ pub(in crate::ui::mobile) fn clip_glow(p: &egui::Painter, clip: Rect, color: Col
 }
 
 /// Square pixels that burst over the Playlist on every hit in the sound and fade after it.
+/// Layered translucent waves in the accent colour: they rise with the loudness of the mix and swell on a hit.
+fn rising_waves(p: &egui::Painter, area: Rect, color: Color32, pulse: Pulse, strength: f32) {
+    let p = p.with_clip_rect(area);
+    let heights = [0.55, 0.42, 0.30, 0.20];
+    let height = area.height() * (0.10 + 0.34 * pulse.level + 0.10 * pulse.beat);
+    for (layer, share) in heights.into_iter().enumerate() {
+        let layer_f = layer as f32;
+        let tint = if layer % 2 == 0 { color } else { color.lerp_to_gamma(Color32::WHITE, 0.35) };
+        let alpha = (0.10 + 0.07 * layer_f) * (0.5 + 0.5 * strength);
+        let mut mesh = egui::Mesh::default();
+        let steps = (area.width() / 14.0).ceil().max(2.0) as usize;
+        for step in 0..=steps {
+            let x = area.left() + area.width() * step as f32 / steps as f32;
+            let phase = x * (0.006 + 0.002 * layer_f) + pulse.time * (0.7 + 0.35 * layer_f) * if layer % 2 == 0 { 1.0 } else { -1.0 };
+            let top = area.bottom() - height * share * 2.0 - phase.sin() * (6.0 + 10.0 * pulse.level) - (phase * 0.5 + layer_f).sin() * 4.0;
+            mesh.colored_vertex(pos2(x, top), tint.gamma_multiply(alpha));
+            mesh.colored_vertex(pos2(x, area.bottom()), tint.gamma_multiply(alpha * 0.25));
+        }
+        for step in 0..steps as u32 {
+            let i = step * 2;
+            mesh.add_triangle(i, i + 1, i + 2);
+            mesh.add_triangle(i + 1, i + 3, i + 2);
+        }
+        p.add(Shape::mesh(mesh));
+    }
+}
+
 fn pixel_burst(p: &egui::Painter, area: Rect, colors: &[Color32], pulse: Pulse, strength: f32) {
     let cell = 16.0;
     let columns = (area.width() / cell).max(1.0) as u32;
@@ -136,12 +165,15 @@ impl VinteriaApp {
         let layer = ui.layer_id();
         let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
         self.m_playlist(ui);
-        if !(visual.shake || visual.flash || visual.pixels) { return; }
+        if !(visual.shake || visual.flash || visual.pixels || visual.waves) { return; }
         let pos = self.playhead_tick(ui.ctx());
         let playing = self.playing() && self.project.song_mode;
         let Some(pulse) = self.playlist_pulse(ui.ctx(), playing) else { return; };
         if visual.flash {
             ui.painter().rect_filled(ui.max_rect(), 0.0, p_accent().gamma_multiply(0.16 * visual.strength * pulse.beat * pulse.beat));
+        }
+        if visual.waves {
+            rising_waves(ui.painter(), ui.max_rect(), p_accent(), pulse, visual.strength);
         }
         if visual.pixels {
             let mut colors: Vec<Color32> = self.project.arrangement.clips.iter()
@@ -173,6 +205,7 @@ impl VinteriaApp {
             super::check(ui, &mut visual.flash, "Вспышки в удар");
             super::check(ui, &mut visual.sparks, "Искры");
             super::check(ui, &mut visual.pixels, "Пиксели в бит");
+            super::check(ui, &mut visual.waves, "Волны снизу");
             ui.separator();
             super::check(ui, &mut visual.follow, "Ехать за курсором");
             ui.add_space(4.0);
