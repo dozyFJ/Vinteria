@@ -999,6 +999,15 @@ impl VinteriaApp {
                         }
                     }
                 });
+                panel_title(ui,"Палитра");
+                ui.horizontal(|ui| {
+                    for (red,label) in [(false,"Океан"),(true,"Красная")] {
+                        if ui.add_sized(cell(2.0),state_button(label,theme::album_red()==red)).clicked() {
+                            theme::set_album_red(red);
+                            theme::apply_visuals(ui.ctx());
+                        }
+                    }
+                });
                 panel_title(ui,"Масштаб");
                 ui.horizontal(|ui| {
                     for percent in [80u8,90,100,115,125] {

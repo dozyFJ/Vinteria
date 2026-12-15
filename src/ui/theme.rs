@@ -25,13 +25,35 @@ static LANDSCAPE_OCEAN: AtomicBool = AtomicBool::new(false);
 /// the light look of the PC album workspace
 static OCEAN_LIGHT: AtomicBool = AtomicBool::new(false);
 
+/// The red palette of the album workspace: the ocean palette turned around the colour wheel.
+static ALBUM_RED: AtomicBool = AtomicBool::new(false);
+pub fn album_red() -> bool { landscape_ocean() && ALBUM_RED.load(Ordering::Relaxed) }
+pub fn set_album_red(on: bool) {
+    ALBUM_RED.store(on, Ordering::Relaxed);
+    save_prefs();
+}
+/// Turn the hue of an ocean colour from blue to red; greys stay grey.
+fn redden(colour: u32) -> u32 {
+    if !album_red() { return colour; }
+    let part = |shift: u32| ((colour >> shift) & 0xFF) as f32 / 255.0;
+    let (r, g, b) = (part(16), part(8), part(0));
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let d = max - min;
+    if d < 1e-4 { return colour; }
+    let mut h = if max == r { ((g - b) / d).rem_euclid(6.0) } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 } * 60.0;
+    h = (h + 152.0).rem_euclid(360.0);
+    let (v, sat) = (max, d / max);
+    let f = |n: f32| { let k = (n + h / 60.0).rem_euclid(6.0); (v - v * sat * k.min(4.0 - k).clamp(0.0, 1.0)) };
+    let to = |x: f32| (x * 255.0).round() as u32;
+    (to(f(5.0)) << 16) | (to(f(3.0)) << 8) | to(f(1.0))
+}
 pub fn ocean_light() -> bool { landscape_ocean() && OCEAN_LIGHT.load(Ordering::Relaxed) }
 pub fn set_ocean_light(on: bool) {
     OCEAN_LIGHT.store(on, Ordering::Relaxed);
     save_prefs();
 }
 /// A colour of the album workspace: (dark, light) ocean.
-fn ocean(dark: u32, light: u32) -> Color32 { rgb(if ocean_light() { greyed(light) } else { dark }) }
+fn ocean(dark: u32, light: u32) -> Color32 { rgb(redden(if ocean_light() { greyed(light) } else { dark })) }
 /// The light look is grey, not white: a nearly white window glares. Pale surfaces and edges are turned
 /// down and lose part of their blue; inks and strong colours stay as they are.
 pub fn greyed(colour: u32) -> u32 {
@@ -45,7 +67,10 @@ pub fn greyed(colour: u32) -> u32 {
     (dim(r) << 16) | (dim(g) << 8) | dim(b)
 }
 /// Window title bar of the album workspace: fill, text, edge.
-pub fn title_bar() -> (u32, u32, u32) { if ocean_light() { (greyed(0xF4F7FA), 0x070E13, greyed(0xB4C4D1)) } else { (0x1F364A, 0xF0F7FB, 0x3E6480) } }
+pub fn title_bar() -> (u32, u32, u32) {
+    let (a, b, c) = if ocean_light() { (greyed(0xF4F7FA), 0x070E13, greyed(0xB4C4D1)) } else { (0x1F364A, 0xF0F7FB, 0x3E6480) };
+    (redden(a), redden(b), redden(c))
+}
 /// Text and marks on the accent colour.
 pub fn ON_ACCENT() -> Color32 { if ocean_light() { Color32::WHITE } else { INSET() } }
 /// Dark ink for bright fills (clip headers, amber and red buttons) in both looks.
@@ -124,7 +149,7 @@ pub fn theme_name() -> &'static str {
 }
 
 pub fn save_prefs() {
-    let _ = std::fs::write("theme.txt", format!("v3,{},{},{},{},{},{}", DARK_MODE.load(Ordering::Relaxed) as u8, accent(), auto() as u8, ui_scale(), theme_index(), OCEAN_LIGHT.load(Ordering::Relaxed) as u8));
+    let _ = std::fs::write("theme.txt", format!("v3,{},{},{},{},{},{},{}", DARK_MODE.load(Ordering::Relaxed) as u8, accent(), auto() as u8, ui_scale(), theme_index(), OCEAN_LIGHT.load(Ordering::Relaxed) as u8, ALBUM_RED.load(Ordering::Relaxed) as u8));
 }
 
 pub fn load_prefs() {
@@ -141,6 +166,7 @@ pub fn load_prefs() {
                 THEME.store(v[4], Ordering::Relaxed);
             }
             if ver == Some("v3") && v.len() >= 6 { OCEAN_LIGHT.store(v[5] == 1, Ordering::Relaxed); }
+            if ver == Some("v3") && v.len() >= 7 { ALBUM_RED.store(v[6] == 1, Ordering::Relaxed); }
             if v.len() >= 3 {
                 DARK_MODE.store(v[0] == 1, Ordering::Relaxed);
                 ACCENT.store(v[1].min(ACCENTS.len() as u8 - 1), Ordering::Relaxed);
@@ -300,7 +326,7 @@ fn acc(slot: usize) -> Color32 {
         [(0xE0702A, 0xFF9A5C), (0x0E9FC4, 0x4FD8F5), (0x1FA97A, 0x3DDC97)],
     ];
     if let Some(t) = aos() {
-        let base = rgb(if ocean_light() { 0x003A5E } else if is_dark() { t.accent_dark } else { t.accent_light });
+        let base = rgb(redden(if ocean_light() { 0x003A5E } else if is_dark() { t.accent_dark } else { t.accent_light }));
         return match (slot, is_dark()) {
             (0, _) => base,
             (1, true) => lerp_rgb(base, Color32::WHITE, 0.30),
