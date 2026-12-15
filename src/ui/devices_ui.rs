@@ -311,8 +311,9 @@ fn show(ui: &mut Ui, p: &mut Project, st: &mut ArrState, dc: &mut DetailCtx, plu
                 ui.label(RichText::new(ru("Add the next device\nto this signal chain")).small().color(DIM()));
                 ui.add_space(10.0);
                 if mobile_effects {
-                    if super::mobile::p_button(ui, "+ Add effect", false, vec2(ui.available_width(), 42.0)).clicked() {
-                        ui.data_mut(|d| d.insert_temp(egui::Id::new(EFFECT_PICKER), lane));
+                    // no built-in list here: effects come from the Плагины window
+                    if super::mobile::p_button(ui, "＋ Добавить плагин", false, vec2(ui.available_width(), 42.0)).clicked() {
+                        ui.data_mut(|d| d.insert_temp(egui::Id::new("m_plugin_picker_open"), true));
                     }
                 } else {
                     ui.menu_button("+ Add effect", |ui| {
