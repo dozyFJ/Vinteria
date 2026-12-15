@@ -82,7 +82,8 @@ impl VinteriaApp {
                 ui.painter().hline(ui.clip_rect().x_range(), top, Stroke::new(1.0, surface_edge()));
                 ui.add_space(8.0);
                 let (title, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click());
-                ui.painter().text(title.left_center(), Align2::LEFT_CENTER, "История действий", FontId::proportional(fs(14.0)), ink());
+                ui.painter().rect_filled(Rect::from_center_size(title.left_center() + vec2(2.0, 0.0), vec2(4.0, 16.0)), 2.0, p_accent());
+                ui.painter().text(title.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, "История действий", FontId::proportional(fs(14.0)), ink());
                 let c = pos2(title.right() - 10.0, title.center().y);
                 let arrow = if folded { [vec2(-5.0, 2.5), vec2(0.0, -3.5), vec2(5.0, 2.5)] } else { [vec2(-5.0, -2.5), vec2(5.0, -2.5), vec2(0.0, 3.5)] };
                 ui.painter().add(Shape::convex_polygon(arrow.iter().map(|&d| c + d).collect(),

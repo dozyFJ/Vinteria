@@ -6338,6 +6338,9 @@ impl VinteriaApp {
                     && (place.is_empty() || pack_of(path) == if place == "/" { "" } else { place.as_str() })
             }).cloned().collect()
         };
+        // the search with nothing typed has nothing to show yet
+        let idle = self.m_desktop_landscape() && category == 4 && filter.is_empty();
+        let files: Vec<PathBuf> = if idle { vec![] } else { files };
         let picking_clip = ui.data(|d| d.get_temp::<(usize, u32)>(egui::Id::new("m_audio_clip_target"))).is_some();
         let midi_available = self.project.arrangement.tracks.get(self.arr.sel_lane)
             .is_some_and(|track| track.kind == crate::arrangement::TrackKind::Midi);
@@ -6392,6 +6395,8 @@ impl VinteriaApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
                 for (index, label) in ["Sounds", "Drums", "Instruments", "Effects"].into_iter().enumerate() {
+                    // each tab has its own chips: sounds and drums in the library, instruments and effects among the plugins, none in the search
+                    if category == 4 || (category < 2) != (index < 2) { continue; }
                     if browser_chip(ui, ru(label), category == index as u8) {
                         category = index as u8;
                         place.clear();
@@ -6487,12 +6492,21 @@ impl VinteriaApp {
         // keep the drag grips of the rows clear of the scroll bar
         if desktop_preview { list.spacing_mut().scroll.floating_allocated_width = 8.0; }
         list.horizontal(|ui| {
-            ui.label(RichText::new(ru("Name")).size(fs(11.0)).color(muted()));
+            if desktop_preview {
+                // a section head like the other sidebars: accent mark and a title
+                let (mark, _) = ui.allocate_exact_size(vec2(4.0, 16.0), Sense::hover());
+                ui.painter().rect_filled(mark, 2.0, p_accent());
+                let title = ["Звуки", "Ударные", "Инструменты", "Эффекты", "Поиск"][(category as usize).min(4)];
+                ui.label(RichText::new(title).size(fs(14.0)).color(ink()));
+            } else {
+                ui.label(RichText::new(ru("Name")).size(fs(11.0)).color(muted()));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let found = |name: &str| name.to_lowercase().contains(&filter);
                 let count = match category {
                     2 => Track::ALL.len(),
                     3 => crate::fx::ALL.len(),
+                    4 if idle => 0,
                     4 => files.len() + Track::ALL.iter().filter(|t| found(t.name())).count() + crate::fx::ALL.iter().filter(|k| found(k.name())).count(),
                     _ => files.len(),
                 };
@@ -6503,7 +6517,11 @@ impl VinteriaApp {
             .auto_shrink([false, false]).show(&mut list, |ui| {
                 // PC: each section keeps its own folders; a search shows what it found as one list
                 let folders = desktop_preview && filter.is_empty() && category != 4;
-                if category == 2 || category == 4 {
+                if idle {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Начни печатать: найду звуки, инструменты и эффекты").size(fs(12.0)).color(muted()));
+                }
+                if (category == 2 || category == 4) && !idle {
                     let group = |track: Track| if !folders { "" } else { match track.name() {
                         "808 Bass" => "Басы",
                         "808 Sampler" => "Сэмплеры",
@@ -6522,7 +6540,7 @@ impl VinteriaApp {
                         }
                     }
                 }
-                if category == 3 || category == 4 {
+                if (category == 3 || category == 4) && !idle {
                     let found: Vec<crate::fx::FxKind> = crate::fx::ALL.into_iter().filter(|kind| kind.name().to_lowercase().contains(&filter)).collect();
                     let group = |kind: &crate::fx::FxKind| if !folders { String::new() } else { match kind.category() {
                         "EQ / Filter" => "Эквалайзеры и фильтры",
@@ -10941,18 +10959,19 @@ fn browser_list_row<T: std::any::Any + Send + Sync>(ui: &mut Ui, label: &str, pr
     let p = ui.painter();
     if let Some(color) = card {
         // like a track card: a tint of its colour and a stripe on the left
+        // a calm card of the panel colour with a dot of the sound's colour
         let body = rect.shrink2(vec2(0.0, 2.0));
-        let strength = if response.is_pointer_button_down_on() || preview == Some(true) { 0.34 }
-            else if response.hovered() { 0.25 } else { 0.16 };
-        p.rect_filled(body, rr(7.0), lane_card(color, strength));
-        p.rect_filled(Rect::from_min_size(body.min, vec2(4.0, body.height())), 2.0, color);
+        let fill = if response.is_pointer_button_down_on() || preview == Some(true) { selected_fill() }
+            else if response.hovered() { theme::tint(card_fill(), color, 0.14) } else { card_fill() };
+        p.rect_filled(body, rr(8.0), fill);
+        if preview.is_none() { p.circle_filled(pos2(body.left() + 11.0, body.center().y), 3.5, color); }
     } else {
         if response.is_pointer_button_down_on() {
             p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), rr(6.0), selected_fill());
         }
         p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.5, grid_line()));
     }
-    let mut text_left = rect.left() + if card.is_some() { 10.0 } else { 6.0 };
+    let mut text_left = rect.left() + if card.is_some() && preview.is_none() { 22.0 } else { 6.0 };
     let mut played = false;
     if let Some(playing) = preview {
         let play_rect = Rect::from_min_size(rect.min, vec2(30.0, rect.height()));
@@ -10961,14 +10980,16 @@ fn browser_list_row<T: std::any::Any + Send + Sync>(ui: &mut Ui, label: &str, pr
         if playing {
             p.add(Shape::convex_polygon(tri, p_accent(), Stroke::NONE));
         } else {
-            p.add(Shape::closed_line(tri, Stroke::new(1.3, muted())));
+            p.add(Shape::closed_line(tri, Stroke::new(1.5, card.unwrap_or_else(muted))));
         }
         played = ui.interact(play_rect, response.id.with("play"), Sense::click()).on_hover_text(ru("Listen")).clicked();
         text_left = play_rect.right();
     }
+    // the grip of a card shows when the pointer is over it
+    let grip_shown = card.is_none() || response.hovered() || grip.hovered();
     for col in [-3.0, 3.0] {
         for row in [-6.0, 0.0, 6.0] {
-            p.circle_filled(grip_rect.center() + vec2(col, row), 1.4, muted());
+            if grip_shown { p.circle_filled(grip_rect.center() + vec2(col, row), 1.4, muted()); }
         }
     }
     let text = Rect::from_min_max(pos2(text_left, rect.top()), pos2(grip_rect.left() - 2.0, rect.bottom()));
