@@ -103,11 +103,17 @@ impl VinteriaApp {
             sidebar.set_clip_rect(rect.intersect(ui.clip_rect()));
             sidebar.set_opacity(shown);
             mobile_visuals(&mut sidebar);
+            // the same head as the other right-hand sections: a colour mark and a 14 pt title
             sidebar.horizontal(|ui| {
-                ui.label(RichText::new("Виджеты").strong().color(p_accent()));
-                if ui.small_button("Скрыть панель").clicked() { state.shown = false; }
+                let (mark, _) = ui.allocate_exact_size(vec2(4.0, 18.0), Sense::hover());
+                ui.painter().rect_filled(mark, 2.0, p_accent());
+                ui.label(RichText::new("Виджеты").size(fs(14.0)).strong().color(ink()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new("›").size(fs(16.0))).min_size(vec2(26.0, 24.0)))
+                        .on_hover_text("Скрыть панель").clicked() { state.shown = false; }
+                });
             });
-            sidebar.separator();
+            sidebar.add_space(4.0);
             let mut reorder = None;
             let mut drop_move = None;
             let mut remove = None;
@@ -115,27 +121,44 @@ impl VinteriaApp {
             mobile_scroll(egui::ScrollArea::vertical()).id_salt("album_piano_widget_cards")
                 .auto_shrink([false, false]).show(&mut sidebar, |ui| {
                     for (index, card) in state.cards.iter_mut().enumerate().filter(|(_, card)| card.visible) {
-                        let frame = Frame::none().fill(card_fill()).rounding(rr(14.0))
+                        let frame = Frame::none().fill(theme::PANEL()).rounding(rr(8.0))
                             .stroke(Stroke::new(1.0, surface_edge())).inner_margin(10.0);
                         let response = ui.push_id(card.kind, |ui| frame.show(ui, |ui| {
                             ui.set_width((width - 24.0).max(1.0));
+                            ui.spacing_mut().item_spacing.y = 4.0;
                             ui.horizontal(|ui| {
-                                let drag = ui.add(egui::Label::new("⋮⋮").sense(Sense::drag()))
-                                    .on_hover_text("Перетащите, чтобы изменить порядок");
+                                // a grip drawn as dots, the title like the other sections, a fold arrow and a cross on the right
+                                let (grip, drag) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::drag());
+                                for (dx, dy) in [(-2.5, -5.0), (2.5, -5.0), (-2.5, 0.0), (2.5, 0.0), (-2.5, 5.0), (2.5, 5.0)] {
+                                    ui.painter().circle_filled(grip.center() + vec2(dx, dy), 1.3, if drag.hovered() { ink() } else { muted() });
+                                }
+                                let drag = drag.on_hover_text("Перетащите, чтобы изменить порядок").on_hover_cursor(egui::CursorIcon::Grab);
                                 drag.dnd_set_drag_payload(WidgetDrag(card.kind));
-                                ui.label(RichText::new(card.kind.title()).strong());
+                                ui.label(RichText::new(card.kind.title()).size(fs(12.0)).strong().color(muted()));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let (cross, hit) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                                    let c = cross.center();
+                                    let stroke = Stroke::new(1.4, if hit.hovered() { ink() } else { muted() });
+                                    ui.painter().line_segment([c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)], stroke);
+                                    ui.painter().line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], stroke);
+                                    if hit.on_hover_text("Скрыть виджет").clicked() { card.visible = false; }
+                                    let (fold, hit) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                                    let c = fold.center();
+                                    let tri = if card.collapsed { [vec2(-3.0, -5.0), vec2(4.0, 0.0), vec2(-3.0, 5.0)] } else { [vec2(-5.0, -3.0), vec2(5.0, -3.0), vec2(0.0, 4.0)] };
+                                    ui.painter().add(Shape::convex_polygon(tri.map(|o| c + o).to_vec(), if hit.hovered() { ink() } else { muted() }, Stroke::NONE));
+                                    if hit.on_hover_text(if card.collapsed { "Развернуть" } else { "Свернуть" }).clicked() { card.collapsed = !card.collapsed; }
+                                });
                             });
-                            ui.horizontal(|ui| {
-                                if ui.small_button(if card.collapsed { "Развернуть" } else { "Свернуть" }).clicked() { card.collapsed = !card.collapsed; }
-                                if ui.small_button("−").on_hover_text("Скрыть виджет").clicked() { card.visible = false; }
-                                if ui.small_button("×").on_hover_text("Удалить виджет").clicked() { remove = Some(index); }
-                                if ui.add_enabled(index > 0, egui::Button::new("↑").small()).clicked() { reorder = Some((index, index - 1)); }
-                                if ui.add_enabled(index + 1 < count, egui::Button::new("↓").small()).clicked() { reorder = Some((index, index + 1)); }
-                            });
-                            if !card.collapsed { ui.separator(); self.album_piano_widget_body(ui, card.kind, pattern); }
+                            if !card.collapsed {
+                                ui.add_space(2.0);
+                                // smaller type, like the section bodies of the other sidebars
+                                ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(fs(12.5)));
+                                ui.style_mut().text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(fs(12.5)));
+                                self.album_piano_widget_body(ui, card.kind, pattern);
+                            }
                         })).inner.response;
                         if response.dnd_hover_payload::<WidgetDrag>().is_some() {
-                            ui.painter().rect_stroke(response.rect, 14.0, Stroke::new(1.5, p_accent()));
+                            ui.painter().rect_stroke(response.rect, 8.0, Stroke::new(1.5, p_accent()));
                         }
                         if let Some(drag) = response.dnd_release_payload::<WidgetDrag>() { drop_move = Some((drag.0, index)); }
                         ui.add_space(8.0);
@@ -177,7 +200,7 @@ impl VinteriaApp {
         } else { Vec::new() };
         match kind {
             Kind::Clip => {
-                ui.label(RichText::new(&pat.name).size(18.0).strong());
+                ui.label(RichText::new(&pat.name).size(fs(14.0)).strong().color(ink()));
                 if let Some(track) = self.project.arrangement.tracks.get(self.arr.sel_lane) { ui.label(&track.name); }
                 ui.label(format!("{} · {} нот", self.roll.track.name(), notes.len()));
                 ui.label(format!("{:.1} такта · {:.0} BPM", pat.len_ticks() as f32 / TICKS_PER_BAR as f32, self.project.bpm));
@@ -219,7 +242,7 @@ impl VinteriaApp {
                 }
             }
             Kind::Activity => {
-                ui.label(RichText::new(if sounding.is_empty() { "—".into() } else { sounding.iter().map(|&pitch| name(pitch)).collect::<Vec<_>>().join(" · ") }).size(22.0).color(p_accent()));
+                ui.label(RichText::new(if sounding.is_empty() { "—".into() } else { sounding.iter().map(|&pitch| name(pitch)).collect::<Vec<_>>().join(" · ") }).size(fs(16.0)).color(p_accent()));
                 ui.label(if self.playing() { "Ноты на позиции воспроизведения" } else { "Запустите воспроизведение" });
                 if self.playing() { ui.ctx().request_repaint_after(std::time::Duration::from_millis(33)); }
                 ui.label(RichText::new("По MIDI-событиям; вероятность и FX могут менять звук.").small().color(muted()));
