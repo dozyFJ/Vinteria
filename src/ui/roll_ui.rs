@@ -1335,8 +1335,30 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
     let grid_w = total_ticks as f32 * tw;
     // the roll fills the available width; whatever lies past the end of the pattern is shaded
     let full_w = (KEYW + grid_w).max(ui.available_width() - 4.0);
-    let playing = shared.playing.load(Ordering::Relaxed) && !project.song_mode;
-    let pos_tick = shared.position.load(Ordering::Relaxed);
+    let mut playing = shared.playing.load(Ordering::Relaxed) && !project.song_mode;
+    let mut pos_tick = shared.position.load(Ordering::Relaxed);
+    // the song playing: the pattern shows its playhead while one of its clips sounds in the Playlist
+    if shared.playing.load(Ordering::Relaxed) && project.song_mode {
+        if let Some(c) = project.arrangement.clips.iter()
+            .find(|c| !c.audio && c.pattern == cur && (c.start..c.end_tick()).contains(&pos_tick))
+        {
+            pos_tick = pos_tick - c.start + c.offset;
+            playing = true;
+        }
+    }
+    // "Ехать за курсором": the view turns along once the playhead passes the middle or jumps back
+    let follow = ui.data(|d| d.get_temp::<bool>(egui::Id::new("m_playlist_follow"))).unwrap_or(true);
+    if playing && follow && !ui.input(|i| i.pointer.any_down()) {
+        let head = (pos_tick % total_ticks.max(1)) as f32 * tw;
+        let view = (ui.available_width() - KEYW).max(1.0);
+        if head < st.scroll_x || head > st.scroll_x + view * 0.5 {
+            let x = (head - view * 0.5).min(grid_w - view).max(0.0);
+            if (x - st.scroll_x).abs() > 0.5 {
+                st.scroll_x = x;
+                st.scroll_to_x = Some(x);
+            }
+        }
+    }
 
     // bar / beat ruler (synced with the grid, click to move the cursor)
     {

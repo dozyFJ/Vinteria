@@ -178,12 +178,16 @@ impl VinteriaApp {
         let ruler = Rect::from_min_max(pos2(grid.left(), view.top()), pos2(grid.right(), grid.top()));
         let ruler_hit = ui.interact(ruler, id.with("ruler"), Sense::drag());
         if ruler_hit.dragged() { offset = (offset - ruler_hit.drag_delta().x).clamp(0.0, max_offset); }
+        let play = self.drum_play_step(pi, len);
+        if let Some(step) = play.filter(|_| super::playlist_fx::Visual::load(&ctx).follow && !ui.input(|input| input.pointer.any_down())) {
+            let x = step as f32 * step_w;
+            if x < offset || x > offset + grid.width() * 0.5 { offset = (x - grid.width() * 0.5).clamp(0.0, max_offset); }
+        }
         let x_of = |step: usize| grid.left() + step as f32 * step_w - offset;
         let step_at = |x: f32| {
             let step = ((x - grid.left() + offset) / step_w).floor();
             (step >= 0.0 && (step as usize) < len).then_some(step as usize)
         };
-        let play = self.drum_play_step(pi, len);
         let p = ui.painter_at(full);
         p.rect_filled(full, 0.0, p_bg());
 

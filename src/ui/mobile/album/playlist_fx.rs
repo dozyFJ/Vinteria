@@ -22,7 +22,11 @@ impl Visual {
             .unwrap_or(Self { glow: false, shake: false, flash: false, sparks: false, pixels: false, follow: true, strength: 0.6 })
     }
     pub(in crate::ui::mobile) fn store(self, ctx: &egui::Context) {
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("m_playlist_visual"), self));
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("m_playlist_visual"), self);
+            // the note editor lives outside this module and reads just this one
+            d.insert_temp(egui::Id::new("m_playlist_follow"), self.follow);
+        });
     }
     pub(in crate::ui::mobile) fn any(self) -> bool { self.glow || self.shake || self.flash || self.sparks || self.pixels }
 }

@@ -4149,7 +4149,26 @@ impl VinteriaApp {
         let mut scroll = mobile_scroll(egui::ScrollArea::both()).id_salt(grid_id)
             .drag_to_scroll(false).max_height(grid.height()).auto_shrink([false, false])
             .horizontal_scroll_offset(panned.x).vertical_scroll_offset(panned.y);
-        // no auto-follow: the view stays where the user scrolled it, only the playhead line moves
+        // where the song is inside this editor: the pattern playing by itself, or a clip of it sounding in the Playlist
+        let heard: Option<u32> = if playing {
+            Some(pos.saturating_sub(clip_start).min(duration))
+        } else if self.playing() && self.project.song_mode {
+            let under = |c: &crate::arrangement::Clip| !c.audio && c.pattern == pi && (c.start..c.end_tick()).contains(&pos);
+            let plen = self.project.patterns[pi].len_ticks().max(1);
+            clip_index.and_then(|index| self.project.arrangement.clips.get(index)).filter(|c| under(c)).map(|c| pos - c.start)
+                .or_else(|| self.project.arrangement.clips.iter().find(|c| under(c))
+                    .map(|c| ((pos - c.start + c.offset) % plen).saturating_sub(clip_start)))
+                .filter(|&local| local < duration)
+        } else {
+            None
+        };
+        // "Ехать за курсором": the view turns along once the playhead passes the middle or jumps back
+        if let Some(local) = heard.filter(|_| album::playlist_fx::Visual::load(ui.ctx()).follow && !ui.input(|i| i.pointer.any_down())) {
+            let x = local as f32 / TICKS_PER_STEP as f32 * step_w;
+            if x < panned.x || x > panned.x + grid.width() * 0.5 {
+                scroll = scroll.horizontal_scroll_offset((x - grid.width() * 0.5).max(0.0));
+            }
+        }
         let first_view = !ui.data(|d| d.get_temp::<bool>(initialized)).unwrap_or(false);
         if first_view || oct != previous_oct {
             scroll = scroll.vertical_scroll_offset(f32::from(high_pitch - base - 11) * row_h);
@@ -4211,11 +4230,10 @@ impl VinteriaApp {
                 };
                 p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], stroke);
             }
-            if let Some(step) = cursor {
+            if let Some(step) = cursor.or(heard.map(|local| (local / TICKS_PER_STEP) as usize)) {
                 // while playing the line glides with the exact tick (it used to jump from cell to cell);
                 // the record cursor stays on its step
-                let x = if playing {
-                    let local = pos.saturating_sub(clip_start).min(duration);
+                let x = if let Some(local) = heard {
                     rect.left() + local as f32 / TICKS_PER_STEP as f32 * step_w
                 } else {
                     rect.left() + step as f32 * step_w
