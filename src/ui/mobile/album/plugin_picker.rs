@@ -52,25 +52,39 @@ impl VinteriaApp {
         if destination.is_none() && self.arr.sel_lane < tracks { destination = Some(self.arr.sel_lane); }
 
         let mut chosen: Option<Pick> = None;
-        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut dragged: Option<Pick> = None;
+        let mut close = false;
+        // typing anywhere starts the search, like in FL
+        ctx.input(|input| {
+            for event in &input.events {
+                match event {
+                    egui::Event::Text(text) if !text.chars().any(char::is_control) => query.push_str(text),
+                    egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. } => { query.pop(); }
+                    egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => {
+                        if query.is_empty() { close = true; } else { query.clear(); }
+                    }
+                    _ => {}
+                }
+            }
+        });
         let needle = query.to_lowercase();
         let mut cats: Vec<&'static str> = vec!["Синты", "Басы", "Ударные", "Сэмплеры"];
         for kind in crate::fx::ALL { let c = category_ru(kind); if !cats.contains(&c) { cats.push(c); } }
 
-        egui::Window::new("Плагины").title_bar(false).collapsible(false).resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).fixed_size(vec2(780.0, 560.0))
-            .frame(egui::Frame::window(&ctx.style()).inner_margin(egui::Margin::same(16.0)).rounding(14.0))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Плагины").size(fs(20.0)).strong().color(ink()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(state_button("Закрыть", false)).clicked() { close = true; }
-                    });
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut query).hint_text("Поиск плагина").desired_width(300.0));
-                    ui.label(RichText::new("Куда:").size(fs(12.0)).color(muted()));
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("m_plugin_picker_area")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            let (_, blocker) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+            ui.painter().rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(8, 13, 22, 238));
+            if blocker.clicked() { close = true; }
+            let pad = 28.0;
+            let inner = screen.shrink2(vec2(pad * 1.6, pad));
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+            let ui = &mut ui;
+            ui.horizontal(|ui| {
+                let hint = if query.is_empty() { "Печатай, чтобы искать, или выбери категорию внизу".to_owned() } else { format!("Поиск: {query}") };
+                ui.label(RichText::new(hint).size(fs(18.0)).strong().color(if query.is_empty() { muted() } else { ink() }));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(state_button("Закрыть", false)).clicked() { close = true; }
                     let name = destination.map_or("Новая MIDI-дорожка".to_owned(), |lane| self.project.arrangement.tracks[lane].name.clone());
                     egui::ComboBox::from_id_salt("m_plugin_picker_track").selected_text(name).show_ui(ui, |ui| {
                         ui.selectable_value(&mut destination, None, "Новая MIDI-дорожка");
@@ -78,56 +92,78 @@ impl VinteriaApp {
                             ui.selectable_value(&mut destination, Some(lane), &track.name);
                         }
                     });
-                });
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    for name in ["Все", "Инструменты", "Эффекты"].into_iter().chain(cats.iter().copied()) {
-                        if ui.add(state_button(name, filter == name)).clicked() { filter = name.into(); }
-                    }
-                });
-                ui.add_space(6.0);
-                if !self.arr.msg.is_empty() { ui.label(RichText::new(&self.arr.msg).color(RED)); }
-
-                let mut items: Vec<(Pick, &'static str, &'static str)> = Vec::new();
-                for track in Track::ALL { items.push((Pick::Instrument(track), track.name(), instrument_category(track))); }
-                for kind in crate::fx::ALL { items.push((Pick::Effect(kind), kind.name(), category_ru(kind))); }
-                items.retain(|(pick, name, cat)| {
-                    let is_instrument = matches!(pick, Pick::Instrument(_));
-                    (needle.is_empty() || name.to_lowercase().contains(&needle) || cat.to_lowercase().contains(&needle))
-                        && match filter.as_str() {
-                            "Все" => true,
-                            "Инструменты" => is_instrument,
-                            "Эффекты" => !is_instrument,
-                            other => *cat == other,
-                        }
-                });
-                let (tile_w, tile_h, gap) = (170.0, 84.0, 10.0);
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    if items.is_empty() { ui.label(RichText::new("Ничего не найдено").color(muted())); }
-                    let per_row = ((ui.available_width() + gap) / (tile_w + gap)).floor().max(1.0) as usize;
-                    for (row, group) in items.chunks(per_row).enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for (index, (pick, name, cat)) in group.iter().enumerate() {
-                                let (rect, response) = ui.allocate_exact_size(vec2(tile_w, tile_h), egui::Sense::click());
-                                let color = lane_col(row * per_row + index);
-                                let hot = response.hovered();
-                                let p = ui.painter();
-                                p.rect_filled(rect, 10.0, if hot { color.gamma_multiply(0.28) } else { color.gamma_multiply(0.14) });
-                                p.rect_stroke(rect, 10.0, Stroke::new(if hot { 1.6 } else { 1.0 }, color.gamma_multiply(if hot { 1.0 } else { 0.5 })));
-                                p.circle_filled(rect.left_top() + vec2(26.0, 28.0), 16.0, color);
-                                p.text(rect.left_top() + vec2(26.0, 28.0), egui::Align2::CENTER_CENTER, initials(name), egui::FontId::proportional(fs(12.0)), on_accent());
-                                p.text(rect.left_top() + vec2(50.0, 20.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(fs(13.0)), ink());
-                                p.text(rect.left_top() + vec2(50.0, 40.0), egui::Align2::LEFT_CENTER, *cat, egui::FontId::proportional(fs(11.0)), muted());
-                                let kind = if matches!(pick, Pick::Instrument(_)) { "Инструмент" } else { "Эффект" };
-                                p.text(rect.left_bottom() + vec2(12.0, -12.0), egui::Align2::LEFT_CENTER, kind, egui::FontId::proportional(fs(10.5)), muted());
-                                if response.clicked() { chosen = Some(*pick); }
-                            }
-                        });
-                        ui.add_space(gap);
-                    }
+                    ui.label(RichText::new("Куда:").size(fs(12.0)).color(muted()));
                 });
             });
+            if !self.arr.msg.is_empty() { ui.label(RichText::new(&self.arr.msg).color(RED)); }
+            ui.add_space(10.0);
+
+            let mut instruments: Vec<(Pick, &'static str, &'static str)> = Track::ALL.into_iter()
+                .map(|track| (Pick::Instrument(track), track.name(), instrument_category(track))).collect();
+            let mut effects: Vec<(Pick, &'static str, &'static str)> = crate::fx::ALL.into_iter()
+                .map(|kind| (Pick::Effect(kind), kind.name(), category_ru(kind))).collect();
+            for list in [&mut instruments, &mut effects] {
+                list.retain(|(_, name, cat)| (needle.is_empty() || name.to_lowercase().contains(&needle) || cat.to_lowercase().contains(&needle))
+                    && (filter == "Все" || *cat == filter));
+            }
+            let (tile_w, tile_h, gap) = (176.0, 62.0, 8.0);
+            let columns_h = (inner.height() - 120.0).max(200.0);
+            let column_w = (ui.available_width() - 24.0) * 0.4;
+            ui.horizontal_top(|ui| {
+                for (title, list, wide) in [("Инструменты", &instruments, column_w), ("Эффекты", &effects, ui.available_width() - column_w - 24.0)] {
+                    ui.allocate_ui_with_layout(vec2(wide, columns_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(wide);
+                        ui.label(RichText::new(format!("{title} · {}", list.len())).size(fs(13.0)).color(muted()));
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical().id_salt(title).auto_shrink([false, false]).show(ui, |ui| {
+                            if list.is_empty() { ui.label(RichText::new("Ничего нет").color(muted())); }
+                            let per_row = ((wide + gap) / (tile_w + gap)).floor().max(1.0) as usize;
+                            for (row, group) in list.chunks(per_row).enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for (index, (pick, name, cat)) in group.iter().enumerate() {
+                                        let (rect, response) = ui.allocate_exact_size(vec2(tile_w, tile_h), egui::Sense::click_and_drag());
+                                        let color = lane_col(row * per_row + index + usize::from(matches!(pick, Pick::Effect(_))) * 3);
+                                        let hot = response.hovered();
+                                        let p = ui.painter();
+                                        p.rect_filled(rect, 8.0, color.gamma_multiply(if hot { 0.30 } else { 0.14 }));
+                                        p.rect_stroke(rect, 8.0, Stroke::new(if hot { 1.8 } else { 1.0 }, color.gamma_multiply(if hot { 1.0 } else { 0.45 })));
+                                        let dot = rect.left_center() + vec2(26.0, 0.0);
+                                        p.circle_filled(dot, 17.0, color);
+                                        p.text(dot, egui::Align2::CENTER_CENTER, initials(name), egui::FontId::proportional(fs(12.0)), on_accent());
+                                        p.text(rect.left_center() + vec2(52.0, -9.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(fs(13.0)), ink());
+                                        p.text(rect.left_center() + vec2(52.0, 10.0), egui::Align2::LEFT_CENTER, *cat, egui::FontId::proportional(fs(11.0)), muted());
+                                        if response.drag_started() { dragged = Some(*pick); }
+                                        else if response.clicked() { chosen = Some(*pick); }
+                                    }
+                                });
+                                ui.add_space(gap);
+                            }
+                        });
+                    });
+                    ui.add_space(24.0);
+                }
+            });
+            ui.add_space(6.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Нажми на плагин, чтобы добавить, или потяни его на дорожку").size(fs(12.0)).color(muted()));
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for name in ["Все"].into_iter().chain(cats.iter().copied()) {
+                    if ui.add(state_button(name, filter == name)).clicked() { filter = name.into(); }
+                }
+            });
+        });
+
+        // the picker steps aside while a plugin is carried, then the track under the pointer takes it
+        if let Some(pick) = dragged {
+            match pick {
+                Pick::Instrument(track) => egui::DragAndDrop::set_payload(ctx, crate::ui::browser::DragItem::Instrument(track)),
+                Pick::Effect(kind) => egui::DragAndDrop::set_payload(ctx, kind),
+            }
+            close = true;
+        }
 
         ctx.data_mut(|d| d.insert_temp(state_id, (query, filter, destination)));
         if let Some(pick) = chosen {
