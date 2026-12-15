@@ -1649,17 +1649,23 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
         }
         // the grid goes on past the pattern's end (dimmed below), so the roll never looks cut off
         let end_s = (((full_w - KEYW) / st.zoom.max(1.0)).ceil() as u32 + 1).min(4096).max(pat.length_steps);
-        for s in 0..=end_s {
-            let x = gx + s as f32 * st.zoom;
-            // step < beat < bar, hairlines only: quiet but clearly separated in both themes
-            let (w, c) = if s % 16 == 0 {
-                (1.0, LIGHT().linear_multiply(0.75))
-            } else if s % 4 == 0 {
-                (1.0, MID())
+        // the lines follow the chosen grid (1/4 … 1/64); at low zoom they thin out by powers of two
+        let tick_w = st.zoom / TICKS_PER_STEP as f32;
+        let mut unit = if st.snap <= 1 { TICKS_PER_STEP } else { st.snap };
+        while unit < 384 && unit as f32 * tick_w < 5.0 { unit *= 2; }
+        let end_tick = end_s * TICKS_PER_STEP;
+        let mut t = 0u32;
+        while t <= end_tick {
+            let x = gx + t as f32 * tick_w;
+            let c = if t % 384 == 0 {
+                LIGHT().linear_multiply(0.75)
+            } else if t % 96 == 0 {
+                MID()
             } else {
-                (1.0, ROLL_LINE())
+                ROLL_LINE()
             };
-            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(w, c));
+            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, c));
+            t += unit;
         }
         if full_w > KEYW + grid_w {
             painter.rect_filled(Rect::from_min_max(pos2(gx + grid_w, rect.top()), rect.max), 0.0, Color32::from_black_alpha(if is_dark() { 70 } else { 16 }));

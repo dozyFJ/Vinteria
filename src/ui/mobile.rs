@@ -6356,7 +6356,7 @@ impl VinteriaApp {
         // PC: the preview and the destination show up once a sound is picked, until then the list has the room
         let picked = !desktop_preview || self.lib.selected.is_some();
         let destination_h = if plugins || picking_clip || !picked || desktop_preview { 0.0 } else { 38.0 };
-        let preview_h = if desktop_preview && !plugins && picked { 118.0 } else { 0.0 };
+        let preview_h = if desktop_preview && !plugins && picked { 176.0 } else { 0.0 };
         let bottom_h = destination_h + preview_h;
         // a ZIP with sounds is unpacked in the background; the new folder opens by itself when it is ready
         #[cfg(windows)]
@@ -6711,37 +6711,35 @@ impl VinteriaApp {
         }
     }
 
+    /// The sound preview, built like a section of the right sidebar ("Звук"): a titled card, the name, the facts, the wave, the controls.
     fn m_browser_sample_preview(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
-        Frame::none().fill(card_fill()).stroke(Stroke::new(1.0, outline())).rounding(rr(10.0)).inner_margin(8.0).show(ui, |ui| {
-            ui.set_width((ui.available_width()).max(1.0));
-            let selected = self.lib.selected.clone();
-            let name = selected.as_ref().and_then(|path| path.file_stem()).map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| ru("Preview · click a sound").into());
-            let mut close = false;
+        let selected = self.lib.selected.clone();
+        let name = selected.as_ref().and_then(|path| path.file_stem()).map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| ru("Preview · click a sound").into());
+        let info = selected.as_ref().map(|path| self.lib.format_info(path)).unwrap_or_default();
+        let mut close = false;
+        super::devices_ui::track_settings_section(ui, "Предпрослушка", |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.add(egui::Button::new(RichText::new("×").size(fs(14.0)).color(muted())).frame(false))
                         .on_hover_text("Убрать плеер").clicked();
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(name).size(fs(12.0)).strong().color(ink())).truncate());
+                        ui.add(egui::Label::new(RichText::new(name).size(fs(12.5)).strong().color(ink())).truncate());
                     });
                 });
             });
-            if close {
-                self.shared.send(Cmd::PreviewStop);
-                self.lib.selected = None;
-                return;
-            }
-            self.lib.preview_wave(ui, &self.shared, 20.0);
-            let info = selected.as_ref().map(|path| self.lib.format_info(path)).unwrap_or_default();
-            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+            if !info.is_empty() { ui.label(RichText::new(info.clone()).small().color(muted())); }
+            ui.add_space(2.0);
+            self.lib.preview_wave(ui, &self.shared, 56.0);
+            ui.add_space(4.0);
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
             let progress = f32::from_bits(self.shared.preview_pos.load(Ordering::Relaxed));
             let playing = (0.0..=1.0).contains(&progress);
-            let button = Rect::from_min_size(row.min, vec2(28.0, 28.0));
+            let button = Rect::from_min_size(row.min, vec2(30.0, 30.0));
             let play = ui.interact(button, ui.id().with("preview_play"), Sense::click())
                 .on_hover_text(ru(if playing { "Stop" } else { "Play" }));
-            ui.painter().circle_filled(button.center(), 13.0, if selected.is_some() { p_accent() } else { outline() });
+            ui.painter().circle_filled(button.center(), 14.0, if selected.is_some() { p_accent() } else { outline() });
             let c = button.center();
             if playing {
                 ui.painter().rect_filled(Rect::from_center_size(c, vec2(9.0, 9.0)), 1.0, theme::DARK_INK());
@@ -6755,7 +6753,8 @@ impl VinteriaApp {
                     self.shared.send(Cmd::Preview(data));
                 }
             }
-            let area = Rect::from_min_max(pos2(button.right() + 10.0, row.top()), row.max);
+            ui.painter().text(pos2(button.right() + 10.0, row.top() + 1.0), Align2::LEFT_TOP, "Громкость", FontId::proportional(fs(10.0)), muted());
+            let area = Rect::from_min_max(pos2(button.right() + 10.0, row.top() + 12.0), row.max);
             let slider = ui.interact(area, ui.id().with("preview_volume"), Sense::click_and_drag())
                 .on_hover_text(format!("{} · {info}", ru("Preview volume")));
             let rail = Rect::from_center_size(area.center(), vec2(area.width() - 10.0, 6.0));
@@ -6768,6 +6767,10 @@ impl VinteriaApp {
             ui.painter().rect_filled(Rect::from_min_max(rail.min, pos2(knob.x, rail.bottom())), 3.0, p_accent());
             ui.painter().circle_filled(knob, 6.0, ink());
         });
+        if close {
+            self.shared.send(Cmd::PreviewStop);
+            self.lib.selected = None;
+        }
     }
 
     fn m_drop_browser_item(&mut self, item: &browser::DragItem, lane: usize, tick: u32) {

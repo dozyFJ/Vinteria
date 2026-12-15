@@ -646,7 +646,7 @@ fn pitch_row<T: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut T) {
     ui.add(egui::DragValue::new(value).range(-24..=24).speed(0.2).suffix(" st"));
 }
 
-fn track_settings_section(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) -> egui::Response {
+pub(in crate::ui) fn track_settings_section(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) -> egui::Response {
     let modern = super::theme::landscape_ocean();
     let width = (ui.available_width() - 22.0).max(0.0);
     let response = egui::Frame::none().fill(if modern { PANEL() } else { PANEL2() }).rounding(if modern { 8.0 } else { 12.0 }).stroke(Stroke::new(1.0, border()))
