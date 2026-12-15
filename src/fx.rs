@@ -618,6 +618,25 @@ mod tests {
     }
 
     #[test]
+    fn every_effect_preset_is_finite_and_bounded() {
+        let sr = 48000.0;
+        for kind in ALL {
+            for (name, params) in kind.presets() {
+                let mut slot = FxSlot::new(kind);
+                slot.set_all(&params);
+                let slots = vec![slot];
+                let mut ch = FxChain::new();
+                ch.sync(&slots, sr);
+                for i in 0..sr as usize / 2 {
+                    let x = (i as f32 * 110.0 * TAU / sr).sin() * 0.7;
+                    let (l, r) = ch.process(&slots, x, x, 120.0, sr);
+                    assert!(l.is_finite() && r.is_finite() && l.abs() < 16.0 && r.abs() < 16.0, "{kind:?} / {name}: {l} {r}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn reverb_has_a_tail() {
         let sr = 48000.0;
         let mut slots = vec![FxSlot::new(FxKind::Reverb)];

@@ -1757,6 +1757,26 @@ mod tests {
     }
 
     #[test]
+    fn every_builtin_instrument_sounds_clean_across_the_keys() {
+        use crate::piano_roll::Note;
+        for track in Track::ALL {
+            if track == Track::Sampler { continue; } // needs a sample, covered above
+            for pitch in [24u8, 36, 48, 60, 72, 96] {
+                let mut p = Project::default();
+                let mut pat = Pattern::new("x", 16);
+                let pitch = if track == Track::Drums { 36 + (pitch % 5) } else { pitch };
+                pat.notes.push(Note { start: 0, len: 96, pitch, vel: 110, track, slide: false, mute: false, pan: 0, chance: 100 });
+                p.patterns = vec![pat];
+                let (buf, peaks) = render_secs(p, 1.5);
+                let ch = if track == Track::Drums { usize::from(pitch - 36) } else { track.channel() };
+                assert!(buf.iter().all(|v| v.is_finite()), "{track:?} {pitch}: NaN or inf");
+                assert!(buf.iter().fold(0.0f32, |m, v| m.max(v.abs())) < 4.0, "{track:?} {pitch}: far too loud");
+                assert!(peaks[ch][0] + peaks[ch][1] > 0.0, "{track:?} {pitch}: silent");
+            }
+        }
+    }
+
+    #[test]
     fn wavetable_and_analog_play() {
         use crate::piano_roll::Note;
         let mut p = Project::default();
