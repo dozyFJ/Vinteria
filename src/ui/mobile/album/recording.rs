@@ -32,21 +32,20 @@ impl VinteriaApp {
         let notes_open = ui.data(|d| d.get_temp::<bool>(notes_id)).unwrap_or(false);
         let count = self.project.stickies.len();
         let (w, h) = (36.0, 40.0);
-        let (rect, _) = ui.allocate_exact_size(vec2(w * 3.0 + 6.0, 44.0), Sense::hover());
-        let body = Rect::from_center_size(rect.center(), vec2(w * 3.0 + 6.0, h));
+        // one quiet "···" button; the three tools open from it
+        let (rect, button) = ui.allocate_exact_size(vec2(w + 6.0, 44.0), Sense::click());
+        let body = Rect::from_center_size(rect.center(), vec2(w + 4.0, h));
+        let lit_any = on || notes_open;
+        let popup_id = egui::Id::new("album_media_popup");
+        let open = ui.memory(|m| m.is_popup_open(popup_id));
         let p = ui.painter();
-        p.rect_filled(body, rr(10.0), theme::INSET().gamma_multiply(0.8));
+        p.rect_filled(body, rr(10.0), if lit_any { p_accent() } else { theme::INSET().gamma_multiply(0.8) });
         p.rect_stroke(body, rr(10.0), Stroke::new(1.0, surface_edge()));
-        let cell = |i: usize| Rect::from_min_size(body.min + vec2(3.0 + w * i as f32, 3.0), vec2(w, h - 6.0));
-        // the thumb: on the camera while it records, on the notes while they are open
-        let target = if on { Some(0) } else if notes_open { Some(2) } else { None };
-        let slide_id = egui::Id::new("album_media_thumb");
-        let x = ui.ctx().animate_value_with_time(slide_id, target.unwrap_or(1) as f32, 0.14);
-        let shown = ui.ctx().animate_bool_with_time(slide_id.with("shown"), target.is_some(), 0.12);
-        if shown > 0.01 {
-            let thumb = Rect::from_min_size(body.min + vec2(3.0 + w * x, 3.0), vec2(w, h - 6.0));
-            ui.painter().rect_filled(thumb, rr(8.0), p_accent().gamma_multiply(shown));
-        }
+        if button.hovered() && !lit_any { p.rect_filled(body, rr(10.0), Color32::WHITE.gamma_multiply(0.06)); }
+        let dots = if lit_any { on_accent() } else if open { p_accent() } else { ink() };
+        for k in [-1.0f32, 0.0, 1.0] { p.circle_filled(body.center() + vec2(k * 7.0, 0.0), 2.2, dots); }
+        let button = button.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(toolbar_hint(ui, "Запись экрана, папка, заметки"));
+        if button.clicked() { ui.memory_mut(|m| m.toggle_popup(popup_id)); }
         let tips = [
             if on { "Остановить запись экрана" } else { "Записать экран со звуком" }.to_owned(),
             "Папка с записями экрана".to_owned(),
@@ -54,13 +53,21 @@ impl VinteriaApp {
         ];
         let symbols = [Icon::Camera, Icon::Folder, Icon::Note];
         let mut clicked = None;
-        for i in 0..3 {
-            let hit = ui.interact(cell(i), egui::Id::new(("album_media", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let lit = (i == 0 && on) || (i == 2 && notes_open);
-            if hit.hovered() && !lit { ui.painter().rect_filled(cell(i), rr(8.0), Color32::WHITE.gamma_multiply(0.06)); }
-            icon(ui.painter(), symbols[i], cell(i).center(), if lit { on_accent() } else { ink() });
-            if hit.on_hover_text(toolbar_hint(ui, &tips[i])).clicked() { clicked = Some(i); }
-        }
+        egui::popup_above_or_below_widget(ui, popup_id, &button, egui::AboveOrBelow::Above, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+            mobile_visuals(ui);
+            ui.set_min_width(w * 3.0 + 12.0);
+            let (area, _) = ui.allocate_exact_size(vec2(w * 3.0 + 6.0, h), Sense::hover());
+            for i in 0..3 {
+                let cell = Rect::from_min_size(area.min + vec2(3.0 + w * i as f32, 0.0), vec2(w, h));
+                let hit = ui.interact(cell, egui::Id::new(("album_media", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let lit = (i == 0 && on) || (i == 2 && notes_open);
+                if lit { ui.painter().rect_filled(cell.shrink(2.0), rr(8.0), p_accent()); }
+                else if hit.hovered() { ui.painter().rect_filled(cell.shrink(2.0), rr(8.0), Color32::WHITE.gamma_multiply(0.08)); }
+                icon(ui.painter(), symbols[i], cell.center(), if lit { on_accent() } else { ink() });
+                if hit.on_hover_text(toolbar_hint(ui, &tips[i])).clicked() { clicked = Some(i); }
+            }
+        });
+        if clicked.is_some() { ui.memory_mut(|m| m.close_popup()); }
         match clicked {
             Some(0) => if on {
                 self.screen_record_stop();
