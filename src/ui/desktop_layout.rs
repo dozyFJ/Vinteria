@@ -1,7 +1,7 @@
 use super::*;
 
 /// Only the album layout is offered for now: the vertical and the classic one are hidden, not removed.
-/// Set this to `false` to bring the switch back. `VINTERIA_LAYOUT` still opens any of them for checks.
+/// Set this to `false` to bring the switch back. `WINTERIA_LAYOUT` still opens any of them for checks.
 pub(super) const ONLY_ALBUM: bool = true;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -22,7 +22,7 @@ impl DesktopLayout {
     }
 
     pub(super) fn load() -> Self {
-        let value = std::env::var("VINTERIA_LAYOUT").ok()
+        let value = crate::env_var("LAYOUT")
             .or_else(|| std::env::var_os("SYNTHESIA_MOBILE").map(|_| "portrait".to_owned()))
             .or_else(|| if ONLY_ALBUM && cfg!(not(any(target_os = "android", target_arch = "wasm32"))) { Some("landscape".to_owned()) }
                 else { std::fs::read_to_string("desktop_layout.txt").ok() });
@@ -39,7 +39,7 @@ impl DesktopLayout {
     }
 }
 
-impl VinteriaApp {
+impl WinteriaApp {
     pub(super) fn desktop_layout_bar(&mut self, ctx: &egui::Context) {
         let before = self.desktop_layout;
         if self.desktop_layout != DesktopLayout::Landscape {
@@ -87,21 +87,21 @@ impl VinteriaApp {
             // a check window opens without the splash card, so nothing else gives it its size back after the title bar appears
             if std::env::var("SYNTHESIA_SIZE").is_ok() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(ctx.screen_rect().size()));
-                // and `VINTERIA_OPEN` shows one screen of the album in it
-                match std::env::var("VINTERIA_OPEN").as_deref() {
-                    Ok("home") => { self.tab = Tab::Idle; self.m_tab = 0; }
-                    Ok("clip") => if let Some(index) = self.project.arrangement.clips.iter().rposition(|clip| clip.audio) { self.m_open_playlist_clip(ctx, index) },
-                    Ok("pitch") => if let Some(index) = self.project.arrangement.clips.iter().rposition(|clip| clip.audio) {
+                // and `WINTERIA_OPEN` shows one screen of the album in it
+                match crate::env_var("OPEN").as_deref() {
+                    Some("home") => { self.tab = Tab::Idle; self.m_tab = 0; }
+                    Some("clip") => if let Some(index) = self.project.arrangement.clips.iter().rposition(|clip| clip.audio) { self.m_open_playlist_clip(ctx, index) },
+                    Some("pitch") => if let Some(index) = self.project.arrangement.clips.iter().rposition(|clip| clip.audio) {
                         self.project.set_clip_pitch(index, -5);
                         self.m_open_playlist_clip(ctx, index);
                     },
-                    Ok("keep") => if let Some(index) = self.project.arrangement.clips.iter().rposition(|clip| clip.audio) {
+                    Some("keep") => if let Some(index) = self.project.arrangement.clips.iter().rposition(|clip| clip.audio) {
                         self.project.set_clip_keep(index, true);
                         self.project.set_clip_pitch(index, -5);
                         self.m_open_playlist_clip(ctx, index);
                     },
-                    Ok("sound") => self.show_audio = true,
-                    Ok("synth") => ctx.data_mut(|d| d.insert_temp(egui::Id::new(super::devices_ui::INSTRUMENT_EDITOR), 0usize)),
+                    Some("sound") => self.show_audio = true,
+                    Some("synth") => ctx.data_mut(|d| d.insert_temp(egui::Id::new(super::devices_ui::INSTRUMENT_EDITOR), 0usize)),
                     _ => {}
                 }
             }

@@ -1,4 +1,4 @@
-//! Extra built-in processors: the remaining Essentials FX and the Vinteria signature effects (ViHalla, ViGross).
+//! Extra built-in processors: the remaining Essentials FX and the Winteria signature effects (ViHalla, ViGross).
 //! Every processor allocates in `new()` only; `run()` is allocation-free and safe for the audio thread.
 use crate::effects::{saturate, Biquad};
 use std::f32::consts::{PI, TAU};

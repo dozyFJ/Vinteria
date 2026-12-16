@@ -341,7 +341,7 @@ enum Pick { Project(PathBuf), Backup(PathBuf), Template(usize) }
 
 struct Card { name: String, time: Option<std::time::SystemTime>, pick: Pick, accent: usize }
 
-impl VinteriaApp {
+impl WinteriaApp {
     /// Silences the card that is playing.
     pub(super) fn album_stop_preview(&mut self) {
         let Ok(mut player) = player().lock() else { return };
@@ -503,7 +503,7 @@ impl VinteriaApp {
                 let mut files: Vec<_> = std::fs::read_dir(backup_dir()).into_iter().flatten().flatten().filter_map(|entry| {
                     let path = entry.path();
                     let time = entry.metadata().ok()?.modified().ok()?;
-                    (path.extension().and_then(|ext| ext.to_str()) == Some("wd")).then_some((path, time))
+                    crate::project::is_project_file(&path).then_some((path, time))
                 }).collect();
                 files.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
                 files.into_iter().enumerate().map(|(index, (path, time))| {

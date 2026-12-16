@@ -1030,7 +1030,7 @@ fn export_dir() -> PathBuf {
     d
 }
 
-impl VinteriaApp {
+impl WinteriaApp {
     pub(super) fn m_desktop_toolbar_keys(&mut self, ctx: &egui::Context) {
         let pending = egui::Id::new("m_toolbar_key_action");
         ctx.data_mut(|d| d.remove::<String>(pending));
@@ -3063,7 +3063,7 @@ impl VinteriaApp {
                             .filter_map(|entry| {
                                 let path = entry.path();
                                 let modified = entry.metadata().ok()?.modified().ok()?;
-                                (path.extension().and_then(|ext| ext.to_str()) == Some("wd")).then_some((path, modified))
+                                crate::project::is_project_file(&path).then_some((path, modified))
                             }).collect();
                         files.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
                         files.into_iter().map(|(path, _)| path).collect()
@@ -6366,6 +6366,9 @@ impl VinteriaApp {
         let mut drum = None;
         let mut instrument = None;
         let mut effect = None;
+        // an outside plugin clicked in the list: (format, file, name)
+        let mut outside: Option<(&'static str, PathBuf, String)> = None;
+        let outside_list = outside_plugins();
         let mut preview = ui.data(|d| d.get_temp::<PathBuf>(preview_id));
         let mut preview_toggle: Option<(PathBuf, bool)> = None;
         let desktop_preview = self.m_desktop_landscape();
@@ -6519,9 +6522,9 @@ impl VinteriaApp {
                 let found = |name: &str| name.to_lowercase().contains(&filter);
                 let count = match category {
                     2 => Track::ALL.len(),
-                    3 => crate::fx::ALL.len(),
+                    3 => crate::fx::ALL.len() + outside_list.len(),
                     4 if idle => 0,
-                    4 => files.len() + Track::ALL.iter().filter(|t| found(t.name())).count() + crate::fx::ALL.iter().filter(|k| found(k.name())).count(),
+                    4 => files.len() + Track::ALL.iter().filter(|t| found(t.name())).count() + crate::fx::ALL.iter().filter(|k| found(k.name())).count() + outside_list.iter().filter(|(n, ..)| found(n)).count(),
                     _ => files.len(),
                 };
                 ui.label(RichText::new(count.to_string()).size(fs(11.0)).color(muted()));
@@ -6571,6 +6574,19 @@ impl VinteriaApp {
                             if browser_list_row(ui, kind.name(), None, kind,
                                 desktop_preview.then(|| lane_col(crate::fx::ALL.iter().position(|&other| other == kind).unwrap_or(0)))).0.clicked() {
                                 effect = Some(kind);
+                            }
+                        }
+                    }
+                    // VST3 and VST2 found on this computer, each format in its own folder
+                    let found: Vec<&(String, &'static str, PathBuf)> = outside_list.iter().filter(|(name, ..)| name.to_lowercase().contains(&filter)).collect();
+                    for (title, members) in grouped(&found, |(_, format, _)| if folders { format.to_string() } else { String::new() }) {
+                        if !title.is_empty() && !browser_folder(ui, category, &title, members.len()) { continue; }
+                        for (index, (name, format, path)) in members.into_iter().enumerate() {
+                            let label = if folders { name.clone() } else { format!("{name} · {format}") };
+                            let hint = if *format == "VST3" { "Нажми, чтобы поставить на выбранную дорожку" } else { "VST2 найден, но пока только показывается: загрузка VST2 ещё не готова" };
+                            if browser_list_row(ui, &label, None, path.clone(), desktop_preview.then(|| lane_col(index + 5))).0
+                                .on_hover_text(format!("{hint}\n{}", path.display())).clicked() {
+                                outside = Some((*format, path.clone(), name.clone()));
                             }
                         }
                     }
@@ -6741,6 +6757,27 @@ impl VinteriaApp {
         if let Some(kind) = effect {
             self.m_drop_effect(kind, self.arr.sel_lane);
         }
+        if let Some((format, path, name)) = outside {
+            self.m_use_outside_plugin(format, &path, &name);
+        }
+    }
+
+    /// A VST3 goes onto the selected track as an insert effect; a VST2 is only reported (hosting it is not there yet).
+    fn m_use_outside_plugin(&mut self, format: &str, path: &std::path::Path, name: &str) {
+        let message = if format == "VST2" {
+            let bits = if outside_is_32bit(path) { "32-бит, в 64-битной программе не откроется" } else { "64-бит" };
+            format!("VST2 «{name}» найден ({bits}): {}. Загрузка VST2 пока не поддерживается, работают VST3.", path.display())
+        } else if self.arr.sel_lane >= self.project.arrangement.tracks.len() {
+            "Выбери дорожку для плагина".to_owned()
+        } else {
+            let slot = crate::fx::FxSlot::vst3(&path.to_string_lossy());
+            match super::plugins_ui::add_to_track(&mut self.project, self.arr.sel_lane, &slot) {
+                Ok(_) => format!("{name} (VST3) добавлен на «{}»", self.project.arrangement.tracks[self.arr.sel_lane].name),
+                Err(error) => error.to_owned(),
+            }
+        };
+        self.status.clone_from(&message);
+        self.arr.msg = message;
     }
 
     /// The sound preview, built like a section of the right sidebar ("Звук"): a titled card, the name, the facts, the wave, the controls.
@@ -11036,4 +11073,23 @@ fn browser_list_row<T: std::any::Any + Send + Sync>(ui: &mut Ui, label: &str, pr
     let text = Rect::from_min_max(pos2(text_left, rect.top()), pos2(grip_rect.left() - 2.0, rect.bottom()));
     fit_label(p, text, rect.center().y, label, if preview == Some(true) && card.is_none() { p_accent() } else { ink() }, fs(13.0));
     (response.union(grip), played)
+}
+
+/// VST3 and VST2 plugins installed on this computer: (name, format, file).
+fn outside_plugins() -> Vec<(String, &'static str, PathBuf)> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut list: Vec<(String, &'static str, PathBuf)> = crate::vst3::cached().iter().map(|(path, name)| (name.to_string(), "VST3", path.clone())).collect();
+        list.extend(crate::vst2::cached().iter().map(|found| (found.name.clone(), "VST2", found.path.clone())));
+        list
+    }
+    #[cfg(target_os = "android")]
+    Vec::new()
+}
+
+fn outside_is_32bit(path: &std::path::Path) -> bool {
+    #[cfg(not(target_os = "android"))]
+    return crate::vst2::cached().iter().any(|found| found.path == path && !found.x64);
+    #[cfg(target_os = "android")]
+    { let _ = path; false }
 }

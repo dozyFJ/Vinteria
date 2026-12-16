@@ -184,7 +184,7 @@ fn hub_projects(recent: &[PathBuf]) -> Vec<(PathBuf, std::time::SystemTime, u64)
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
                 let p = e.path();
-                if p.extension().map_or(false, |x| x.eq_ignore_ascii_case("wd") || x.eq_ignore_ascii_case("vpd") || x.eq_ignore_ascii_case("synthesia")) {
+                if crate::project::is_project_file(&p) {
                     files.push(p);
                 }
             }
@@ -260,7 +260,7 @@ struct ExportUi {
     path: Option<std::path::PathBuf>,
 }
 
-pub struct VinteriaApp {
+pub struct WinteriaApp {
     project: Project,
     published: Arc<Project>,
     shared: Arc<Shared>,
@@ -376,7 +376,7 @@ pub struct VinteriaApp {
     dev_sel: String,
 }
 
-impl VinteriaApp {
+impl WinteriaApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::boot_log("theme");
         theme::apply(&cc.egui_ctx);
@@ -403,7 +403,7 @@ impl VinteriaApp {
             let m = std::fs::metadata(&p).ok()?.modified().ok()?;
             Some((p, m))
         });
-        let mut app = VinteriaApp {
+        let mut app = WinteriaApp {
             project,
             retro: Vec::new(),
             retro_held: HashMap::new(),
@@ -726,13 +726,13 @@ impl VinteriaApp {
         }
         let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let name: String = self.project.name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
-        let path = backup_dir().join(format!("{name} {secs}.wd"));
+        let path = backup_dir().join(format!("{name} {secs}.w3d"));
         if self.project.save(&path).is_err() {
             return None;
         }
         // keep the newest 20
         if let Ok(rd) = std::fs::read_dir(backup_dir()) {
-            let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd.flatten().filter(|e| e.file_name().to_string_lossy() != "_autosave.wd").filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+            let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd.flatten().filter(|e| e.file_name().to_string_lossy() != "_autosave.w3d").filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
             files.sort_by(|a, b| b.0.cmp(&a.0));
             for (_, p) in files.into_iter().skip(20) {
                 let _ = std::fs::remove_file(p);
@@ -1062,7 +1062,7 @@ impl VinteriaApp {
         if self.path.is_some() {
             self.save_project(false);
         }
-        let cmd = "timeout /t 2 /nobreak >nul & cargo build --release & start \"\" target\\release\\VinteriaDaw.exe";
+        let cmd = "timeout /t 2 /nobreak >nul & cargo build --release & start \"\" target\\release\\WinteriaDaw.exe";
         match std::process::Command::new("cmd").args(["/C", "start", "Winteria DAW rebuild", "cmd", "/C", cmd]).spawn() {
             Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Err(e) => self.status = format!("Restart failed: {e}"),
@@ -1074,7 +1074,7 @@ impl VinteriaApp {
         let dir = hub_dir();
         let stem: String = self.project.name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' }).collect();
         let stem = if stem.trim().is_empty() { "Project".to_string() } else { stem };
-        let mut path = dir.join(format!("{stem}.wd"));
+        let mut path = dir.join(format!("{stem}.w3d"));
         match &self.path {
             // Keep existing projects beside their media, including those in the old SYNTHESIA folder.
             Some(p) if p.parent().is_some_and(|parent| parent == dir
@@ -1087,7 +1087,7 @@ impl VinteriaApp {
                 #[cfg(not(target_arch = "wasm32"))]
                 let exists = |path: &std::path::Path| path.exists();
                 while exists(&path) {
-                    path = dir.join(format!("{stem} {n}.wd"));
+                    path = dir.join(format!("{stem} {n}.w3d"));
                     n += 1;
                 }
             }
@@ -1136,7 +1136,7 @@ impl VinteriaApp {
                 ui.label(RichText::new(format!("v{}  -  Winteria Studio  -  project hub", env!("CARGO_PKG_VERSION"))).size(14.0).color(DIM()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Open file...").clicked() {
-                        pick = rfd::FileDialog::new().add_filter("Winteria DAW project (*.wd)", &["wd", "vpd", "synthesia"]).pick_file().map(Some);
+                        pick = rfd::FileDialog::new().add_filter("Winteria DAW project (*.w3d, *.wd)", &crate::project::PROJECT_EXTS).pick_file().map(Some);
                     }
                     if self.path.is_some() && ui.button("Back to the program").clicked() {
                         resume = true;
@@ -1247,7 +1247,7 @@ impl VinteriaApp {
             return;
         }
 
-        let Some(path) = rfd::FileDialog::new().add_filter("Winteria DAW project (*.wd)", &["wd", "vpd", "synthesia"]).pick_file() else { return };
+        let Some(path) = rfd::FileDialog::new().add_filter("Winteria DAW project (*.w3d, *.wd)", &crate::project::PROJECT_EXTS).pick_file() else { return };
         self.open_path(path);
     }
 
@@ -1276,13 +1276,13 @@ impl VinteriaApp {
 
     fn save_project(&mut self, save_as: bool) {
         let path = if save_as || self.path.is_none() {
-            rfd::FileDialog::new().add_filter("Winteria DAW project (*.wd)", &["wd"]).set_directory(hub_dir()).set_file_name(format!("{}.wd", self.project.name)).save_file()
+            rfd::FileDialog::new().add_filter("Winteria DAW project (*.w3d)", &["w3d"]).set_directory(hub_dir()).set_file_name(format!("{}.w3d", self.project.name)).save_file()
         } else {
             self.path.clone()
         };
         let Some(mut path) = path else { return };
         if path.extension().is_none() {
-            path.set_extension("wd");
+            path.set_extension("w3d");
         }
         // notes of deleted clips are not written to the file
         self.project.prune_orphan_patterns();
@@ -2486,7 +2486,7 @@ fn key_semitone(k: Key) -> Option<i32> {
     })
 }
 
-impl eframe::App for VinteriaApp {
+impl eframe::App for WinteriaApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // closing with unsaved work keeps a copy in the Backups folder
         self.backup_if_dirty();
@@ -2532,7 +2532,7 @@ impl eframe::App for VinteriaApp {
         if self.last_autosave.elapsed() > std::time::Duration::from_secs(90) {
             self.last_autosave = web_time::Instant::now();
             if self.dirty() && !self.playing() {
-                let _ = self.project.save(&backup_dir().join("_autosave.wd"));
+                let _ = self.project.save(&backup_dir().join("_autosave.w3d"));
             }
         }
         // MIDI tracks always sit above the audio tracks: follow the selection and the open editor to the new lane numbers
@@ -3355,7 +3355,7 @@ impl eframe::App for VinteriaApp {
             egui::Window::new("Projects").open(&mut open).default_size([520.0, 360.0]).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Open file...").clicked() {
-                        pick = rfd::FileDialog::new().add_filter("Winteria DAW project (*.wd)", &["wd", "vpd", "synthesia"]).pick_file();
+                        pick = rfd::FileDialog::new().add_filter("Winteria DAW project (*.w3d, *.wd)", &crate::project::PROJECT_EXTS).pick_file();
                     }
                     ui.label(RichText::new(format!("Current: {}", self.project.name)).color(DIM()));
                 });

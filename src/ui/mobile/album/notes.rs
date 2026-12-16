@@ -96,7 +96,7 @@ pub(in crate::ui) fn clip_widgets(ui: &Ui, painter: &egui::Painter, project: &cr
     }
 }
 
-impl VinteriaApp {
+impl WinteriaApp {
     /// The dock button.
     pub(super) fn album_notes_button(&mut self, ui: &mut Ui) {
         let id = egui::Id::new(OPEN);

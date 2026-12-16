@@ -36,7 +36,7 @@ enum Pick {
     Vst2(usize),
 }
 
-impl VinteriaApp {
+impl WinteriaApp {
     /// The header button that opens the picker.
     pub(in crate::ui::mobile) fn album_plugin_button(&mut self, ui: &mut Ui) {
         let open = ui.data(|d| d.get_temp::<bool>(egui::Id::new(OPEN))) == Some(true);

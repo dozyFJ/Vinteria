@@ -1,16 +1,16 @@
 [package]
-name = "vinteria_daw"
+name = "winteria_daw"
 version = "1.0.0-beta.1"
 edition = "2021"
-description = "Vinteria Daw - a from-scratch DAW (audio engine, synths, sequencer, piano roll, arrangement, mixer)"
+description = "Winteria Daw - a from-scratch DAW (audio engine, synths, sequencer, piano roll, arrangement, mixer)"
 
 [lib]
-name = "vinteria_daw"
+name = "winteria_daw"
 path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [[bin]]
-name = "VinteriaDaw"
+name = "WinteriaDaw"
 path = "src/main.rs"
 
 [dependencies]
@@ -44,7 +44,7 @@ winit = { version = "0.30", default-features = false, features = ["android-nativ
 [package.metadata.android]
 package = "com.winteria.daw"
 build_targets = ["aarch64-linux-android"]
-apk_name = "VinteriaDaw"
+apk_name = "WinteriaDaw"
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.READ_EXTERNAL_STORAGE"
@@ -60,7 +60,7 @@ min_sdk_version = 26
 target_sdk_version = 35
 
 [package.metadata.android.application]
-label = "Vinteria Daw"
+label = "Winteria Daw"
 theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
 
 [package.metadata.android.application.activity]

@@ -91,7 +91,7 @@ pub(in crate::ui::mobile) fn lane_controls(ui: &mut Ui, project: &crate::project
     action
 }
 
-impl VinteriaApp {
+impl WinteriaApp {
     fn song_ticks(&self) -> u32 {
         self.project.arrangement.song_end_bar().max(4).saturating_mul(TICKS_PER_BAR)
     }

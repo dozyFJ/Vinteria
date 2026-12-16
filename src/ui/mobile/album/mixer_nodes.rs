@@ -28,7 +28,7 @@ fn crosses(a: Pos2, b: Pos2, c: Pos2, d: Pos2) -> bool {
     side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0
 }
 
-impl VinteriaApp {
+impl WinteriaApp {
     pub(super) fn album_node_sheet(&mut self, ctx: &egui::Context) {
         let id = egui::Id::new(MIXER_SHEET);
         let open = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);

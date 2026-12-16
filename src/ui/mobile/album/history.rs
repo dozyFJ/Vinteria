@@ -68,7 +68,7 @@ fn describe(before: &Project, after: &Project) -> String {
     "Изменение проекта".into()
 }
 
-impl VinteriaApp {
+impl WinteriaApp {
     /// The block at the bottom of the left sidebar.
     pub(in crate::ui::mobile) fn album_history_block(&mut self, ui: &mut Ui) {
         // a click on the title folds the history away and leaves the room to the browser

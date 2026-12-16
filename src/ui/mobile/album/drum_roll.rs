@@ -28,7 +28,7 @@ pub(super) struct RollSpace {
     pub len: usize,
 }
 
-impl VinteriaApp {
+impl WinteriaApp {
     /// Puts a hit of `lane` on `step` at `pitch`, or takes the step's hit away.
     fn drum_set_note(&mut self, lane: usize, step: usize, pitch: Option<i32>) {
         let Some(pitch) = pitch else {

@@ -26,6 +26,11 @@ pub mod theory;
 pub mod vst3;
 #[cfg(not(target_os = "android"))]
 pub mod vst2;
+
+/// `WINTERIA_<name>`, or the old `VINTERIA_<name>` from before the rename.
+pub fn env_var(name: &str) -> Option<String> {
+    std::env::var(format!("WINTERIA_{name}")).or_else(|_| std::env::var(format!("VINTERIA_{name}"))).ok()
+}
 pub mod ui;
 
 use audio_engine::device::{AudioIo, Shared};
@@ -142,7 +147,7 @@ fn micro() {
 
 /// The program icon: a light blue W on a dark blue rounded square.
 fn make_icon() -> egui::IconData {
-    // assets/vinteria.ico is the same picture for the shortcut
+    // assets/winteria.ico is the same picture for the shortcut
     egui::IconData { rgba: include_bytes!("../assets/icon128.rgba").to_vec(), width: 128, height: 128 }
 }
 
@@ -288,13 +293,13 @@ pub fn window_transitions(_on: bool) {
     set_window_look(&[(3, u32::from(!_on))]);
 }
 
-/// The program runs from a private copy of its exe (`live/VinteriaDaw-<pid>.exe`). Windows will not let a build replace an exe
-/// that is running, so this keeps `VinteriaDaw.exe` free for `cargo build`: the running copy notices the new file and restarts
-/// itself into it (see `VinteriaApp::check_update`). Returns true when the copy was started and this process should end.
+/// The program runs from a private copy of its exe (`live/WinteriaDaw-<pid>.exe`). Windows will not let a build replace an exe
+/// that is running, so this keeps `WinteriaDaw.exe` free for `cargo build`: the running copy notices the new file and restarts
+/// itself into it (see `WinteriaApp::check_update`). Returns true when the copy was started and this process should end.
 #[cfg(not(target_os = "android"))]
 fn relaunch_as_live_copy() -> bool {
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a.starts_with("--live=")) || std::env::var("VINTERIA_NO_LIVE").is_ok() {
+    if args.iter().any(|a| a.starts_with("--live=")) || crate::env_var("NO_LIVE").is_some() {
         return false;
     }
     let Ok(exe) = std::env::current_exe() else { return false };
@@ -309,7 +314,7 @@ fn relaunch_as_live_copy() -> bool {
             let _ = std::fs::remove_file(e.path());
         }
     }
-    let copy = live_dir.join(format!("VinteriaDaw-{}.exe", std::process::id()));
+    let copy = live_dir.join(format!("WinteriaDaw-{}.exe", std::process::id()));
     if std::fs::copy(&exe, &copy).is_err() {
         return false;
     }
@@ -321,12 +326,12 @@ pub const SPLASH_SIZE: [f32; 2] = [360.0, 200.0];
 
 pub fn desktop_main() -> eframe::Result<()> {
     // the program has no console window: a panic (the UI or the audio thread) would vanish silently and the sound just stops,
-    // so every panic is written to vinteria_crash.log next to the program
+    // so every panic is written to winteria_crash.log next to the program
     std::panic::set_hook(Box::new(|info| {
         let t = std::thread::current();
         let line = format!("[thread {}] {}
 ", t.name().unwrap_or("unnamed"), info);
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("vinteria_crash.log") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("winteria_crash.log") {
             use std::io::Write;
             let _ = f.write_all(line.as_bytes());
         }
@@ -354,7 +359,7 @@ pub fn desktop_main() -> eframe::Result<()> {
     }
     if let Some(pos) = std::env::args().position(|a| a == "--export") {
         let args: Vec<String> = std::env::args().collect();
-        let input = args.get(pos + 1).unwrap_or_else(|| { eprintln!("Usage: --export <input.wd> [output.wav]"); std::process::exit(1); });
+        let input = args.get(pos + 1).unwrap_or_else(|| { eprintln!("Usage: --export <input.w3d> [output.wav]"); std::process::exit(1); });
         let default_out = "export.wav".to_string();
         let output = args.get(pos + 2).unwrap_or(&default_out);
         let aggressive = args.iter().any(|a| a == "--aggressive");
@@ -451,7 +456,7 @@ pub fn desktop_main() -> eframe::Result<()> {
         let (w, h) = s.split_once('x')?;
         Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?])
     });
-    // the window starts as a small start-up card in the middle of the screen; `VinteriaApp::splash_ui` opens it to full size
+    // the window starts as a small start-up card in the middle of the screen; `WinteriaApp::splash_ui` opens it to full size
     let win_size = forced.unwrap_or(SPLASH_SIZE);
     let min_size = [200.0, 160.0];
     #[cfg(target_arch = "wasm32")]
@@ -462,11 +467,11 @@ pub fn desktop_main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default().with_inner_size(win_size).with_min_inner_size(min_size).with_title("Winteria DAW").with_decorations(false).with_resizable(true).with_icon(std::sync::Arc::new(make_icon())),
         centered: forced.is_none(),
         // Windows composes the window itself, so nothing tears without vsync, while with it every click waits behind 2-3 queued
-        // frames. `VinteriaApp::update` limits the frame rate instead.
+        // frames. `WinteriaApp::update` limits the frame rate instead.
         vsync: !cfg!(windows),
         ..Default::default()
     };
-    eframe::run_native("Winteria DAW", options, Box::new(|cc| Ok(Box::new(ui::VinteriaApp::new(cc)))))
+    eframe::run_native("Winteria DAW", options, Box::new(|cc| Ok(Box::new(ui::WinteriaApp::new(cc)))))
     }
 }
 
@@ -499,7 +504,7 @@ fn android_main(app: android_activity::AndroidApp) {
     boot_log("eframe::run_native");
     let result = eframe::run_native("Winteria DAW", options, Box::new(move |cc| {
         boot_log("window and GL ready");
-        let mut app = ui::VinteriaApp::new(cc);
+        let mut app = ui::WinteriaApp::new(cc);
         boot_log("app created");
         app.android_updater = Some(android_update::Updater::new(activity));
         Ok(Box::new(app))

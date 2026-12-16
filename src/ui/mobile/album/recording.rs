@@ -10,7 +10,7 @@ const NAMES: [(RecTo, &str, &str, &str); 3] = [
     (RecTo::Voice, "Голос", "Голос с микрофона", "Запись на аудио-дорожку, с окном и волной"),
 ];
 
-impl VinteriaApp {
+impl WinteriaApp {
     pub(super) fn album_record_controls(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let (_, short, _, hint) = NAMES[NAMES.iter().position(|n| n.0 == self.rec.to).unwrap_or(0)];
         if studio_icon(ui, 40.0, Icon::Record, self.record, "Записать").clicked() { self.album_record(ctx); }
