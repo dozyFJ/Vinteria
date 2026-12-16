@@ -981,7 +981,8 @@ pub(super) fn mobile_track_settings(
                                 super::track_ui::sample_waveform(ui, sample, project.bpm, shared);
                             }
                             ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| source(ui, project));
+                            // buttons stack full-width instead of wrapping into a ragged row
+                            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| source(ui, project));
                             ui.separator();
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
