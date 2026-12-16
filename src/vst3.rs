@@ -19,11 +19,24 @@ pub struct Found {
     pub path: PathBuf,
 }
 
-/// The standard places where VST3 plugins live (Windows).
+const DIRS_FILE: &str = "vst3_dirs.txt";
+
+/// Folders the user added in the settings (one per line in `vst3_dirs.txt`).
+pub fn extra_dirs() -> Vec<String> {
+    std::fs::read_to_string(DIRS_FILE).map(|t| t.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect()).unwrap_or_default()
+}
+
+pub fn set_extra_dirs(dirs: &[String]) {
+    let _ = std::fs::write(DIRS_FILE, dirs.join("\n"));
+    rescan();
+}
+
+/// The standard places where VST3 plugins live (Windows), then the folders the user added.
 fn search_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![PathBuf::from(r"C:\Program Files\Common Files\VST3")];
     if let Ok(local) = std::env::var("LOCALAPPDATA") { dirs.push(PathBuf::from(local).join(r"Programs\Common\VST3")); }
     if let Ok(extra) = std::env::var("VST3_PATH") { dirs.extend(extra.split(';').filter(|s| !s.is_empty()).map(PathBuf::from)); }
+    dirs.extend(extra_dirs().into_iter().map(PathBuf::from));
     dirs
 }
 
@@ -59,10 +72,23 @@ pub fn scan() -> Vec<Found> {
     out
 }
 
-/// The scan happens once per run (it walks the disk); names live for the whole program.
-pub fn cached() -> &'static [(PathBuf, &'static str)] {
-    static LIST: std::sync::OnceLock<Vec<(PathBuf, &'static str)>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| scan().into_iter().map(|f| (f.path, &*Box::leak(f.name.into_boxed_str()))).collect())
+type Listed = &'static [(PathBuf, &'static str)];
+static LIST: std::sync::Mutex<Option<Listed>> = std::sync::Mutex::new(None);
+
+fn build() -> Listed {
+    let list: Vec<(PathBuf, &'static str)> = scan().into_iter().map(|f| (f.path, &*Box::leak(f.name.into_boxed_str()))).collect();
+    Box::leak(list.into_boxed_slice())
+}
+
+/// The scan walks the disk, so it is kept until `rescan()`; names live for the whole program.
+pub fn cached() -> Listed {
+    let mut list = LIST.lock().unwrap();
+    *list.get_or_insert_with(build)
+}
+
+/// Look at the folders again (after the user added or removed one).
+pub fn rescan() {
+    *LIST.lock().unwrap() = Some(build());
 }
 
 // ------------------------------------------------------------------ host side objects

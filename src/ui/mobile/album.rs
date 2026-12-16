@@ -1101,6 +1101,28 @@ impl VinteriaApp {
                 }
                 if ui.add_sized(vec2(wide,36.0),egui::Button::new("Звук и MIDI…")).clicked() {open_audio=true;}
                 ui.separator();
+                panel_title(ui,"Плагины VST3");
+                {
+                    let mut dirs=crate::vst3::extra_dirs();
+                    let mut remove=None;
+                    for (i,dir) in dirs.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("×").on_hover_text("Убрать папку").clicked() {remove=Some(i);}
+                            ui.add(egui::Label::new(RichText::new(dir).size(12.0)).truncate());
+                        });
+                    }
+                    let mut changed=false;
+                    if let Some(i)=remove {dirs.remove(i); changed=true;}
+                    if ui.add_sized(vec2(wide,36.0),egui::Button::new("+ Папка с плагинами…")).clicked() {
+                        if let Some(folder)=rfd::FileDialog::new().pick_folder() {
+                            let text=folder.to_string_lossy().into_owned();
+                            if !dirs.contains(&text) {dirs.push(text); changed=true;}
+                        }
+                    }
+                    if changed {crate::vst3::set_extra_dirs(&dirs);}
+                    ui.label(RichText::new(format!("Найдено VST3: {}. Ищу .vst3 в Common Files\\VST3 и в этих папках",crate::vst3::cached().len())).size(11.0));
+                }
+                ui.separator();
                 panel_title(ui,"Помощь");
                 if ui.add_sized(vec2(wide,36.0),egui::Button::new("Клавиши · F1")).clicked() {open_keys=true;}
             });
