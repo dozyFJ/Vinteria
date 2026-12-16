@@ -1120,6 +1120,16 @@ impl WinteriaApp {
                         }
                     }
                     if changed {crate::vst3::set_extra_dirs(&dirs);}
+                    let (searching,files,found,result)=crate::vst2::discover_state();
+                    if searching {
+                        ui.add_enabled(false,egui::Button::new(format!("Ищу по ПК… DLL проверено {files}, плагинов {found}")).min_size(vec2(wide,36.0)));
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                    } else if ui.add_sized(vec2(wide,36.0),egui::Button::new("Обнаружить плагины на ПК")).on_hover_text("Ищет VST2 и VST3 на всех дисках и добавляет их папки сюда. Плагины не запускаются, читаются только файлы").clicked() {
+                        crate::vst2::discover();
+                    }
+                    if let Some(text)=result.filter(|_| !searching) {
+                        ui.label(RichText::new(text).size(11.0));
+                    }
                     let vst2=crate::vst2::cached();
                     ui.label(RichText::new(format!("Найдено VST3: {}, VST2: {}. VST3 ищу в Common Files\\VST3, VST2 в Program Files\\Vstplugins, Steinberg, Common Files\\VST2 и по пути из реестра, плюс в этих папках",crate::vst3::cached().len(),vst2.len())).size(11.0));
                     for (_,name) in crate::vst3::cached().iter() {

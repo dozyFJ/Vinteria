@@ -293,9 +293,16 @@ pub struct Engine {
     gr_db: f32,
     /// peak per strip (L,R) and master at index NUM_STRIPS since last `take_peaks`
     peaks: [[f32; 2]; NUM_STRIPS + 1],
+    /// VST3 / VST2 / CLAP plugins of the tracks and the master
+    plugs: crate::plugin_host::EnginePlugs,
 }
 
 impl Engine {
+    /// an export engine: plugins play here, the live player stays quiet meanwhile
+    pub fn offline_plugins(&mut self) {
+        self.plugs.offline = true;
+    }
+
     pub fn new(sr: f32) -> Self {
         Engine {
             sr,
@@ -341,6 +348,7 @@ impl Engine {
             eq_hi: [Biquad::default(); 2],
             gr_db: 0.0,
             peaks: [[0.0; 2]; NUM_STRIPS + 1],
+            plugs: crate::plugin_host::EnginePlugs::new(MAX_LANES),
         }
     }
 
@@ -377,7 +385,9 @@ impl Engine {
             Cmd::SetLiveLane(l) => self.live_lane = l.min(MAX_LANES - 1),
             Cmd::NoteOn { track, pitch, vel } => {
                 let l = self.live_lane;
-                if self.lane_own(l, track) {
+                if self.plugs.has(l) {
+                    self.plugs.note_on(l, pitch, vel as f32 / 127.0, u64::MAX);
+                } else if self.lane_own(l, track) {
                     self.lane_syn[l].note_on(track, pitch, vel as f32 / 127.0, None, u64::MAX);
                 } else if track == Track::Sampler && self.lane_has_sample(l) {
                     self.banks[0].lanes[l].note_on(pitch, vel as f32 / 127.0, u64::MAX);
@@ -387,6 +397,9 @@ impl Engine {
             }
             Cmd::NoteOff { track, pitch } => {
                 let l = self.live_lane;
+                if self.plugs.has(l) {
+                    self.plugs.note_off(l, pitch);
+                }
                 if self.lane_own(l, track) {
                     self.lane_syn[l].note_off(track, pitch);
                 }
@@ -571,6 +584,7 @@ impl Engine {
         for b in self.banks.iter_mut() {
             b.release_all();
         }
+        self.plugs.release_all();
         for s in self.lane_syn.iter_mut() {
             s.release_all();
         }
@@ -618,6 +632,7 @@ impl Engine {
         for s in self.lane_syn.iter_mut() {
             s.release_due(abs);
         }
+        self.plugs.release_due(abs);
         for v in self.audio.iter_mut() {
             if v.active && v.end_abs <= abs && v.fade >= 1.0 {
                 v.fade = 0.999; // start a short fade-out instead of cutting (no click)
@@ -809,6 +824,19 @@ impl Engine {
                 }
             }
             let len = (n.len as u64).min(pat_remaining).min(limit);
+            // a track with a plugin instrument: the note goes to the plugin
+            // (pattern mode has no track: the melody plays on the selected track's plugin)
+            let plug_lane = match lane {
+                Some(l) => Some(l),
+                None if n.track != Track::Drums => Some(self.live_lane),
+                None => None,
+            };
+            if let Some(l) = plug_lane.filter(|&l| self.plugs.has(l)) {
+                let pitch = (n.pitch as i32 + transpose).clamp(0, 127) as u8;
+                let vel = n.vel as f32 / 127.0 * self.clip_level.max(0.05);
+                self.plugs.note_on(l, pitch, vel, abs + len.max(1));
+                continue;
+            }
             let t = inst.unwrap_or(n.track);
             // the pan of a note moves the pan of its instrument channel (the latest note wins)
             let pan_ch = match t {
@@ -899,11 +927,14 @@ impl Engine {
             }
         }
         let mut values = [[[f32::NAN; crate::fx::MAX_PARAMS]; 10]; NUM_INSERTS];
+        self.plugs.begin_block(&proj, out.len() / 2, crate::plugin_host::Transport { tempo: bpm as f64, playing: self.playing, beats: self.position as f64 / PPQ as f64, sr: sr as f64 });
+        let plug_lanes = self.plugs.any();
         let automated = owners.iter().any(Option::is_some);
         if automated {
             Self::update_fx_automation(&proj, self.position, &owners, &mut values);
         }
-        for frame in out.chunks_exact_mut(2) {
+        for (fi, frame) in out.chunks_exact_mut(2).enumerate() {
+            self.plugs.frame = fi as u32;
             if self.playing {
                 if self.countdown <= 0.0 {
                     self.on_tick();
@@ -1039,6 +1070,27 @@ impl Engine {
                 ins_l[i] = (ins_mono[i] + ins_side[i]) * std::f32::consts::FRAC_1_SQRT_2;
                 ins_r[i] = (ins_mono[i] - ins_side[i]) * std::f32::consts::FRAC_1_SQRT_2;
             }
+            // plugin instruments of the tracks: stereo, into the track's insert or straight to the master
+            if plug_lanes {
+                for (l, tr) in proj.arrangement.tracks.iter().enumerate().take(MAX_LANES) {
+                    let Some((a, b)) = self.plugs.sample(l, fi) else { continue };
+                    if proj.arrangement.silent(l) {
+                        continue;
+                    }
+                    let g = tr.volume * self.lane_auto[l];
+                    match tr.output {
+                        Some(o) => {
+                            let o = o.min(NUM_INSERTS - 1);
+                            ins_l[o] += a * g;
+                            ins_r[o] += b * g;
+                        }
+                        None => {
+                            ml += a * g;
+                            mr += b * g;
+                        }
+                    }
+                }
+            }
             for c in 0..NUM_CH {
                 self.gain_s[c] += (gains[c] - self.gain_s[c]) * 0.003;
                 let s = raw[c] * self.gain_s[c];
@@ -1131,6 +1183,7 @@ impl Engine {
             frame[0] = l;
             frame[1] = r;
         }
+        self.plugs.master(&proj, out);
     }
 }
 

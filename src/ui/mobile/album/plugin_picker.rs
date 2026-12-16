@@ -34,6 +34,17 @@ enum Pick {
     Vst(usize),
     /// a VST2 plugin found on disk (listed only): index in `vst2::cached()`
     Vst2(usize),
+    /// a VST3 / VST2 plugin as the instrument of a MIDI track: index in `vst3::cached()`, then `vst2::cached()`
+    PluginInst(usize),
+}
+
+/// file of `Pick::PluginInst(i)`
+fn plugin_path(i: usize) -> Option<std::path::PathBuf> {
+    let vst3 = crate::vst3::cached();
+    match vst3.get(i) {
+        Some((path, _)) => Some(path.clone()),
+        None => crate::vst2::cached().get(i - vst3.len()).map(|found| found.path.clone()),
+    }
 }
 
 impl WinteriaApp {
@@ -106,6 +117,10 @@ impl WinteriaApp {
 
             let mut instruments: Vec<(Pick, &'static str, &'static str)> = Track::ALL.into_iter()
                 .map(|track| (Pick::Instrument(track), track.name(), instrument_category(track))).collect();
+            // VST instruments (Xpand, Serum...): any found plugin can be put on a MIDI track as its instrument
+            let vst3_count = crate::vst3::cached().len();
+            instruments.extend(crate::vst3::cached().iter().enumerate().map(|(i, (_, name))| (Pick::PluginInst(i), *name, "VST3")));
+            instruments.extend(crate::vst2::cached().iter().enumerate().map(|(i, found)| (Pick::PluginInst(vst3_count + i), found.name.as_str(), "VST2")));
             let mut effects: Vec<(Pick, &'static str, &'static str)> = crate::fx::ALL.into_iter()
                 .map(|kind| (Pick::Effect(kind), kind.name(), category_ru(kind))).collect();
             effects.extend(crate::vst3::cached().iter().enumerate().map(|(i, (_, name))| (Pick::Vst(i), *name, "VST3")));
@@ -131,7 +146,7 @@ impl WinteriaApp {
                                     ui.spacing_mut().item_spacing.x = gap;
                                     for (index, (pick, name, cat)) in group.iter().enumerate() {
                                         let (rect, response) = ui.allocate_exact_size(vec2(tile_w, tile_h), egui::Sense::click_and_drag());
-                                        let color = lane_col(row * per_row + index + usize::from(matches!(pick, Pick::Effect(_) | Pick::Vst(_) | Pick::Vst2(_))) * 3);
+                                        let color = lane_col(row * per_row + index + usize::from(matches!(pick, Pick::Effect(_) | Pick::Vst(_) | Pick::Vst2(_) | Pick::PluginInst(_))) * 3);
                                         let hot = response.hovered();
                                         let p = ui.painter();
                                         p.rect_filled(rect, 8.0, color.gamma_multiply(if hot { 0.30 } else { 0.14 }));
@@ -168,17 +183,30 @@ impl WinteriaApp {
         // a VST3 plugin is added with a click; dragging it counts as one
         if let Some(Pick::Vst(i)) = dragged { chosen = Some(Pick::Vst(i)); dragged = None; }
         if let Some(Pick::Vst2(i)) = dragged { chosen = Some(Pick::Vst2(i)); dragged = None; }
+        if let Some(Pick::PluginInst(i)) = dragged { chosen = Some(Pick::PluginInst(i)); dragged = None; }
         if let Some(pick) = dragged {
             match pick {
                 Pick::Instrument(track) => egui::DragAndDrop::set_payload(ctx, crate::ui::browser::DragItem::Instrument(track)),
                 Pick::Effect(kind) => egui::DragAndDrop::set_payload(ctx, kind),
-                Pick::Vst(_) | Pick::Vst2(_) => {}
+                Pick::Vst(_) | Pick::Vst2(_) | Pick::PluginInst(_) => {}
             }
             close = true;
         }
 
         ctx.data_mut(|d| d.insert_temp(state_id, (query, filter, destination)));
-        if let Some(Pick::Vst2(i)) = chosen {
+        if let Some(Pick::PluginInst(i)) = chosen {
+            if let Some(reference) = plugin_path(i).and_then(|path| crate::plugin_host::PluginRef::new(&path)) {
+                let id = reference.id;
+                let name = reference.name.clone();
+                // the selected or chosen MIDI track; another kind of track gets a new MIDI track
+                let lane = crate::plugin_host::rack_ui::put_on_track(&mut self.project, destination.unwrap_or(usize::MAX), reference);
+                self.arr.sel_lane = lane;
+                self.arr.msg.clear();
+                self.status = format!("{name}: инструмент дорожки «{}», окно плагина откроется само", self.project.arrangement.tracks[lane].name);
+                crate::plugin_host::open_when_running(ctx, id);
+                close = true;
+            }
+        } else if let Some(Pick::Vst2(i)) = chosen {
             // VST2 is detected but not hosted yet: say what was found and where
             if let Some(found) = crate::vst2::cached().get(i) {
                 let bits = if found.x64 { "64-бит" } else { "32-бит, в 64-битной программе не откроется" };
@@ -197,7 +225,7 @@ impl WinteriaApp {
                 _ => self.arr.msg = "Выбери дорожку для плагина".into(),
             }
         } else if let Some(pick) = chosen {
-            let (track, kind) = match pick { Pick::Instrument(t) => (Some(t), None), Pick::Effect(k) => (None, Some(k)), Pick::Vst(_) | Pick::Vst2(_) => (None, None) };
+            let (track, kind) = match pick { Pick::Instrument(t) => (Some(t), None), Pick::Effect(k) => (None, Some(k)), Pick::Vst(_) | Pick::Vst2(_) | Pick::PluginInst(_) => (None, None) };
             // an effect needs a track that exists: the selected one when nothing else is chosen
             let lane = destination.or_else(|| kind.map(|_| self.arr.sel_lane).filter(|&lane| lane < tracks));
             if kind.is_some() && lane.is_none() {

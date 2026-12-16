@@ -129,6 +129,11 @@ fn show(ui: &mut Ui, p: &mut Project, st: &mut ArrState, dc: &mut DetailCtx, plu
                 let clip = st.sel_clip.filter(|&i| p.arrangement.clips.get(i)
                     .is_some_and(|clip| !clip.audio && clip.lane == lane));
                 let mut source = |source: &mut Ui, p: &mut Project| {
+                    // a VST3 / VST2 / CLAP instrument plays this track: its name, state and its own window
+                    if let Some(plug) = p.arrangement.tracks[lane].plugin.clone() {
+                        plugin_instrument_card(source, p, lane, &plug);
+                        return;
+                    }
                     let title = current.map_or("+ Добавить плагин".to_string(), |track| Inst::from_track(track).title().to_string());
                     let button = egui::Button::new(RichText::new(title).strong()).wrap_mode(egui::TextWrapMode::Wrap);
                     if source.add_sized([source.available_width(), 32.0], button).clicked() {
@@ -1224,4 +1229,49 @@ pub fn dock(
         });
     });
     ui.data_mut(|d| d.insert_temp(id, page));
+}
+
+/// The instrument slot of a MIDI track that plays a plugin: name, whether it runs, its window, remove.
+fn plugin_instrument_card(ui: &mut Ui, p: &mut Project, lane: usize, plug: &crate::plugin_host::PluginRef) {
+    let running = crate::plugin_host::running().iter().any(|i| i.id == plug.id);
+    let error_id = egui::Id::new(("plugin_editor_error", plug.id));
+    let title = format!("{} · {}", plug.name, plug.format.label());
+    let open = ui.add_sized([ui.available_width(), 32.0], egui::Button::new(RichText::new(title).strong()).wrap_mode(egui::TextWrapMode::Wrap))
+        .on_hover_text("Открыть окно плагина").clicked();
+    let failed = crate::plugin_host::failure(plug.id);
+    let state = match (&failed, running) {
+        (Some(error), _) => format!("Не запустился: {error}"),
+        (None, true) if !plug.instrument => "Это эффект, а не инструмент: нот он не играет. Поставь его в «Эффекты».".to_owned(),
+        (None, true) => {
+            let stats = crate::plugin_host::running().iter().find(|i| i.id == plug.id).map(|i| i.stats()).unwrap_or_default();
+            let device = ui.ctx().data(|d| d.get_temp::<u32>(egui::Id::new("plugin_device_rate"))).unwrap_or(0);
+            format!("Работает · блоков {} · нот {} · уровень {:.3} · {} Гц", stats.0, stats.1, stats.2, device)
+        }
+        (None, false) => "Запускается…".to_owned(),
+    };
+    ui.label(RichText::new(state).small().color(if failed.is_some() { egui::Color32::from_rgb(235, 110, 110) } else { DIM() }));
+    let mut editor = open;
+    let mut remove = false;
+    ui.horizontal(|ui| {
+        let w = (ui.available_width() - 8.0) / 2.0;
+        editor |= ui.add_enabled(running, egui::Button::new("Окно плагина").min_size(vec2(w, 30.0))).clicked();
+        remove = ui.add(egui::Button::new("Убрать").min_size(vec2(w, 30.0))).clicked();
+    });
+    if failed.is_some() && ui.small_button("Попробовать снова").clicked() {
+        crate::plugin_host::retry(plug.id);
+    }
+    if editor && running {
+        let result = crate::plugin_host::open_editor(plug.id);
+        ui.data_mut(|d| match result {
+            Ok(()) => { d.remove::<String>(error_id); }
+            Err(e) => d.insert_temp(error_id, e),
+        });
+    }
+    if let Some(error) = ui.data(|d| d.get_temp::<String>(error_id)) {
+        ui.label(RichText::new(error).small().color(egui::Color32::from_rgb(235, 110, 110)));
+    }
+    if remove {
+        crate::plugin_host::close_editor(plug.id);
+        p.arrangement.tracks[lane].plugin = None;
+    }
 }

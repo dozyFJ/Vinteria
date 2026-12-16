@@ -2524,6 +2524,38 @@ impl eframe::App for WinteriaApp {
         crate::silence_system_beeps();
         self.check_update(ctx);
         self.toasts_ui(ctx);
+        // VST3 / VST2 / CLAP: start and stop the song's plugins, their editors, the Plugins window (F8)
+        #[cfg(windows)]
+        {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("plugin_device_rate"), self.audio.sample_rate));
+            if crate::plugin_host::ui_sync(&mut self.project, self.audio.sample_rate as f64) {
+                // a plugin's own settings moved on: saved with the song, but no Undo step
+                self.undo_skip = true;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::F8)) {
+                if crate::plugin_host::rack_ui::is_open(ctx) {
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new("plugin_rack_open"), false));
+                } else {
+                    crate::plugin_host::rack_ui::open(ctx);
+                }
+            }
+            if let Some(msg) = crate::plugin_host::rack_ui::show(ctx, &mut self.project, self.arr.sel_lane) {
+                self.status.clone_from(&msg);
+                self.arr.msg = msg;
+            }
+            if let Some(msg) = crate::plugin_host::open_pending(ctx) {
+                self.status.clone_from(&msg);
+                self.arr.msg = msg;
+            }
+            for msg in crate::plugin_host::take_messages() {
+                self.status.clone_from(&msg);
+                self.arr.msg = msg;
+            }
+            // open plugin editors need their idle time even when nothing else moves
+            if !crate::plugin_host::running().is_empty() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.render_overlay(ctx) {
             return;

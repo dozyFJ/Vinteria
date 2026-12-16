@@ -15,6 +15,7 @@ pub mod instruments;
 pub mod midi_in;
 pub mod mixer;
 pub mod piano_roll;
+pub mod plugin_host;
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub mod screen_rec;
 pub mod project;
@@ -351,6 +352,22 @@ pub fn desktop_main() -> eframe::Result<()> {
     }
     if std::env::args().any(|a| a == "--bench") {
         bench();
+        return Ok(());
+    }
+    // `--plugin-test <file> [<file>...]`: load each plugin, play a chord, write what happened to plugin_test.txt
+    #[cfg(windows)]
+    if let Some(pos) = std::env::args().position(|a| a == "--plugin-test") {
+        let mut report = String::new();
+        for file in std::env::args().skip(pos + 1) {
+            let line = match std::panic::catch_unwind(|| plugin_host::self_test(std::path::Path::new(&file))) {
+                Ok(Ok(text)) => text,
+                Ok(Err(error)) => format!("{file}: ошибка: {error}"),
+                Err(_) => format!("{file}: плагин упал"),
+            };
+            report.push_str(&line);
+            report.push('\n');
+            let _ = std::fs::write("plugin_test.txt", &report);
+        }
         return Ok(());
     }
     if std::env::args().any(|a| a == "--play-test") {
