@@ -206,7 +206,7 @@ impl VinteriaApp {
                 let cross = ui.interact(remove, salt.with("x"), Sense::click());
                 ui.painter().rect_filled(row, rr(5.0), theme::INSET().gamma_multiply(0.8));
                 ui.painter().circle_filled(led.center(), 4.0, if slot.on { light_on() } else { light_off() });
-                ui.painter().text(pos2(led.right() + 2.0, row.center().y), Align2::LEFT_CENTER, slot.kind.name(), FontId::proportional(fs(11.0)), if slot.on { ink() } else { muted() });
+                ui.painter().text(pos2(led.right() + 2.0, row.center().y), Align2::LEFT_CENTER, slot.title(), FontId::proportional(fs(11.0)), if slot.on { ink() } else { muted() });
                 ui.painter().text(remove.center(), Align2::CENTER_CENTER, "×", FontId::proportional(fs(14.0)), if cross.hovered() { ink() } else { muted() });
                 if power.clicked() { *action = Some((insert, SlotAction::Toggle(insert, index))); }
                 else if cross.clicked() { *action = Some((insert, SlotAction::Remove(insert, index))); }

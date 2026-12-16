@@ -93,7 +93,7 @@ pub(super) fn show(ui: &mut Ui, project: &mut Project, scroll: bool) {
         let chain = if channel == NUM_INSERTS { Some(&mut project.master_chain) } else { project.insert_fx.get_mut(channel) };
         if let Some(slot) = chain.and_then(|chain| chain.get_mut(index)).filter(|s| !s.empty) {
             let mut open = true;
-            egui::Window::new(format!("{} · Slot {} · {}", cname, index + 1, slot.kind.name()))
+            egui::Window::new(format!("{} · Slot {} · {}", cname, index + 1, slot.title()))
                 .id(editor_id).open(&mut open).default_width(420.0).show(ui.ctx(), |ui| {
                     super::plugin_ui::plugin_grid(ui, slot);
                 });

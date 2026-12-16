@@ -30,6 +30,8 @@ fn instrument_category(track: Track) -> &'static str {
 enum Pick {
     Instrument(Track),
     Effect(FxKind),
+    /// an outside VST3 plugin: index in `vst3::cached()`
+    Vst(usize),
 }
 
 impl VinteriaApp {
@@ -70,6 +72,7 @@ impl VinteriaApp {
         let needle = query.to_lowercase();
         let mut cats: Vec<&'static str> = vec!["Синты", "Басы", "Ударные", "Сэмплеры"];
         for kind in crate::fx::ALL { let c = category_ru(kind); if !cats.contains(&c) { cats.push(c); } }
+        if !crate::vst3::cached().is_empty() { cats.push("VST3"); }
 
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("m_plugin_picker_area")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
@@ -102,6 +105,7 @@ impl VinteriaApp {
                 .map(|track| (Pick::Instrument(track), track.name(), instrument_category(track))).collect();
             let mut effects: Vec<(Pick, &'static str, &'static str)> = crate::fx::ALL.into_iter()
                 .map(|kind| (Pick::Effect(kind), kind.name(), category_ru(kind))).collect();
+            effects.extend(crate::vst3::cached().iter().enumerate().map(|(i, (_, name))| (Pick::Vst(i), *name, "VST3")));
             for list in [&mut instruments, &mut effects] {
                 list.retain(|(_, name, cat)| (needle.is_empty() || name.to_lowercase().contains(&needle) || cat.to_lowercase().contains(&needle))
                     && (filter == "Все" || *cat == filter));
@@ -123,7 +127,7 @@ impl VinteriaApp {
                                     ui.spacing_mut().item_spacing.x = gap;
                                     for (index, (pick, name, cat)) in group.iter().enumerate() {
                                         let (rect, response) = ui.allocate_exact_size(vec2(tile_w, tile_h), egui::Sense::click_and_drag());
-                                        let color = lane_col(row * per_row + index + usize::from(matches!(pick, Pick::Effect(_))) * 3);
+                                        let color = lane_col(row * per_row + index + usize::from(matches!(pick, Pick::Effect(_) | Pick::Vst(_))) * 3);
                                         let hot = response.hovered();
                                         let p = ui.painter();
                                         p.rect_filled(rect, 8.0, color.gamma_multiply(if hot { 0.30 } else { 0.14 }));
@@ -157,17 +161,32 @@ impl VinteriaApp {
         });
 
         // the picker steps aside while a plugin is carried, then the track under the pointer takes it
+        // a VST3 plugin is added with a click; dragging it counts as one
+        if let Some(Pick::Vst(i)) = dragged { chosen = Some(Pick::Vst(i)); dragged = None; }
         if let Some(pick) = dragged {
             match pick {
                 Pick::Instrument(track) => egui::DragAndDrop::set_payload(ctx, crate::ui::browser::DragItem::Instrument(track)),
                 Pick::Effect(kind) => egui::DragAndDrop::set_payload(ctx, kind),
+                Pick::Vst(_) => {}
             }
             close = true;
         }
 
         ctx.data_mut(|d| d.insert_temp(state_id, (query, filter, destination)));
-        if let Some(pick) = chosen {
-            let (track, kind) = match pick { Pick::Instrument(t) => (Some(t), None), Pick::Effect(k) => (None, Some(k)) };
+        if let Some(Pick::Vst(i)) = chosen {
+            let lane = destination.or(Some(self.arr.sel_lane).filter(|&lane| lane < tracks));
+            match (lane, crate::vst3::cached().get(i)) {
+                (Some(lane), Some((path, _))) => {
+                    let slot = crate::fx::FxSlot::vst3(&path.to_string_lossy());
+                    match crate::ui::plugins_ui::add_to_track(&mut self.project, lane, &slot) {
+                        Ok(_) => { self.arr.sel_lane = lane; self.arr.msg.clear(); close = true; }
+                        Err(error) => self.arr.msg = error.into(),
+                    }
+                }
+                _ => self.arr.msg = "Выбери дорожку для плагина".into(),
+            }
+        } else if let Some(pick) = chosen {
+            let (track, kind) = match pick { Pick::Instrument(t) => (Some(t), None), Pick::Effect(k) => (None, Some(k)), Pick::Vst(_) => (None, None) };
             // an effect needs a track that exists: the selected one when nothing else is chosen
             let lane = destination.or_else(|| kind.map(|_| self.arr.sel_lane).filter(|&lane| lane < tracks));
             if kind.is_some() && lane.is_none() {

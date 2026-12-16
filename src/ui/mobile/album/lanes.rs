@@ -65,7 +65,7 @@ pub(in crate::ui::mobile) fn lane_controls(ui: &mut Ui, project: &crate::project
         let chain = track.output.and_then(|insert| project.insert_fx.get(insert));
         for (index, slot) in chain.into_iter().flatten().enumerate().filter(|(_, slot)| !slot.empty) {
             ui.push_id(index, |ui| {
-                ui.menu_button(slot.kind.name(), |ui| {
+                ui.menu_button(slot.title(), |ui| {
                     for (param, spec) in slot.kind.specs_full().into_iter().enumerate().take(crate::fx::MAX_PARAMS) {
                         pick(ui, spec.0, LaneAction::Param(index, param));
                     }

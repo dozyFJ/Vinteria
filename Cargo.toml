@@ -27,6 +27,8 @@ serde_json = "1"
 # desktop only: audio device, file dialogs and MIDI input (the first Android beta has the interface only)
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = "0.15"
+vst3 = "0.3"
+libloading = "0.8"
 midir = "0.10"
 
 # screen recording: the MP4 encoder built into Windows (the same `windows` version cpal already brings)

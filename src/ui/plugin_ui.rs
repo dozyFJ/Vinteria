@@ -203,6 +203,8 @@ fn graph(ui: &mut Ui, slot: &FxSlot) {
                 .collect();
             curve(&p, pts, col);
         }
+        // an outside plugin has no picture of its own yet
+        FxKind::Vst3 => {}
     }
 }
 
@@ -213,7 +215,7 @@ fn header(ui: &mut Ui, slot: &mut FxSlot, actions: Option<impl FnOnce(&mut Ui)>)
             // PC sidebar: the name at the left, the buttons at the right edge
             return ui.horizontal(|ui| {
                 super::widgets::led_tip(ui, &mut slot.on, super::ru("Enable / bypass"));
-                ui.label(RichText::new(slot.kind.name()).strong().size(14.0));
+                ui.label(RichText::new(slot.title()).strong().size(14.0));
                 ui.label(RichText::new(super::ru(slot.kind.category())).small().color(DIM()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.menu_button("...", actions).response.on_hover_text(super::ru("Device actions"));
@@ -226,7 +228,7 @@ fn header(ui: &mut Ui, slot: &mut FxSlot, actions: Option<impl FnOnce(&mut Ui)>)
     let compact = ui.available_width() < 350.0;
     ui.horizontal_wrapped(|ui| {
         super::widgets::led_tip(ui, &mut slot.on, super::ru("Enable / bypass"));
-        ui.label(RichText::new(slot.kind.name()).strong().size(15.0));
+        ui.label(RichText::new(slot.title()).strong().size(15.0));
         if !compact {
             ui.label(RichText::new(slot.kind.category()).small().color(DIM()));
             if slot.kind.is_signature() {

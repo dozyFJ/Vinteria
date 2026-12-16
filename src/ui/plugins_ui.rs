@@ -135,13 +135,13 @@ fn card(ui: &mut Ui, name: &str, sub: &str, col: Color32, selected: bool, tag: O
 fn add_menu(ui: &mut Ui, project: &mut Project, slot: &FxSlot, msg: &mut String) {
     ui.label(RichText::new("Mixer insert").small().color(DIM()));
     if ui.button("Master").clicked() {
-        *msg = if add_to_insert(project, NUM_INSERTS, slot) { format!("{} added to the Master", slot.kind.name()) } else { "The master has no free slot".into() };
+        *msg = if add_to_insert(project, NUM_INSERTS, slot) { format!("{} added to the Master", slot.title()) } else { "The master has no free slot".into() };
         ui.close_menu();
     }
     for i in 0..NUM_INSERTS {
         let name = project.channels.get(NUM_CH + i).map(|c| c.name.clone()).unwrap_or_default();
         if ui.button(format!("{} · {}", i + 1, name)).clicked() {
-            *msg = if add_to_insert(project, i, slot) { format!("{} added to Insert {}", slot.kind.name(), i + 1) } else { "That insert has no free slot".into() };
+            *msg = if add_to_insert(project, i, slot) { format!("{} added to Insert {}", slot.title(), i + 1) } else { "That insert has no free slot".into() };
             ui.close_menu();
         }
     }
@@ -156,7 +156,7 @@ fn add_menu(ui: &mut Ui, project: &mut Project, slot: &FxSlot, msg: &mut String)
         let label = format!("{}  {}", if t.kind == TrackKind::Audio { "AUDIO" } else { "MIDI" }, t.name);
         if ui.button(label).clicked() {
             *msg = match add_to_track(project, l, slot) {
-                Ok(o) => format!("{} added to the track, Insert {}", slot.kind.name(), o + 1),
+                Ok(o) => format!("{} added to the track, Insert {}", slot.title(), o + 1),
                 Err(e) => e.to_string(),
             };
             ui.close_menu();

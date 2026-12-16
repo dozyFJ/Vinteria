@@ -586,7 +586,7 @@ impl VinteriaApp {
         let chain=if bus==NUM_INSERTS{&mut self.project.master_chain}else if let Some(chain)=self.project.insert_fx.get_mut(bus){chain}else{return;};
         let Some(slot)=chain.get_mut(index).filter(|s|!s.empty)else{ctx.data_mut(|d|d.remove::<(usize,usize)>(id));return;};
         let mut open=!esc_layer(ctx,id);
-        egui::Window::new(slot.kind.name()).id(id).order(egui::Order::Foreground).open(&mut open).movable(true).resizable(true).default_size(vec2(640.0,430.0)).collapsible(false).show(ctx,|ui| {
+        egui::Window::new(slot.title()).id(id).order(egui::Order::Foreground).open(&mut open).movable(true).resizable(true).default_size(vec2(640.0,430.0)).collapsible(false).show(ctx,|ui| {
             ui.set_opacity(album_popup_progress(ctx, id.with("entrance")));
             mobile_visuals(ui);plugin_ui::plugin_grid(ui,slot);
         });

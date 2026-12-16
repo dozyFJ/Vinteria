@@ -22,6 +22,8 @@ pub mod sequencer;
 pub mod session;
 pub mod templates;
 pub mod theory;
+#[cfg(not(target_os = "android"))]
+pub mod vst3;
 pub mod ui;
 
 use audio_engine::device::{AudioIo, Shared};

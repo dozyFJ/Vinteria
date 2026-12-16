@@ -275,7 +275,7 @@ fn show(ui: &mut Ui, p: &mut Project, st: &mut ArrState, dc: &mut DetailCtx, plu
                             let p = ui.painter();
                             p.rect_filled(rect, card(), if r.hovered() { PANEL3() } else { PANEL2() });
                             p.rect_stroke(rect, card(), Stroke::new(1.0, border()));
-                            let galley = p.layout_no_wrap(slot.kind.name().to_string(), egui::FontId::proportional(13.0), TEXT());
+                            let galley = p.layout_no_wrap(slot.title(), egui::FontId::proportional(13.0), TEXT());
                             let at = rect.center_bottom() - vec2(galley.size().y * 0.5, 10.0);
                             p.add(egui::epaint::TextShape::new(at, galley, TEXT()).with_angle(-std::f32::consts::FRAC_PI_2));
                             p.circle_filled(rect.center_top() + vec2(0.0, 14.0), 4.5, if slot.on { TEAL() } else { DIM() });
