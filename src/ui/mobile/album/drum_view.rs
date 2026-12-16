@@ -31,9 +31,17 @@ impl VinteriaApp {
                 let mut close = false;
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.label(RichText::new("Драм-рак").size(fs(18.0)).strong().color(ink()));
+                    let mut beats = 0i32;
+                    let steps = self.drum_steps_now();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         close = close_button(ui);
+                        ui.add_space(6.0);
+                        // the length of the pattern by beats: 4 steps each; the lanes scroll sideways
+                        if ui.button("+ Бит").on_hover_text("Добавить бит (4 шага) в конец").clicked() { beats = 1; }
+                        if ui.add_enabled(steps > 16, egui::Button::new("− Бит")).on_hover_text("Убрать последний бит").clicked() { beats = -1; }
+                        ui.label(RichText::new(format!("{} шагов · {} бит", steps, steps / 4)).size(fs(11.0)).color(muted()));
                     });
+                    if beats != 0 { self.drum_change_beats(ui.ctx(), beats); }
                 });
                 ui.painter().hline(ui.clip_rect().x_range(), top + 39.5, Stroke::new(1.0, surface_edge()));
                 ui.add_space(12.0);
@@ -41,6 +49,37 @@ impl VinteriaApp {
                 if close || esc_layer(ui.ctx(), id) { ui.ctx().data_mut(|d| d.insert_temp(id, false)); }
             });
         true
+    }
+
+    /// How many steps the open drum pattern has now (what the lanes show).
+    fn drum_steps_now(&self) -> usize {
+        let active = self.m_drum_rack_clip();
+        let pi = active.map_or(self.project.current_pattern, |index| self.project.arrangement.clips[index].pattern);
+        let Some(pattern) = self.project.patterns.get(pi) else { return 16 };
+        let pattern_len = pattern.length_steps.max(16);
+        active.map_or(pattern_len, |index| {
+            let clip = self.project.arrangement.clips[index];
+            (clip.offset + clip.len).div_ceil(TICKS_PER_STEP).min(pattern_len)
+        }).clamp(1, MAX_STEPS as u32) as usize
+    }
+
+    /// "+ Бит" / "− Бит": one beat (4 steps) more or less at the end of the pattern and of the clip that shows it.
+    fn drum_change_beats(&mut self, ctx: &egui::Context, beats: i32) {
+        let active = self.m_drum_rack_clip();
+        let pi = active.map_or(self.project.current_pattern, |index| self.project.arrangement.clips[index].pattern);
+        if pi >= self.project.patterns.len() { return; }
+        let now = self.drum_steps_now() as i32;
+        let target = (now + beats * 4).clamp(16, MAX_STEPS as i32) as u32;
+        if target as i32 == now { return; }
+        self.m_playlist_undo_step();
+        if self.project.patterns[pi].length_steps < target { self.project.patterns[pi].length_steps = target; }
+        if let Some(index) = active {
+            let clip = self.project.arrangement.clips[index];
+            let len = (target * TICKS_PER_STEP).saturating_sub(clip.offset).max(TICKS_PER_STEP);
+            if self.album_clip_fits(index, len) { self.album_clip_resize(index, len); }
+        }
+        // after adding, the lanes scroll to the new end
+        if beats > 0 { ctx.data_mut(|d| d.insert_temp(egui::Id::new("album_drum_view").with("offset"), f32::MAX)); }
     }
 
     /// A MIDI clip that plays pads and no notes: the Drum Rack is its editor.
@@ -168,7 +207,8 @@ impl VinteriaApp {
         let row_top = move |lane: usize| grid.top() + lane as f32 * lane_h + if shown.is_some_and(|o| lane > o) { roll_h } else { 0.0 };
         let plot = Rect::from_min_max(pos2(grid.left(), grid.bottom() + 6.0),
             pos2(grid.right(), (strip.top() - 4.0).max(grid.bottom() + 30.0)));
-        let step_w = (grid.width() / len as f32).max(MIN_STEP_W);
+        // a bar fills the width; longer patterns scroll sideways
+        let step_w = (grid.width() / 16.0).max(MIN_STEP_W * 1.5);
         let max_offset = (len as f32 * step_w - grid.width()).max(0.0);
         let offset_id = id.with("offset");
         let mut offset = ctx.data(|d| d.get_temp::<f32>(offset_id)).unwrap_or(0.0).clamp(0.0, max_offset);
