@@ -1,5 +1,6 @@
 #[cfg(target_arch = "wasm32")]
 mod web;
+pub mod agent;
 pub mod arrangement;
 pub mod audio_engine;
 pub mod audio_rec;
@@ -327,6 +328,17 @@ pub fn desktop_main() -> eframe::Result<()> {
             let _ = f.write_all(line.as_bytes());
         }
     }));
+    // the commands for an AI agent: no window, the answer is printed and also written next to the file
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(result) = agent::run(&args) {
+            let (text, code) = match result { Ok(t) => (t, 0), Err(e) => (format!("error: {e}"), 1) };
+            println!("{text}");
+            let note = std::path::Path::new(args.get(2).map(String::as_str).unwrap_or("vinteria")).with_extension("agent.txt");
+            let _ = std::fs::write(note, &text);
+            std::process::exit(code);
+        }
+    }
     if std::env::args().any(|a| a == "--micro") {
         micro();
         return Ok(());
