@@ -35,22 +35,22 @@ pub fn show(ui: &mut Ui, project: &mut Project, shared: &Shared, lib: &mut Libra
     let blink = ((ui.input(|i| i.time) * 4.0) as i64 % 2) == 0;
 
     ui.horizontal(|ui| {
-        section_label(ui, "SESSION");
-        ui.label(egui::RichText::new("Click a clip to launch it on the next bar. Right-click for options.").color(DIM()).size(12.0));
+        section_label(ui, "СЕССИЯ");
+        ui.label(egui::RichText::new("Клик по клипу запускает его на следующем такте. Правая кнопка: меню.").color(DIM()).size(12.0));
         ui.separator();
-        if ui.button("+ Scene").clicked() {
+        if ui.button("+ Сцена").clicked() {
             project.session.add_scene();
         }
-        if ui.button("- Scene").clicked() {
+        if ui.button("− Сцена").clicked() {
             project.session.remove_scene();
         }
-        if ui.button("Stop all").clicked() {
+        if ui.button("Стоп все").clicked() {
             shared.send(Cmd::StopAllClips);
         }
-        if ui.button("+ MIDI track").clicked() && lanes < MAX_LANES {
+        if ui.button("+ MIDI дорожка").clicked() && lanes < MAX_LANES {
             project.arrangement.add_track(TrackKind::Midi);
         }
-        if ui.button("+ Audio track").clicked() && lanes < MAX_LANES {
+        if ui.button("+ Аудио дорожка").clicked() && lanes < MAX_LANES {
             project.arrangement.add_track(TrackKind::Audio);
         }
     });
@@ -71,8 +71,8 @@ pub fn show(ui: &mut Ui, project: &mut Project, shared: &Shared, lib: &mut Libra
                 gradient_rect(p, srect, if hot { TEAL_HI() } else { PANEL3() }, if hot { TEAL() } else { PANEL2() });
                 p.rect_stroke(srect, 0.0, Stroke::new(1.0, if hot { TEAL() } else { LIGHT() }));
                 play_icon(p, srect.left_center() + vec2(14.0, 0.0), 6.0, if hot { egui::Color32::WHITE } else { TEXT() });
-                p.text(srect.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, format!("Scene {}", scene + 1), FontId::proportional(13.0), if hot { egui::Color32::WHITE } else { TEXT() });
-                if sresp.on_hover_text("Launch every clip of this scene").clicked() {
+                p.text(srect.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, format!("Сцена {}", scene + 1), FontId::proportional(13.0), if hot { egui::Color32::WHITE } else { TEXT() });
+                if sresp.on_hover_text("Запустить все клипы сцены").clicked() {
                     for c in project.session.clips.iter().filter(|c| c.scene == scene) {
                         shared.send(Cmd::LaunchClip { lane: c.lane, pattern: c.pattern, audio: c.audio });
                     }
@@ -89,7 +89,7 @@ pub fn show(ui: &mut Ui, project: &mut Project, shared: &Shared, lib: &mut Libra
                     let p = ui.painter();
                     p.rect_filled(rect, card(), if dnd_active { TEAL().linear_multiply(0.18) } else { PANEL2().linear_multiply(0.5) });
                     p.rect_stroke(rect, card(), Stroke::new(1.0, if dnd_active { TEAL() } else { MID() }));
-                    p.text(rect.center(), Align2::CENTER_CENTER, "+ NEW TRACK (drop here)", FontId::proportional(12.0), if dnd_active { TEAL() } else { MID() });
+                    p.text(rect.center(), Align2::CENTER_CENTER, "+ НОВАЯ ДОРОЖКА (перетащи сюда)", FontId::proportional(12.0), if dnd_active { TEAL() } else { MID() });
                 } else {
                     session_card(ui, project, shared, arr, lane);
                 }

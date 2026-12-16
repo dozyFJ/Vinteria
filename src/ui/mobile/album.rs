@@ -17,6 +17,7 @@ pub(in crate::ui) mod notes;
 
 pub(super) const DRUM_OPEN: &str = "album_drum_open";
 const MIX_CHANNEL: &str = "album_mixer_selected_bus";
+const ALBUM_SESSION: &str = "album_view_session";
 
 /// What the message line shows, and the last values of the two message sources it watches.
 #[derive(Clone,Default)]
@@ -136,6 +137,11 @@ impl VinteriaApp {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new(DRUM_OPEN), true));
             self.m_sec = SEC_PLAYLIST;
         }
+        // Ableton's Tab: Playlist <-> Session
+        if !ctx.wants_keyboard_input() && !roll_ui::roll_has_focus(ctx) && ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Tab)) {
+            let on=ctx.data(|d|d.get_temp::<bool>(egui::Id::new(ALBUM_SESSION))).unwrap_or(false);
+            ctx.data_mut(|d|d.insert_temp(egui::Id::new(ALBUM_SESSION),!on));
+        }
         mobile_background(ctx);
         self.album_record_end();
         self.album_dock(ctx);
@@ -155,7 +161,11 @@ impl VinteriaApp {
             mobile_visuals(ui);
             let section = self.m_sec;
             self.m_sec = SEC_PLAYLIST;
-            self.album_playlist_alive(ui);
+            if ctx.data(|d|d.get_temp::<bool>(egui::Id::new(ALBUM_SESSION))).unwrap_or(false) {
+                crate::ui::session_ui::show(ui,&mut self.project,&self.shared,&mut self.lib,&mut self.arr);
+            } else {
+                self.album_playlist_alive(ui);
+            }
             self.m_sec = section;
         });
         self.album_one_left_panel(ctx);
@@ -423,6 +433,31 @@ impl VinteriaApp {
         if header_tool(right,Icon::Steps,"Барабаны","Драм-рак",drum,wide) {
             ctx.data_mut(|d|d.insert_temp(egui::Id::new(DRUM_OPEN),!drum));
         }
+        right.add_space(8.0);
+        self.album_view_switch(right,ctx);
+    }
+
+    /// The slider of the two views: the Playlist (the song in time) and the Session (clips to launch, as in Ableton).
+    fn album_view_switch(&mut self,ui:&mut Ui,ctx:&egui::Context) {
+        let id=egui::Id::new(ALBUM_SESSION);
+        let session=ctx.data(|d|d.get_temp::<bool>(id)).unwrap_or(false);
+        let (w,h)=(78.0,ui.spacing().interact_size.y);
+        let (rect,_)=ui.allocate_exact_size(vec2(w*2.0+6.0,h),Sense::hover());
+        let p=ui.painter();
+        p.rect_filled(rect,rr(10.0),theme::INSET().gamma_multiply(0.8));
+        p.rect_stroke(rect,rr(10.0),Stroke::new(1.0,surface_edge()));
+        let x=ctx.animate_value_with_time(id.with("thumb"),if session {1.0} else {0.0},0.14);
+        let cell=|i:usize|Rect::from_min_size(rect.min+vec2(3.0+w*i as f32,3.0),vec2(w,h-6.0));
+        let thumb=Rect::from_min_size(rect.min+vec2(3.0+w*x,3.0),vec2(w,h-6.0));
+        p.rect_filled(thumb,rr(8.0),p_accent());
+        let mut pick=None;
+        for (i,(label,tip)) in [("Плейлист","Песня по времени · Tab"),("Сессия","Клипы для запуска, как в Ableton · Tab")].into_iter().enumerate() {
+            let hit=ui.interact(cell(i),id.with(i),Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+            let on=(i==1)==session;
+            ui.painter().text(cell(i).center(),Align2::CENTER_CENTER,label,FontId::proportional(fs(13.0)),if on {on_accent()} else {ink()});
+            if hit.clicked() {pick=Some(i==1);}
+        }
+        if let Some(v)=pick {ctx.data_mut(|d|d.insert_temp(id,v));}
     }
 
     /// Arrangement list, its options and "+". Returns what to do with the arrangements: 0 open, 1 new, 2 duplicate.
