@@ -1,4 +1,4 @@
-//! Project Manager: the project data model, default project, save/load (Winteria .wd JSON), WAV sample loading.
+//! Project Manager: the project data model, default project, save/load (Winteria .w3d JSON; older .wd, .vpd and .synthesia still open), WAV sample loading.
 use crate::arrangement::{Arrangement, Clip};
 use crate::instruments::{AnalogParams, Bass808Params, SynthParams, WavetableParams};
 use crate::mixer::{default_channels, Channel, NUM_INSERTS, NUM_STRIPS};
@@ -1430,7 +1430,7 @@ mod tests {
 
     #[test]
     fn wav_import_rejects_non_finite_audio_and_limits_decoding() {
-        let path = std::env::temp_dir().join(format!("vinteria_wav_import_{}.wav", std::process::id()));
+        let path = std::env::temp_dir().join(format!("winteria_wav_import_{}.wav", std::process::id()));
         let spec = hound::WavSpec { channels: 2, sample_rate: 10, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
         let mut writer = hound::WavWriter::create(&path, spec).unwrap();
         for value in [0.0, 0.0, f32::NAN, 0.0] {
@@ -1456,7 +1456,7 @@ mod tests {
 
     #[test]
     fn missing_samples_survive_save_and_recover_when_restored() {
-        let dir = std::env::temp_dir().join(format!("vinteria_media_recovery_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("winteria_media_recovery_{}", std::process::id()));
         let media = dir.join("media");
         std::fs::create_dir_all(&media).unwrap();
         let path = dir.join("recovery.synthesia");
@@ -1778,4 +1778,15 @@ mod main_arrangement_tests {
         p.delete_scene();
         assert!(p.main_scene().is_some(), "the main arrangement is not deleted as a pattern");
     }
+}
+
+/// Extension of new project files. Older ones (`wd`, `vpd`, `synthesia`) still open; saving writes `w3d`.
+pub const PROJECT_EXT: &str = "w3d";
+
+/// Every extension a project file can have, newest first (for open dialogs and project lists).
+pub const PROJECT_EXTS: [&str; 4] = ["w3d", "wd", "vpd", "synthesia"];
+
+/// A project file by its extension (any version).
+pub fn is_project_file(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| PROJECT_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }

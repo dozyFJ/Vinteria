@@ -118,7 +118,7 @@ fn side_panel_frame(right:bool)->Frame {
 /// Height left for the body of a side panel under its header.
 fn side_panel_body(ui:&Ui)->f32 { (ui.ctx().screen_rect().bottom()-12.0-ui.cursor().top()).max(80.0) }
 
-impl VinteriaApp {
+impl WinteriaApp {
     pub(super) fn album_workspace(&mut self, ctx: &egui::Context) {
         esc_begin(ctx);
         // a card of the start screen may still be playing

@@ -142,7 +142,7 @@ fn pixel_burst(p: &egui::Painter, area: Rect, colors: &[Color32], pulse: Pulse, 
     }
 }
 
-impl VinteriaApp {
+impl WinteriaApp {
     /// None while the switch is off or nothing plays.
     pub(in crate::ui::mobile) fn playlist_pulse(&mut self, ctx: &egui::Context, playing: bool) -> Option<Pulse> {
         let visual = Visual::load(ctx);

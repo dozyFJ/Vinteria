@@ -51,7 +51,7 @@ impl Widgets {
 #[derive(Clone, Copy)]
 struct WidgetDrag(Kind);
 
-impl VinteriaApp {
+impl WinteriaApp {
     pub(super) fn album_piano_widget_button(&mut self, ui: &mut Ui) {
         let mut state = Widgets::load(ui.ctx());
         let before = state.clone();

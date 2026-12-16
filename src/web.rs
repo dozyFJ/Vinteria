@@ -11,7 +11,7 @@ pub async fn start_winteria(canvas: web_sys::HtmlCanvasElement) -> Result<(), Js
     eframe::WebRunner::new()
         .start(canvas, eframe::WebOptions::default(), Box::new(|cc| {
             CONTEXT.with_borrow_mut(|context| *context = Some(cc.egui_ctx.clone()));
-            Ok(Box::new(crate::ui::VinteriaApp::new(cc)))
+            Ok(Box::new(crate::ui::WinteriaApp::new(cc)))
         }))
         .await
 }

@@ -40,7 +40,7 @@ pub const ALL: [FxKind; 22] = [
     FxKind::ViHalla, FxKind::ViGross,
 ];
 
-/// The 20 Essentials (everything except the Vinteria signature plugins).
+/// The 20 Essentials (everything except the Winteria signature plugins).
 pub fn essentials() -> impl Iterator<Item = FxKind> {
     ALL.into_iter().filter(|k| !k.is_signature())
 }

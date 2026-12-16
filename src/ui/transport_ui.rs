@@ -1,6 +1,6 @@
 //! Header (Top Bar), Modern Solid: transport, BPM, position, PAT / SONG, Loop, Metronome, Stars and MIDI in the centre;
 //! master level, CPU / RAM, Settings, Dark / Light and the window buttons on the right.
-use super::{theme::*, widgets::db, Tab, VinteriaApp};
+use super::{theme::*, widgets::db, Tab, WinteriaApp};
 use crate::{audio_engine::Cmd, mixer::NUM_STRIPS, sequencer::{PPQ, TICKS_PER_BAR}};
 use egui::{pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui};
 use std::sync::atomic::Ordering;
@@ -138,7 +138,7 @@ fn favorites() -> Vec<String> {
 }
 
 /// Everything right of the menus, in one row.
-pub(super) fn show(app: &mut VinteriaApp, ui: &mut Ui) {
+pub(super) fn show(app: &mut WinteriaApp, ui: &mut Ui) {
     let playing = app.playing();
     if let Some(t) = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::new("transport_click_t"))) {
         if ui.input(|i| i.time) - t < 0.5 {
@@ -302,7 +302,7 @@ pub(super) fn show(app: &mut VinteriaApp, ui: &mut Ui) {
 }
 
 /// Loop, Metronome, Star and MIDI input: one menu button.
-pub(super) fn show_toggles(app: &mut VinteriaApp, ui: &mut Ui) {
+pub(super) fn show_toggles(app: &mut WinteriaApp, ui: &mut Ui) {
     ui.scope(|ui| {
         ui.spacing_mut().button_padding = vec2(16.0, 8.0);
         let w = &mut ui.visuals_mut().widgets;
@@ -345,7 +345,7 @@ pub(super) fn show_toggles(app: &mut VinteriaApp, ui: &mut Ui) {
 }
 
 /// Fixed right-hand group; laid out independently of transport wrapping.
-pub(super) fn show_status(app: &mut VinteriaApp, ui: &mut Ui) {
+pub(super) fn show_status(app: &mut WinteriaApp, ui: &mut Ui) {
     let acc = TEAL();
     ui.spacing_mut().item_spacing.x = 6.0;
     // ---- right: master level, CPU / RAM, settings, theme, window
@@ -404,7 +404,7 @@ pub(super) fn show_status(app: &mut VinteriaApp, ui: &mut Ui) {
 }
 
 /// Settings (audio, UI scale, accent, auto theme) and the dark / light switch: the top of the right-hand column.
-pub(super) fn side_settings(app: &mut VinteriaApp, ui: &mut Ui) {
+pub(super) fn side_settings(app: &mut WinteriaApp, ui: &mut Ui) {
     let acc = TEAL();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;

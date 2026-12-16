@@ -14,7 +14,7 @@ fn row_card(p: &egui::Painter, row: Rect, color: Color32, current: bool, hovered
     body
 }
 
-impl VinteriaApp {
+impl WinteriaApp {
     pub(super) fn album_patterns_panel(&mut self, ctx: &egui::Context) {
         let folded_id = egui::Id::new("album_patterns_folded");
         let rename_id = egui::Id::new("album_patterns_rename");

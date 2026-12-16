@@ -1,8 +1,8 @@
-# Vinteria Daw
+# Winteria Daw
 
 DAW written from scratch in Rust: own audio engine, synths, step sequencer, piano roll, arrangement, mixer, project files, WAV export.
 
-The Rust crate is `vinteria_daw`; the desktop executable is `VinteriaDaw.exe`.
+The Rust crate is `winteria_daw`; the desktop executable is `WinteriaDaw.exe`.
 Existing `.synthesia` projects remain compatible.
 
 ## Project layout
@@ -78,8 +78,8 @@ Widget choices and order are saved locally in `piano_widgets.json`.
 is remembered in `desktop_layout.txt`; a fresh install defaults to portrait.
 Keyboard/MIDI input, saving, WAV export and desktop audio remain available in
 both views. The portrait Playlist stays vertical on a wide monitor too.
-For a one-off launch, `VINTERIA_LAYOUT=portrait` or `VINTERIA_LAYOUT=landscape`
-overrides the saved selection; `VINTERIA_LAYOUT=classic` opens the legacy view.
+For a one-off launch, `WINTERIA_LAYOUT=portrait` or `WINTERIA_LAYOUT=landscape`
+overrides the saved selection; `WINTERIA_LAYOUT=classic` opens the legacy view.
 
 In the PC landscape studio, toolbar shortcuts use **Ctrl+Alt**: **P** project,
 **V** views, **O** Playlist options, **B** browser, **L** Auto Play, **S** selection

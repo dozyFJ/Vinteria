@@ -14,7 +14,7 @@ const SIDE_W: f32 = 104.0;
 const PLOT_H: f32 = 150.0;
 const MIN_STEP_W: f32 = 15.0;
 
-impl VinteriaApp {
+impl WinteriaApp {
     /// The left sidebar while the Drum Rack is open; false when it is closed and the Browser belongs there.
     pub(in crate::ui::mobile) fn album_drum_sidebar(&mut self, ctx: &egui::Context) -> bool {
         let id = egui::Id::new(DRUM_OPEN);

@@ -10,7 +10,7 @@ pub(super) enum Card { Master, Lane(usize) }
 
 pub(super) enum SlotAction { Add(FxKind), Remove(usize, usize), Toggle(usize, usize), Edit(usize, usize) }
 
-impl VinteriaApp {
+impl WinteriaApp {
     /// The instrument channel a track sounds on when it has no insert of its own.
     fn track_channel(&self, lane: usize) -> Option<usize> {
         let track = &self.project.arrangement.tracks[lane];

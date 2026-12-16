@@ -1,5 +1,5 @@
 //! Account panel: a left panel of its own (apart from the Browser) with the Google profile and the local storage of projects.
-use super::{theme::*, VinteriaApp};
+use super::{theme::*, WinteriaApp};
 #[cfg(any(target_os = "android", target_arch = "wasm32"))]
 use crate::rfd;
 use crate::google_auth as g;
@@ -14,7 +14,7 @@ fn card_frame() -> egui::Frame {
     egui::Frame::none().fill(PANEL2()).rounding(card()).stroke(Stroke::new(border_w(), border())).inner_margin(12.0)
 }
 
-impl VinteriaApp {
+impl WinteriaApp {
     /// The panel itself; returns true when the user closed it.
     pub(super) fn account_panel(&mut self, ctx: &egui::Context) -> bool {
         let mut close = false;

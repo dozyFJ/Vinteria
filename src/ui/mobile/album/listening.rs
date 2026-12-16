@@ -2,7 +2,7 @@
 use super::*;
 use crate::audio_engine::monitor::{self, BAND_DB, BASS_DB, FREQUENCIES, PRESETS};
 
-impl VinteriaApp {
+impl WinteriaApp {
     pub(super) fn album_listening(&mut self, ui: &mut Ui, wide: f32) {
         let before = self.listening.clone();
         let set = &mut self.listening;

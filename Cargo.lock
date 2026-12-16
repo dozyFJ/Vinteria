@@ -2845,29 +2845,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "vinteria_daw"
-version = "1.0.0-beta.1"
-dependencies = [
- "android-activity",
- "arc-swap",
- "cpal",
- "crossbeam-channel",
- "eframe",
- "egui",
- "hound",
- "jni 0.21.1",
- "libloading",
- "midir",
- "rfd",
- "serde",
- "serde_json",
- "vst3",
- "web-time",
- "windows 0.54.0",
- "winit",
-]
-
-[[package]]
 name = "vst3"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3435,6 +3412,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winteria_daw"
+version = "1.0.0-beta.1"
+dependencies = [
+ "android-activity",
+ "arc-swap",
+ "cpal",
+ "crossbeam-channel",
+ "eframe",
+ "egui",
+ "hound",
+ "jni 0.21.1",
+ "libloading",
+ "midir",
+ "rfd",
+ "serde",
+ "serde_json",
+ "vst3",
+ "web-time",
+ "windows 0.54.0",
+ "winit",
 ]
 
 [[package]]

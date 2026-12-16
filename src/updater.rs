@@ -1,6 +1,6 @@
 //! Self-update from a public GitHub repo (like the AOS launcher): `update_url.txt` next to the exe holds the raw base URL
-//! (https://raw.githubusercontent.com/USER/REPO/main/), which serves `latest.json` ({"build": <unix secs>}) and `VinteriaDaw.exe`.
-//! A newer build is downloaded over `VinteriaDaw.exe`; the running copy notices the new file and restarts itself (see `check_update`).
+//! (https://raw.githubusercontent.com/USER/REPO/main/), which serves `latest.json` ({"build": <unix secs>}) and `WinteriaDaw.exe` (`VinteriaDaw.exe` before the rename).
+//! A newer build is downloaded over the running program's own exe; the running copy notices the new file and restarts itself (see `check_update`).
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -112,7 +112,9 @@ impl Updater {
         Self::set(&st, UpState::Downloading);
         std::thread::spawn(move || {
             let tmp = orig.with_extension("download");
-            let ok = curl().args(["-fsSL", "--max-time", "300", "-o"]).arg(&tmp).arg(format!("{url}/VinteriaDaw.exe")).status().map_or(false, |s| s.success());
+            // the exe is WinteriaDaw.exe since the rename; a feed that still has only the old name works too
+            let get = |file: &str| curl().args(["-fsSL", "--max-time", "300", "-o"]).arg(&tmp).arg(format!("{url}/{file}")).status().map_or(false, |s| s.success());
+            let ok = get("WinteriaDaw.exe") || get("VinteriaDaw.exe");
             let big = std::fs::metadata(&tmp).map_or(false, |m| m.len() > 1_000_000);
             if !(ok && big) {
                 let _ = std::fs::remove_file(&tmp);
