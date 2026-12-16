@@ -163,8 +163,7 @@ impl VinteriaApp {
             self.m_sec = SEC_PLAYLIST;
             if ctx.data(|d|d.get_temp::<bool>(egui::Id::new(ALBUM_SESSION))).unwrap_or(false) {
                 // as in FL: the tracks on the left and the scenes across on top, the mixer of the session along the bottom
-                egui::TopBottomPanel::bottom("album_session_mixer").exact_height(360.0).resizable(false)
-                    .show_separator_line(false).frame(Frame::none()).show_inside(ui,|ui| self.album_session_mixer(ui));
+                // the node mixer is not needed here: the session takes the whole page
                 crate::ui::session_ui::show(ui,&mut self.project,&self.shared,&mut self.lib,&mut self.arr);
             } else {
                 self.album_playlist_alive(ui);

@@ -539,6 +539,16 @@ impl RollState {
         }
     }
 
+    /// Make the working notes longer or shorter by `dt` ticks (a beat is 96); a note never leaves the pattern or goes under a tick.
+    fn lengthen(&mut self, pat: &mut Pattern, dt: i64) {
+        let total = pat.len_ticks() as i64;
+        for i in self.work_sel(pat) {
+            let n = &mut pat.notes[i];
+            let room = (total - n.start as i64).max(1);
+            n.len = (n.len as i64 + dt).clamp(1, room) as u32;
+        }
+    }
+
     /// Put a chord at the cursor (advancing it by `len`) and select the new notes.
     fn insert_chord(&mut self, pat: &mut Pattern, pitches: &[u8], len: u32) {
         let total = pat.len_ticks();
@@ -738,6 +748,14 @@ fn notes_items(ui: &mut Ui, project: &mut Project, st: &mut RollState, cur: usiz
     }
     if ui.button(ru("Transpose -1 semitone")).clicked() {
         st.nudge(cur_pat, 0, -1);
+        ui.close_menu();
+    }
+    if ui.button("Длиннее на бит  Shift+Вправо").clicked() {
+        st.lengthen(cur_pat, 96);
+        ui.close_menu();
+    }
+    if ui.button("Короче на бит  Shift+Влево").clicked() {
+        st.lengthen(cur_pat, -96);
         ui.close_menu();
     }
     if ui.button(ru("Move later by one step")).clicked() {
@@ -1059,6 +1077,13 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
                 if ui.button(ru("Select all")).on_hover_text("Ctrl+A").clicked() {
                     st.select_all(pat);
                 }
+                // like in FL: the selected notes get a beat longer or shorter (Shift+Left / Shift+Right: one grid step)
+                if ui.add_enabled(n_sel > 0, egui::Button::new("− Бит")).on_hover_text("Укоротить выбранные ноты на бит (Shift+Влево)").clicked() {
+                    st.lengthen(pat, -96);
+                }
+                if ui.add_enabled(n_sel > 0, egui::Button::new("+ Бит")).on_hover_text("Растянуть выбранные ноты на бит (Shift+Вправо)").clicked() {
+                    st.lengthen(pat, 96);
+                }
                 if ui.add_enabled(n_sel > 0, egui::Button::new(ru("Duplicate"))).on_hover_text(ru("Ctrl+D - or Ctrl/Alt+drag a note")).clicked() {
                     st.duplicate(pat);
                 }
@@ -1282,6 +1307,10 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
                 st.preview.push((st.track, p));
             }
         }
+        let stretch = ui.input_mut(|i| {
+            i64::from(i.consume_key(Modifiers::SHIFT, Key::ArrowRight)) - i64::from(i.consume_key(Modifiers::SHIFT, Key::ArrowLeft))
+        });
+        if stretch != 0 { st.lengthen(pat, stretch * snap); }
         let (l, r, u, d, su, sd) = ui.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::ArrowLeft),
