@@ -1101,7 +1101,7 @@ impl VinteriaApp {
                 }
                 if ui.add_sized(vec2(wide,36.0),egui::Button::new("Звук и MIDI…")).clicked() {open_audio=true;}
                 ui.separator();
-                panel_title(ui,"Плагины VST3");
+                panel_title(ui,"Плагины VST");
                 {
                     let mut dirs=crate::vst3::extra_dirs();
                     let mut remove=None;
@@ -1120,7 +1120,16 @@ impl VinteriaApp {
                         }
                     }
                     if changed {crate::vst3::set_extra_dirs(&dirs);}
-                    ui.label(RichText::new(format!("Найдено VST3: {}. Ищу .vst3 в Common Files\\VST3 и в этих папках",crate::vst3::cached().len())).size(11.0));
+                    let vst2=crate::vst2::cached();
+                    ui.label(RichText::new(format!("Найдено VST3: {}, VST2: {}. VST3 ищу в Common Files\\VST3, VST2 в Program Files\\Vstplugins, Steinberg, Common Files\\VST2 и по пути из реестра, плюс в этих папках",crate::vst3::cached().len(),vst2.len())).size(11.0));
+                    for (_,name) in crate::vst3::cached().iter() {
+                        ui.add(egui::Label::new(RichText::new(format!("VST3 · {name}")).size(11.0)).truncate());
+                    }
+                    for found in vst2 {
+                        let bits=if found.x64 {""} else {" · 32-бит"};
+                        ui.add(egui::Label::new(RichText::new(format!("VST2 · {}{bits}",found.name)).size(11.0)).truncate()).on_hover_text(found.path.to_string_lossy());
+                    }
+                    if ui.small_button("Искать заново").clicked() {crate::vst3::rescan(); crate::vst2::rescan();}
                 }
                 ui.separator();
                 panel_title(ui,"Помощь");
