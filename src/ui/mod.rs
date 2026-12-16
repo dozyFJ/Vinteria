@@ -1413,6 +1413,23 @@ impl VinteriaApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        // FL: holding Alt while dragging a clip bypasses the snap; the grid comes back when the button or Alt is let go
+        {
+            let saved_id = egui::Id::new("alt_snap_saved");
+            let saved = ctx.data(|d| d.get_temp::<u32>(saved_id));
+            let (alt, down) = ctx.input(|i| (i.modifiers.alt && !i.modifiers.command, i.pointer.any_down()));
+            match saved {
+                None if alt && down && self.arr.snap > 1 => {
+                    ctx.data_mut(|d| d.insert_temp(saved_id, self.arr.snap as u32));
+                    self.arr.snap = 1;
+                }
+                Some(old) if !(alt && down) => {
+                    self.arr.snap = old as _;
+                    ctx.data_mut(|d| d.remove::<u32>(saved_id));
+                }
+                _ => {}
+            }
+        }
         while let Ok(ev) = self.midi.rx.try_recv() {
             if ev.on {
                 self.live_note_on(ev.pitch, ev.vel, false);
@@ -1541,6 +1558,31 @@ impl VinteriaApp {
                     }
                 }
                 continue;
+            }
+            // Shift + letter: the single-key shortcuts of FL Studio and Ableton (with Shift, because the letters play the piano)
+            if pressed && modifiers.shift && !modifiers.command && !modifiers.alt && arr_keys && !ctx.wants_keyboard_input() {
+                let select_id = egui::Id::new("m_playlist_select");
+                let mut handled = true;
+                match key {
+                    // FL: P pencil, C slice, Y (playback tool) here the hand, S select
+                    Key::P => { self.arr.tool = 0; ctx.data_mut(|d| d.insert_temp(select_id, false)); self.arr.auto_edit = false; }
+                    Key::C => { self.arr.tool = 1; ctx.data_mut(|d| d.insert_temp(select_id, false)); self.arr.auto_edit = false; }
+                    Key::Y => { self.arr.tool = 2; ctx.data_mut(|d| d.insert_temp(select_id, false)); self.arr.auto_edit = false; }
+                    Key::S => { self.arr.tool = 0; ctx.data_mut(|d| d.insert_temp(select_id, true)); self.arr.auto_edit = false; }
+                    // FL: D delete, T mute
+                    Key::D => arrangement_ui::delete_selection(&mut self.project, &mut self.arr),
+                    Key::T => {
+                        let ids = self.arr.selection();
+                        let all_muted = ids.iter().all(|&i| self.project.arrangement.clips.get(i).map_or(true, |c| c.mute));
+                        for i in ids {
+                            if let Some(c) = self.project.arrangement.clips.get_mut(i) { c.mute = !all_muted; }
+                        }
+                    }
+                    // Ableton: O metronome
+                    Key::O => self.project.metronome = !self.project.metronome,
+                    _ => handled = false,
+                }
+                if handled { continue; }
             }
             if pressed && key == Key::Space {
                 if self.is_mobile() { self.m_toggle_play(ctx); } else { self.toggle_play(); }
