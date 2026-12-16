@@ -112,6 +112,9 @@ impl Shared {
 mod io {
     use super::*;
 
+    /// Names of ASIO drivers in the device list start with this.
+    pub const ASIO_PREFIX: &str = "ASIO: ";
+
     pub struct AudioIo {
         pub shared: Arc<Shared>,
         stream: Option<cpal::Stream>,
@@ -193,6 +196,11 @@ mod io {
         pub fn refresh_devices(&mut self) {
             let host = cpal::default_host();
             self.devices = Self::outputs(&host).iter().filter_map(|d| d.name().ok()).collect();
+            // ASIO drivers come after the Windows devices, marked by their prefix. The names come from the registry:
+            // cpal's device list starts every driver to ask it about formats, which is slow and can hang a driver
+            // whose card is unplugged; a driver is started only when it is opened.
+            #[cfg(all(windows, feature = "asio"))]
+            self.devices.extend(asio_sys::Asio::new().driver_names().into_iter().map(|n| format!("{ASIO_PREFIX}{n}")));
             #[cfg(target_os = "android")]
             if let Some(name) = host.default_output_device().and_then(|device| device.name().ok()) {
                 if !self.devices.contains(&name) {
@@ -276,6 +284,11 @@ mod io {
         }
 
         fn find_device(name: &str) -> Option<cpal::Device> {
+            #[cfg(all(windows, feature = "asio"))]
+            if let Some(driver) = name.strip_prefix(ASIO_PREFIX) {
+                let asio = cpal::host_from_id(cpal::HostId::Asio).ok()?;
+                return asio.output_devices().ok()?.find(|d| d.name().is_ok_and(|n| n == driver));
+            }
             let host = cpal::default_host();
             #[cfg(target_os = "android")]
             if let Some(device) = host.default_output_device().filter(|device| device.name().is_ok_and(|default| default == name)) {
@@ -300,8 +313,9 @@ mod io {
         }
 
         /// The formats to choose from. Windows mixes every program in one format and refuses the others, so that one is enough.
-        fn formats(device: &cpal::Device) -> Result<Vec<cpal::SupportedStreamConfigRange>, String> {
-            if cfg!(windows) {
+        fn formats(device: &cpal::Device, asio: bool) -> Result<Vec<cpal::SupportedStreamConfigRange>, String> {
+            // an ASIO driver offers its own formats (often 32-bit integer): ask for all of them
+            if cfg!(windows) && !asio {
                 if let Ok(d) = device.default_output_config() {
                     if d.channels() >= 2 && matches!(d.sample_format(), SampleFormat::F32 | SampleFormat::I16) {
                         return Ok(vec![cpal::SupportedStreamConfigRange::new(d.channels(), d.sample_rate(), d.sample_rate(), *d.buffer_size(), d.sample_format())]);
@@ -333,7 +347,7 @@ mod io {
                 return;
             };
             self.device_name = name.to_string();
-            let ranges = match Self::formats(&device) {
+            let ranges = match Self::formats(&device, name.starts_with(ASIO_PREFIX)) {
                 Ok(r) => r,
                 Err(e) => {
                     self.error = Some(format!("Cannot query device: {e}"));
@@ -363,7 +377,8 @@ mod io {
                 .filter(|c| c.channels() >= 2 && c.min_sample_rate().0 <= rate && rate <= c.max_sample_rate().0)
                 .min_by_key(|c| match c.sample_format() {
                     SampleFormat::F32 => 0,
-                    SampleFormat::I16 => 1,
+                    SampleFormat::I32 => 1,
+                    SampleFormat::I16 => 2,
                     _ => 5,
                 });
             let Some(pick) = pick else {
@@ -405,7 +420,8 @@ mod io {
             let sr = sc.sample_rate.0 as f32;
             let err_flag = Arc::clone(&self.err_flag);
             let err_fn = move |_e: cpal::StreamError| err_flag.store(true, Ordering::Relaxed);
-            let mut core = CallbackCore::new(shared, sr);
+            // an ASIO driver's own thread hung VST plugins on their second block: there the mix is made on our thread
+            let mut core = Renderer::new(CallbackCore::new(shared, sr), self.device_name.starts_with(ASIO_PREFIX), sr);
             match fmt {
                 SampleFormat::F32 => device
                     .build_output_stream(sc, move |d: &mut [f32], _| core.fill(d, channels, |x| x), err_fn, None)
@@ -414,6 +430,15 @@ mod io {
                     .build_output_stream(
                         sc,
                         move |d: &mut [i16], _| core.fill(d, channels, |x| (x.clamp(-1.0, 1.0) * 32767.0) as i16),
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| e.to_string()),
+                // ASIO cards usually run in 32-bit integers
+                SampleFormat::I32 => device
+                    .build_output_stream(
+                        sc,
+                        move |d: &mut [i32], _| core.fill(d, channels, |x| (f64::from(x.clamp(-1.0, 1.0)) * 2_147_483_647.0) as i32),
                         err_fn,
                         None,
                     )
@@ -433,6 +458,190 @@ mod io {
         scope_counter: usize,
         wave_pos: usize,
         prio_set: bool,
+    }
+
+    /// Who renders a callback's buffer: the driver's thread itself (WASAPI), or our own render thread that the driver's
+    /// thread hands each buffer to and waits for (ASIO). FL Studio ASIO calls back from a thread where a VST plugin's
+    /// process() never returned from its second block: the driver replayed one buffer (a buzz like a drill) and the
+    /// watchdog kept reopening the device. On our thread the same plugins play; the handoff adds no latency.
+    enum Renderer {
+        Direct(CallbackCore),
+        Thread(Handoff),
+    }
+    impl Renderer {
+        fn new(core: CallbackCore, threaded: bool, sr: f32) -> Self {
+            if threaded {
+                Renderer::Thread(Handoff::new(core, sr))
+            } else {
+                Renderer::Direct(core)
+            }
+        }
+        fn fill<T: Copy>(&mut self, out: &mut [T], channels: usize, conv: impl Fn(f32) -> T) {
+            match self {
+                Renderer::Direct(core) => core.fill(out, channels, conv),
+                Renderer::Thread(h) => h.fill(out, channels, conv),
+            }
+        }
+    }
+
+    /// Room in the handoff buffer: stereo frames of the biggest driver buffer we render (larger ones get silence).
+    const HANDOFF_FRAMES: usize = 16384;
+
+    struct HandoffShared {
+        /// frames asked for (0 = nothing to do)
+        want: AtomicUsize,
+        done: AtomicBool,
+        stop: AtomicBool,
+        /// stereo f32, written by the render thread until `done`, read by the driver's thread after it
+        buf: std::cell::UnsafeCell<Vec<f32>>,
+    }
+    // the buffer is used by one side at a time, handed over through `done` (release / acquire)
+    unsafe impl Sync for HandoffShared {}
+
+    struct Handoff {
+        shared: Arc<HandoffShared>,
+        thread: std::thread::Thread,
+        /// a request is still being rendered (it ran late): the next callback waits for it first
+        in_flight: bool,
+        sr: f32,
+    }
+    impl Handoff {
+        fn new(mut core: CallbackCore, sr: f32) -> Self {
+            let shared = Arc::new(HandoffShared {
+                want: AtomicUsize::new(0),
+                done: AtomicBool::new(false),
+                stop: AtomicBool::new(false),
+                buf: std::cell::UnsafeCell::new(vec![0.0; HANDOFF_FRAMES * 2]),
+            });
+            let s = Arc::clone(&shared);
+            let handle = std::thread::Builder::new()
+                .name("winteria-render".into())
+                .spawn(move || {
+                    raise_audio_thread_priority();
+                    loop {
+                        std::thread::park();
+                        if s.stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let frames = s.want.swap(0, Ordering::Acquire);
+                        if frames == 0 {
+                            continue;
+                        }
+                        let buf = unsafe { &mut *s.buf.get() };
+                        core.fill(&mut buf[..frames * 2], 2, |x| x);
+                        s.done.store(true, Ordering::Release);
+                    }
+                })
+                .expect("render thread");
+            Handoff { shared, thread: handle.thread().clone(), in_flight: false, sr }
+        }
+
+        /// Wait for the render thread, at most `limit`: spin a little (the answer usually comes within the block), then yield.
+        fn wait(&self, limit: std::time::Duration) -> bool {
+            let start = std::time::Instant::now();
+            let mut spins = 0u32;
+            while !self.shared.done.load(Ordering::Acquire) {
+                if start.elapsed() > limit {
+                    return false;
+                }
+                spins += 1;
+                if spins < 2000 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            true
+        }
+
+        fn fill<T: Copy>(&mut self, out: &mut [T], channels: usize, conv: impl Fn(f32) -> T) {
+            let channels = channels.max(1);
+            let frames = out.len() / channels;
+            let zero = conv(0.0);
+            // four buffers' time: a slow block still arrives, a stuck one gives silence instead of a hung driver
+            let limit = std::time::Duration::from_secs_f32((frames as f32 / self.sr.max(1.0) * 4.0).max(0.02));
+            if self.in_flight {
+                if !self.wait(limit) {
+                    out.fill(zero);
+                    return;
+                }
+                self.in_flight = false;
+            }
+            if frames == 0 || frames > HANDOFF_FRAMES {
+                out.fill(zero);
+                return;
+            }
+            self.shared.done.store(false, Ordering::Relaxed);
+            self.shared.want.store(frames, Ordering::Release);
+            self.thread.unpark();
+            if !self.wait(limit) {
+                self.in_flight = true;
+                out.fill(zero);
+                return;
+            }
+            let buf = unsafe { &*self.shared.buf.get() };
+            for i in 0..frames {
+                let (l, r) = (buf[i * 2], buf[i * 2 + 1]);
+                let o = &mut out[i * channels..(i + 1) * channels];
+                if channels == 1 {
+                    o[0] = conv((l + r) * 0.5);
+                } else {
+                    o[0] = conv(l);
+                    o[1] = conv(r);
+                    for x in o.iter_mut().skip(2) {
+                        *x = zero;
+                    }
+                }
+            }
+        }
+    }
+    impl Drop for Handoff {
+        fn drop(&mut self) {
+            // not joined: a plugin stuck in its block must not hang the program on the way out
+            self.shared.stop.store(true, Ordering::Release);
+            self.thread.unpark();
+        }
+    }
+
+    /// The floating-point mode (MXCSR) the driver's thread came with, for diagnostics (0 = not seen yet).
+    pub static DRIVER_MXCSR: AtomicU32 = AtomicU32::new(0);
+
+    /// Sets the standard real-time floating-point mode for one callback and restores the caller's on drop.
+    /// FL Studio ASIO calls back with floating-point exceptions unmasked: each overflow or denormal inside a plugin then
+    /// became a trap, and a 23 ms block took two seconds ("a drill" through the speakers). 0x1F80 masks every
+    /// exception; FTZ (0x8000) and DAZ (0x0040) keep decaying tails from slowing everything down.
+    struct FpGuard {
+        #[cfg(target_arch = "x86_64")]
+        saved: u32,
+    }
+    impl FpGuard {
+        #[inline]
+        fn new() -> Self {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut saved: u32 = 0;
+                unsafe {
+                    std::arch::asm!("stmxcsr [{}]", in(reg) &mut saved, options(nostack));
+                    let mode: u32 = 0x1F80 | 0x8000 | 0x0040;
+                    std::arch::asm!("ldmxcsr [{}]", in(reg) &mode, options(nostack, readonly));
+                }
+                if DRIVER_MXCSR.load(Ordering::Relaxed) == 0 {
+                    DRIVER_MXCSR.store(saved | 0x1_0000, Ordering::Relaxed);
+                }
+                FpGuard { saved }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            FpGuard {}
+        }
+    }
+    impl Drop for FpGuard {
+        #[inline]
+        fn drop(&mut self) {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                std::arch::asm!("ldmxcsr [{}]", in(reg) &self.saved, options(nostack, readonly));
+            }
+        }
     }
 
     /// The audio callback thread runs above normal priority, so a busy desktop or the UI thread cannot starve it.
@@ -466,6 +675,9 @@ mod io {
         }
 
         fn fill<T: Copy>(&mut self, out: &mut [T], channels: usize, conv: impl Fn(f32) -> T) {
+            // the floating-point mode is the driver's (an ASIO driver calls from its own thread): every exception
+            // masked and tiny numbers flushed to zero while we and the plugins render, the driver's mode back after
+            let _fp = FpGuard::new();
             let started = web_time::Instant::now();
             if !self.prio_set {
                 self.prio_set = true;
@@ -549,4 +761,4 @@ mod io {
     }
 
 }
-pub use io::AudioIo;
+pub use io::{AudioIo, ASIO_PREFIX, DRIVER_MXCSR};

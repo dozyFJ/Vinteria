@@ -1541,6 +1541,7 @@ impl WinteriaApp {
                             let c = arrangement_ui::repeat_clips(&mut self.project, &ids, 2);
                             self.status = format!("{c} clip(s) repeated x2");
                         }
+                        Key::J if arr_keys => self.album_clips_merge(),
                         Key::Q if arr_keys => {
                             let ids = self.arr.selection();
                             let c = arrangement_ui::quantize_clips(&mut self.project, &ids, self.arr.snap);
@@ -1646,7 +1647,9 @@ impl WinteriaApp {
                 self.return_to_start(ctx, false);
                 continue;
             }
-            if pressed && matches!(key, Key::Delete | Key::Backspace) && arr_keys {
+            // in the Live Grid Backspace stops the clips: it must not delete Playlist clips hidden behind it
+            let grid = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("album_view_session"))).unwrap_or(false);
+            if pressed && matches!(key, Key::Delete | Key::Backspace) && arr_keys && !grid {
                 arrangement_ui::delete_selection(&mut self.project, &mut self.arr);
             }
             if pressed && key == Key::Minus {
@@ -1948,7 +1951,7 @@ impl WinteriaApp {
             ui.menu_button("View", |ui| {
                 ui.checkbox(&mut self.browser_open, "Browser  F8");
                 ui.separator();
-                for (label, tab) in [("Playlist  F5", Tab::Arrangement), ("Channel Rack  F6", Tab::Sequencer), ("Piano Roll  F7", Tab::PianoRoll), ("Mixer  F9", Tab::Mixer), ("Session", Tab::Session)] {
+                for (label, tab) in [("Playlist  F5", Tab::Arrangement), ("Channel Rack  F6", Tab::Sequencer), ("Piano Roll  F7", Tab::PianoRoll), ("Mixer  F9", Tab::Mixer), ("Live Grid", Tab::Session)] {
                     if ui.button(label).clicked() {
                         self.hub_open = false;
                         self.tab = tab;
@@ -2053,6 +2056,7 @@ impl WinteriaApp {
                 ("Playlist: Ctrl+K", "cut the selected clips at the playhead"),
                 ("Playlist: Alt+2/3/4/6/8", "cut the selected clips into equal parts"),
                 ("Playlist: Ctrl+R", "repeat the selected clips x2 (MIDI loops, audio is copied)"),
+                ("Playlist: Ctrl+J", "join the selected MIDI clips of a track into one clip"),
                 ("Playlist: Ctrl+Q", "quantize the starts of the selected clips to the grid"),
                 ("Playlist: arrows", "move the selected clips by the grid"),
                 ("Playlist: Shift+click / box", "select several clips; Ctrl/Alt+drag copies them"),
@@ -2504,9 +2508,9 @@ impl eframe::App for WinteriaApp {
         #[cfg(windows)]
         {
             let id = egui::Id::new("last_frame_started");
-            // with VST plugins running the audio thread needs the processor more than the screen does: ~30 frames a second
+            // with VST plugins running the audio thread needs the processor more than the screen does: ~60 frames a second
             let plugins = !crate::plugin_host::running().is_empty();
-            let gap = std::time::Duration::from_millis(if plugins { 33 } else { 8 });
+            let gap = std::time::Duration::from_millis(if plugins { 16 } else { 8 });
             if let Some(wait) = ctx.data(|d| d.get_temp::<web_time::Instant>(id)).and_then(|at| gap.checked_sub(at.elapsed())) {
                 std::thread::sleep(wait);
             }
@@ -2884,7 +2888,7 @@ impl eframe::App for WinteriaApp {
             ui.horizontal_wrapped(|ui| {
                 let x0 = ui.cursor().min.x;
                 let x1 = ui.cursor().min.x;
-                let title = match self.main { Tab::Session => "Session", Tab::Sequencer => "Channel Rack", Tab::PianoRoll => "Piano Roll", Tab::Mixer => "Mixer", Tab::Plugins => "Plugins", _ => "Playlist" };
+                let title = match self.main { Tab::Session => "Live Grid", Tab::Sequencer => "Channel Rack", Tab::PianoRoll => "Piano Roll", Tab::Mixer => "Mixer", Tab::Plugins => "Plugins", _ => "Playlist" };
                 if self.main == Tab::Arrangement {
                     // the Playlist title is a menu of arrangements: pick one, add a new empty one, copy or delete the current one
                     let cur = self.project.scenes.get(self.project.active_scene).map(|s| s.name.clone()).unwrap_or_default();

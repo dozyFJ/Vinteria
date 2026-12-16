@@ -135,6 +135,113 @@ fn stress_phase(project: &Arc<project::Project>, busy: usize, secs: f64, sr: f32
     )
 }
 
+/// `--asio-test <project> [device]`: the project on a real ASIO device (the first "ASIO: " one, or the one whose name
+/// contains `device`), driven like the UI thread drives it: keep_alive, plugin housekeeping and window messages every
+/// 16 ms; Play at 3 s, Pause at 7 s, Play again at 9 s, Stop at 14 s. A watchdog thread writes a line every 250 ms
+/// (audio blocks done, playing, position, the longest UI frame so far), so a hang shows even if the UI loop is stuck.
+/// Serum is left out of the copy that is played.
+#[cfg(windows)]
+fn asio_test(path: &std::path::Path, want: &str) -> String {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    // "demo": the built-in demo song, no plugins
+    let (mut p, _) = if path.as_os_str() == "demo" {
+        (project::Project::demo(), Vec::new())
+    } else {
+        match project::Project::load(path) {
+            Ok(v) => v,
+            Err(e) => return format!("не открылся проект: {e}"),
+        }
+    };
+    let serum = |r: &plugin_host::PluginRef| (r.path.to_lowercase() + &r.name.to_lowercase()).contains("serum");
+    let mut dropped = 0;
+    for t in p.arrangement.tracks.iter_mut() {
+        if t.plugin.as_ref().is_some_and(serum) {
+            t.plugin = None;
+            dropped += 1;
+        }
+    }
+    let before = p.master_plugins.len();
+    p.master_plugins.retain(|r| !serum(r));
+    dropped += before - p.master_plugins.len();
+    let shared = Shared::new(Arc::new(p.clone()));
+    let mut audio = AudioIo::new(Arc::clone(&shared));
+    let device = audio.devices.iter().find(|d| d.starts_with(audio_engine::device::ASIO_PREFIX) && (want.is_empty() || d.to_lowercase().contains(&want.to_lowercase()))).cloned();
+    let mut out = format!("проект {}: плагинов Serum убрано {dropped}\nустройства: {:?}\n", path.display(), audio.devices);
+    let Some(device) = device else {
+        out.push_str("нет такого ASIO-устройства\n");
+        return out;
+    };
+    let t0 = std::time::Instant::now();
+    audio.open_pinned(&device, 0, 1024);
+    out.push_str(&format!("открыто {device} за {:.0} мс: {} Гц, буфер {}, ошибка {:?}\n", t0.elapsed().as_secs_f64() * 1000.0, audio.sample_rate, audio.buffer_frames, audio.error));
+    let _ = std::fs::write("asio_test.txt", &out);
+    let log = Arc::new(std::sync::Mutex::new(out));
+    let mxcsr_log = Arc::clone(&log);
+    let stop = Arc::new(AtomicBool::new(false));
+    let worst_ui = Arc::new(AtomicU64::new(0));
+    let ui_alive = Arc::new(AtomicU64::new(0));
+    let start = std::time::Instant::now();
+    let watch = {
+        let (shared, stop, worst_ui, ui_alive, log) = (Arc::clone(&shared), Arc::clone(&stop), Arc::clone(&worst_ui), Arc::clone(&ui_alive), Arc::clone(&log));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let line = format!(
+                    "{:5.2} с: блоков {}, играет {}, позиция {}, загрузка звука {:.0}%, кадров интерфейса {}, худший кадр {} мс\n",
+                    start.elapsed().as_secs_f64(),
+                    shared.callbacks.load(Ordering::Relaxed),
+                    shared.playing.load(Ordering::Relaxed),
+                    shared.position.load(Ordering::Relaxed),
+                    f32::from_bits(shared.cpu.load(Ordering::Relaxed)),
+                    ui_alive.load(Ordering::Relaxed),
+                    worst_ui.load(Ordering::Relaxed)
+                );
+                if let Ok(mut l) = log.lock() {
+                    l.push_str(&line);
+                    let _ = std::fs::write("asio_test.txt", &*l);
+                }
+            }
+        })
+    };
+    let script: [(f64, fn() -> Cmd, &str); 4] = [(3.0, || Cmd::Play, "Play"), (7.0, || Cmd::Pause, "Pause"), (9.0, || Cmd::Play, "Play после паузы"), (14.0, || Cmd::Stop, "Stop")];
+    let mut next = 0;
+    while start.elapsed().as_secs_f64() < 15.0 {
+        let frame = std::time::Instant::now();
+        if next < script.len() && start.elapsed().as_secs_f64() >= script[next].0 {
+            if let Ok(mut l) = log.lock() {
+                l.push_str(&format!("{:5.2} с: >>> {}\n", start.elapsed().as_secs_f64(), script[next].2));
+            }
+            shared.send((script[next].1)());
+            next += 1;
+        }
+        audio.keep_alive();
+        // WINTERIA_NO_UI_TICK: after the plugins have started (2 s), the UI loop leaves them alone
+        if env_var("NO_UI_TICK").is_none() || start.elapsed().as_secs_f64() < 2.0 {
+            plugin_host::win::pump();
+            if plugin_host::ui_sync(&mut p, audio.sample_rate as f64) {
+                shared.project.store(Arc::new(p.clone()));
+            }
+        }
+        shared.drain_garbage();
+        let ms = (frame.elapsed().as_secs_f64() * 1000.0) as u64;
+        worst_ui.fetch_max(ms, Ordering::Relaxed);
+        ui_alive.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = watch.join();
+    let mut out = log.lock().map(|l| l.clone()).unwrap_or_default();
+    let _ = mxcsr_log;
+    let mx = audio_engine::device::DRIVER_MXCSR.load(Ordering::Relaxed);
+    out.push_str(&format!("MXCSR потока драйвера: {:#06x} (исключения замаскированы: {})\n", mx & 0xFFFF, mx & 0x1F80 == 0x1F80));
+    out.push_str(&format!("переоткрытий устройства: {}, ошибка {:?}\n", audio.reopens, audio.error));
+    for m in plugin_host::take_messages() {
+        out.push_str(&format!("  {m}\n"));
+    }
+    drop(audio);
+    out
+}
+
 #[cfg(windows)]
 fn stress_test(path: &std::path::Path) -> String {
     let (mut p, _) = match project::Project::load(path) {
@@ -514,6 +621,16 @@ pub fn desktop_main() -> eframe::Result<()> {
         let _ = std::fs::write("stress_test.txt", &report);
         println!("{report}");
         return Ok(());
+    }
+    // `--asio-test <project> [device]`: Play / Pause / Play on a real ASIO device, watching for a hang
+    #[cfg(windows)]
+    if let Some(pos) = std::env::args().position(|a| a == "--asio-test") {
+        let file = std::env::args().nth(pos + 1).unwrap_or_default();
+        let want = std::env::args().nth(pos + 2).unwrap_or_default();
+        let report = asio_test(std::path::Path::new(&file), &want);
+        let _ = std::fs::write("asio_test.txt", &report);
+        println!("{report}");
+        plugin_host::quit_now();
     }
     if std::env::args().any(|a| a == "--play-test") {
         play_test();

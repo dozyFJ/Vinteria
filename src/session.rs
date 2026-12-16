@@ -29,11 +29,16 @@ pub fn code(pattern: usize, audio: bool) -> u32 {
 pub struct Session {
     pub scenes: usize,
     pub clips: Vec<SlotClip>,
+    /// Live Grid launch quantization in ticks: launches and stops wait for the next multiple (24 = 1/16, 384 = a bar)
+    pub quant: u32,
 }
+
+/// The launch quantizations offered by the Live Grid: (ticks, label).
+pub const QUANTS: [(u32, &str); 4] = [(24, "1/16"), (96, "1/4"), (384, "1 такт"), (768, "2 такта")];
 
 impl Default for Session {
     fn default() -> Self {
-        Session { scenes: 8, clips: vec![] }
+        Session { scenes: 8, clips: vec![], quant: crate::sequencer::TICKS_PER_BAR }
     }
 }
 
@@ -95,6 +100,9 @@ impl Session {
     /// Drop clips that point at missing tracks / patterns / samples.
     pub fn sanitize(&mut self, lanes: usize, patterns: usize, samples: usize) {
         self.scenes = self.scenes.clamp(1, 64);
+        if !QUANTS.iter().any(|q| q.0 == self.quant) {
+            self.quant = crate::sequencer::TICKS_PER_BAR;
+        }
         let n = self.scenes;
         self.clips.retain(|c| c.lane < lanes.min(MAX_LANES) && c.scene < n && if c.audio { c.pattern < samples } else { c.pattern < patterns });
     }

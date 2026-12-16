@@ -1238,7 +1238,12 @@ impl Project {
         let legacy_extension = path.extension().is_some_and(|ext|
             ext.eq_ignore_ascii_case("synthesia") || ext.eq_ignore_ascii_case("vpd"));
         let app = if legacy_extension { "SYNTHESIA" } else { "WINTERIA" };
-        let w = FileWrapper { app: app.into(), version: FILE_VERSION, project: self.clone() };
+        #[allow(unused_mut)]
+        let mut project = self.clone();
+        // the plugins' newest settings go into the file, even when the program has not read them yet
+        #[cfg(windows)]
+        crate::plugin_host::fresh_states(&mut project);
+        let w = FileWrapper { app: app.into(), version: FILE_VERSION, project };
         let json = serde_json::to_string_pretty(&w).map_err(|e| e.to_string())?;
         #[cfg(target_arch = "wasm32")]
         return crate::web::save_project(path, &json);
