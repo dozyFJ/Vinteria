@@ -35,22 +35,22 @@ pub fn show(ui: &mut Ui, project: &mut Project, shared: &Shared, lib: &mut Libra
     let blink = ((ui.input(|i| i.time) * 4.0) as i64 % 2) == 0;
 
     ui.horizontal(|ui| {
-        section_label(ui, "SESSION");
-        ui.label(egui::RichText::new("Click a clip to launch it on the next bar. Right-click for options.").color(DIM()).size(12.0));
+        section_label(ui, "СЕССИЯ");
+        ui.label(egui::RichText::new("Клик по клипу запускает его на следующем такте. Правая кнопка: меню.").color(DIM()).size(12.0));
         ui.separator();
-        if ui.button("+ Scene").clicked() {
+        if ui.button("+ Сцена").clicked() {
             project.session.add_scene();
         }
-        if ui.button("- Scene").clicked() {
+        if ui.button("− Сцена").clicked() {
             project.session.remove_scene();
         }
-        if ui.button("Stop all").clicked() {
+        if ui.button("Стоп все").clicked() {
             shared.send(Cmd::StopAllClips);
         }
-        if ui.button("+ MIDI track").clicked() && lanes < MAX_LANES {
+        if ui.button("+ MIDI дорожка").clicked() && lanes < MAX_LANES {
             project.arrangement.add_track(TrackKind::Midi);
         }
-        if ui.button("+ Audio track").clicked() && lanes < MAX_LANES {
+        if ui.button("+ Аудио дорожка").clicked() && lanes < MAX_LANES {
             project.arrangement.add_track(TrackKind::Audio);
         }
     });
@@ -71,8 +71,8 @@ pub fn show(ui: &mut Ui, project: &mut Project, shared: &Shared, lib: &mut Libra
                 gradient_rect(p, srect, if hot { TEAL_HI() } else { PANEL3() }, if hot { TEAL() } else { PANEL2() });
                 p.rect_stroke(srect, 0.0, Stroke::new(1.0, if hot { TEAL() } else { LIGHT() }));
                 play_icon(p, srect.left_center() + vec2(14.0, 0.0), 6.0, if hot { egui::Color32::WHITE } else { TEXT() });
-                p.text(srect.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, format!("Scene {}", scene + 1), FontId::proportional(13.0), if hot { egui::Color32::WHITE } else { TEXT() });
-                if sresp.on_hover_text("Launch every clip of this scene").clicked() {
+                p.text(srect.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, format!("Сцена {}", scene + 1), FontId::proportional(13.0), if hot { egui::Color32::WHITE } else { TEXT() });
+                if sresp.on_hover_text("Запустить все клипы сцены").clicked() {
                     for c in project.session.clips.iter().filter(|c| c.scene == scene) {
                         shared.send(Cmd::LaunchClip { lane: c.lane, pattern: c.pattern, audio: c.audio });
                     }
@@ -89,7 +89,7 @@ pub fn show(ui: &mut Ui, project: &mut Project, shared: &Shared, lib: &mut Libra
                     let p = ui.painter();
                     p.rect_filled(rect, card(), if dnd_active { TEAL().linear_multiply(0.18) } else { PANEL2().linear_multiply(0.5) });
                     p.rect_stroke(rect, card(), Stroke::new(1.0, if dnd_active { TEAL() } else { MID() }));
-                    p.text(rect.center(), Align2::CENTER_CENTER, "+ NEW TRACK (drop here)", FontId::proportional(12.0), if dnd_active { TEAL() } else { MID() });
+                    p.text(rect.center(), Align2::CENTER_CENTER, "+ НОВАЯ ДОРОЖКА (перетащи сюда)", FontId::proportional(12.0), if dnd_active { TEAL() } else { MID() });
                 } else {
                     session_card(ui, project, shared, arr, lane);
                 }
@@ -231,9 +231,10 @@ fn session_card(ui: &mut Ui, project: &mut Project, shared: &Shared, arr: &mut s
     let col = lane_col(lane);
     {
         let p = ui.painter();
-        p.rect_filled(rect, card(), lerp_color(PANEL2(), col, 0.10));
-        p.rect_stroke(rect, card(), Stroke::new(if arr.sel_lane == lane { 2.0 } else { 1.0 }, if arr.sel_lane == lane { TEAL() } else { border() }));
-        p.rect_filled(Rect::from_min_size(rect.min + vec2(0.0, 4.0), vec2(4.0, rect.height() - 8.0)), 2.0, col);
+        // flat: a calm card, a mark of the track colour, a thin accent edge when it is the chosen one
+        p.rect_filled(rect, 8.0, if arr.sel_lane == lane { lerp_color(PANEL(), col, 0.12) } else { PANEL() });
+        if arr.sel_lane == lane { p.rect_stroke(rect, 8.0, Stroke::new(1.0, col.gamma_multiply(0.8))); }
+        p.rect_filled(Rect::from_min_size(rect.min + vec2(0.0, 8.0), vec2(4.0, rect.height() - 16.0)), 2.0, col);
         let tr = &project.arrangement.tracks[lane];
         let kind = if tr.kind == TrackKind::Audio { "AUDIO" } else { "MIDI" };
         let inst = tr.instrument.map(|t| format!("{kind}  {}", t.name())).unwrap_or_else(|| kind.to_string());
@@ -259,15 +260,6 @@ fn session_card(ui: &mut Ui, project: &mut Project, shared: &Shared, arr: &mut s
     if sresp.on_hover_text("Stop this track at the next bar").clicked() {
         shared.send(Cmd::StopLane { lane });
     }
-    // the volume slider lives inside the card
-    let vrect = Rect::from_min_max(rect.left_bottom() + vec2(12.0, -19.0), rect.right_bottom() + vec2(-12.0, -5.0));
-    let mut vol = project.arrangement.tracks[lane].volume;
-    let mut child = ui.child_ui(vrect, egui::Layout::left_to_right(egui::Align::Center), None);
-    child.spacing_mut().slider_width = vrect.width() - 46.0;
-    if child.add(egui::Slider::new(&mut vol, 0.0..=1.5).show_value(false)).on_hover_text("Track level").changed() {
-        project.arrangement.tracks[lane].volume = vol;
-    }
-    child.label(egui::RichText::new(format!("{:+.1}", db(vol))).monospace().size(9.5).color(DIM()));
 }
 
 fn pick_list(ui: &mut Ui, project: &mut Project, audio: bool, chosen: &mut Option<(usize, bool)>) {

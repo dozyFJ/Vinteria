@@ -1,6 +1,7 @@
 //! Piano roll UI (FL Studio / Ableton style): draw & select tools, box / multi selection, group move & resize,
 //! Ctrl/Alt-drag duplicate, copy / cut / paste, Ctrl+D duplicate, magnet snapping to neighbouring notes,
 //! quantize, keyboard nudging, velocity lane, chords and 808 slides.
+use super::ru;
 use super::theme::*;
 use super::widgets::{play_fill, section_label};
 use crate::audio_engine::device::Shared;
@@ -81,7 +82,7 @@ pub struct RollState {
     ramp_from: f32,
     ramp_to: f32,
     scroll_pitch: Option<u8>,
-    selected: BTreeSet<usize>,
+    pub(super) selected: BTreeSet<usize>,
     /// stretch window (FL style): open flag, factor and the notes as they were when it opened (index, start, len)
     stretch_open: bool,
     stretch_f: f32,
@@ -162,7 +163,7 @@ impl RollState {
         }
     }
 
-    fn stop_preview(&mut self, shared: &Shared) {
+    pub(super) fn stop_preview(&mut self, shared: &Shared) {
         for (t, p) in self.preview.drain(..) {
             shared.send(Cmd::NoteOff { track: t, pitch: p });
         }
@@ -501,7 +502,7 @@ impl RollState {
 
     /// Alt+R "Randomizer": velocity and a little timing, different every time
     fn randomize(&mut self, pat: &mut Pattern) {
-        let mut x = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(1) | 1;
+        let mut x = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(1) | 1;
         let mut next = move || {
             x ^= x << 13;
             x ^= x >> 17;
@@ -535,6 +536,16 @@ impl RollState {
             let n = &mut pat.notes[i];
             n.start = (n.start as i64 + dt).clamp(0, total - 1) as u32;
             n.pitch = (n.pitch as i32 + dp).clamp(0, 127) as u8;
+        }
+    }
+
+    /// Make the working notes longer or shorter by `dt` ticks (a beat is 96); a note never leaves the pattern or goes under a tick.
+    fn lengthen(&mut self, pat: &mut Pattern, dt: i64) {
+        let total = pat.len_ticks() as i64;
+        for i in self.work_sel(pat) {
+            let n = &mut pat.notes[i];
+            let room = (total - n.start as i64).max(1);
+            n.len = (n.len as i64 + dt).clamp(1, room) as u32;
         }
     }
 
@@ -622,6 +633,302 @@ pub fn give_focus_to_roll(ctx: &egui::Context, on: bool) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(KB_AREA), on));
 }
 
+/// One row of the PC Piano Roll: tools and note settings, everything else sorted into four menus.
+/// The track's own buttons are in the header of the drawer, so nothing is shown twice.
+fn album_toolbar(ui: &mut Ui, project: &mut Project, st: &mut RollState, cur: usize) {
+    let (kr, ks) = (project.key_root, project.key_scale);
+    let width = ui.available_width();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if tool_btn(ui, 0, st.tool == Tool::Select, "Select: drag on empty space box-selects, double-click adds a note (Ctrl+3)") { st.tool = Tool::Select; }
+        if tool_btn(ui, 1, st.tool == Tool::Draw, "Draw: click adds notes, Shift+drag box-selects (Ctrl+1)") { st.tool = Tool::Draw; }
+        if tool_btn(ui, 2, st.tool == Tool::Cut, "Cut: click a note to split it at the grid position (Ctrl+2)") { st.tool = Tool::Cut; }
+        if tool_btn(ui, 3, st.magnet, "Magnet: snap to the edges of neighbouring notes (Ctrl+M)") { st.magnet = !st.magnet; }
+        if tool_btn(ui, 4, st.preview_on, "Hear the notes while you draw and click them") { st.preview_on = !st.preview_on; }
+        ui.separator();
+        ui.menu_button(format!("{} {}", ru("Grid"), ru(snap_name(st.snap))), |ui| {
+            for s in [96u32, 48, 24, 12, 6, 1] {
+                if ui.selectable_label(st.snap == s, ru(snap_name(s))).clicked() { st.snap = s; ui.close_menu(); }
+            }
+        });
+        ui.menu_button(format!("{} {}", ru("Length"), ru(len_name(st.note_len))), |ui| {
+            for s in [6u32, 12, 24, 48, 96, 192, 384, 768] {
+                if ui.selectable_label(st.note_len == s, ru(len_name(s))).clicked() { st.note_len = s; ui.close_menu(); }
+            }
+        });
+        ui.menu_button(ru(CHORDS[st.chord].0), |ui| {
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                for (i, (name, _)) in CHORDS.iter().enumerate() {
+                    if ui.selectable_label(st.chord == i, ru(name)).clicked() { st.chord = i; ui.close_menu(); }
+                }
+            });
+        }).response.on_hover_text(ru("Chord"));
+        super::toggle_button(ui, &mut st.slide_new, ru("Slide")).on_hover_text(ru("Slide mode: notes you draw now are slide notes - they glide from the note before them to their own pitch, over their own length. Works on every plugin. Double-click a note to turn its slide on or off."));
+        ui.separator();
+        ui.menu_button(ru("Edit"), |ui| {
+            ui.set_min_width(230.0);
+            let pat = &mut project.patterns[cur];
+            let n_sel = st.sel(pat).len();
+            if ui.add_enabled(n_sel > 0, egui::Button::new(format!("{}   Ctrl+C", ru("Copy")))).clicked() { st.copy(pat); ui.close_menu(); }
+            if ui.add_enabled(!st.clip.is_empty(), egui::Button::new(format!("{}   Ctrl+V", ru("Paste")))).clicked() { st.paste(pat); ui.close_menu(); }
+            ui.separator();
+            notes_items(ui, project, st, cur);
+            ui.separator();
+            let pat = &mut project.patterns[cur];
+            if ui.button(ru("Clean")).on_hover_text(ru("Remove duplicate notes and trim overlaps of the same pitch")).clicked() { st.clean(pat); ui.close_menu(); }
+            if ui.button(ru("Clear track")).clicked() {
+                let t = st.track;
+                pat.notes.retain(|n| n.track != t);
+                st.selected.clear();
+                ui.close_menu();
+            }
+        });
+        ui.menu_button(ru("Tools"), |ui| tools_items(ui, project, st, cur));
+        ui.menu_button(format!("Лад {} {}", theory::pc_name(kr, ks, kr), ru(theory::SCALES[ks].0)), |ui| {
+            ui.set_min_width(230.0);
+            egui::Grid::new("album_key_root").spacing(vec2(4.0, 4.0)).show(ui, |ui| {
+                for r in 0..12u8 {
+                    if ui.add(super::state_button(theory::pc_name(r, ks, r), r == kr).min_size(vec2(36.0, 26.0))).clicked() { project.key_root = r; }
+                    if r == 5 { ui.end_row(); }
+                }
+            });
+            ui.menu_button(ru(theory::SCALES[ks].0), |ui| {
+                for (i, (name, _)) in theory::SCALES.iter().enumerate() {
+                    if ui.selectable_label(i == ks, ru(name)).clicked() { project.key_scale = i; ui.close_menu(); }
+                }
+            });
+            ui.separator();
+            ui.checkbox(&mut st.highlight, ru("Highlight")).on_hover_text(ru("Tint the rows of the key; foreign notes are dimmed"));
+            ui.checkbox(&mut st.fold, ru("Fold")).on_hover_text(ru("Show only the rows that belong to the key (rows that already hold notes stay)"));
+            ui.checkbox(&mut st.snap_scale, ru("Snap to scale")).on_hover_text(ru("New and moved notes jump to the nearest scale tone; Up/Down arrows step through the scale"));
+            ui.checkbox(&mut st.diatonic, ru("Diatonic chords")).on_hover_text(ru("With a chord selected above, stack thirds inside the key instead of fixed intervals"));
+            ui.separator();
+            if ui.button(ru("Circle of 5ths")).on_hover_text(ru("Pick a key, play and insert the chords of the key")).clicked() {
+                st.circle_open = !st.circle_open;
+                ui.close_menu();
+            }
+            let pat = &mut project.patterns[cur];
+            ui.menu_button(ru("Progressions"), |ui| {
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| progression_items(ui, pat, st, kr, ks));
+            });
+        });
+        ui.menu_button(ru("View"), |ui| {
+            ui.set_min_width(230.0);
+            ui.label(ru("Note height (Alt+wheel)"));
+            ui.add(egui::Slider::new(&mut st.row_h, 12.0..=56.0).show_value(false));
+            ui.label(ru("Horizontal zoom (Ctrl+wheel)"));
+            ui.add(egui::Slider::new(&mut st.zoom, 10.0..=160.0).show_value(false));
+            if ui.button(ru("Fit")).on_hover_text(ru("Zoom so that the whole pattern fills the window")).clicked() {
+                st.zoom = ((width - KEYW - 40.0) / project.patterns[cur].length_steps.max(1) as f32).clamp(10.0, 160.0);
+                ui.close_menu();
+            }
+            ui.separator();
+            ui.checkbox(&mut st.suggest, ru("Suggest next note")).on_hover_text(ru("A ghost shows where the melody could continue. Tab places it."));
+            ui.checkbox(&mut st.show_auto, ru("Panel")).on_hover_text(ru("The Note / Channel / Track window (a floating window you can move; closed by default)"));
+            ui.menu_button(ru("Hotkeys"), |ui| hotkey_lines(ui));
+        });
+    });
+}
+
+fn notes_items(ui: &mut Ui, project: &mut Project, st: &mut RollState, cur: usize) {
+    let (kr, ks) = (project.key_root, project.key_scale);
+    let cur_pat = &mut project.patterns[cur];
+    ui.label(RichText_dim("applies to the selected notes (all notes when none is selected)"));
+    if ui.button(ru("Select all   Ctrl+A")).clicked() {
+        st.select_all(cur_pat);
+        ui.close_menu();
+    }
+    if ui.button(ru("Quantize   Ctrl+Q")).on_hover_text(ru("Snap the starts to the grid")).clicked() {
+        st.quantize(cur_pat);
+        ui.close_menu();
+    }
+    if ui.button(ru("Transpose +1 semitone")).clicked() {
+        st.nudge(cur_pat, 0, 1);
+        ui.close_menu();
+    }
+    if ui.button(ru("Transpose -1 semitone")).clicked() {
+        st.nudge(cur_pat, 0, -1);
+        ui.close_menu();
+    }
+    if ui.button("Длиннее на бит  Shift+Вправо").clicked() {
+        st.lengthen(cur_pat, 96);
+        ui.close_menu();
+    }
+    if ui.button("Короче на бит  Shift+Влево").clicked() {
+        st.lengthen(cur_pat, -96);
+        ui.close_menu();
+    }
+    if ui.button(ru("Move later by one step")).clicked() {
+        st.nudge(cur_pat, TICKS_PER_STEP as i64, 0);
+        ui.close_menu();
+    }
+    if ui.button(ru("Move earlier by one step")).clicked() {
+        st.nudge(cur_pat, -(TICKS_PER_STEP as i64), 0);
+        ui.close_menu();
+    }
+    if ui.button(ru("Fit to the project scale")).on_hover_text(ru("Move every note to the nearest note of the key")).clicked() {
+        st.fit_to_scale(cur_pat, kr, ks);
+        ui.close_menu();
+    }
+    if ui.button(ru("Toggle slide (808)")).clicked() {
+        st.toggle_slide(cur_pat);
+        ui.close_menu();
+    }
+    if ui.button(ru("Duplicate   Ctrl+D")).clicked() {
+        st.duplicate(cur_pat);
+        ui.close_menu();
+    }
+    ui.separator();
+    ui.label(RichText_dim("chop: cut each note into equal parts (Alt+2 / 3 / 4 / 6 / 8)"));
+    ui.horizontal(|ui| {
+        for n in [2u32, 3, 4, 6, 8] {
+            if ui.button(format!("{} {n}", ru("Chop"))).on_hover_text(format!("Alt+{n}")).clicked() {
+                st.chop(cur_pat, n, false);
+                ui.close_menu();
+            }
+        }
+    });
+    ui.label(RichText_dim("roll: chop with a build-up in velocity (Alt+Shift+2 / 4 / 8)"));
+    ui.horizontal(|ui| {
+        for n in [4u32, 8, 16] {
+            if ui.button(format!("{} x{n}", ru("Roll"))).clicked() {
+                st.chop(cur_pat, n, true);
+                ui.close_menu();
+            }
+        }
+    });
+    if ui.button(ru("Delete   Del")).clicked() {
+        st.delete_selected(cur_pat);
+        ui.close_menu();
+    }
+    ui.separator();
+    ui.checkbox(&mut st.show_ghost, ru("Ghost notes of the previous clip")).on_hover_text(ru("The notes of the clip you had open before show through, to write a new part against them"));
+}
+
+fn tools_items(ui: &mut Ui, project: &mut Project, st: &mut RollState, cur: usize) {
+    let cur_pat = &mut project.patterns[cur];
+    if ui.button(ru("Reverse")).on_hover_text(ru("Mirror the notes in time")).clicked() {
+        st.reverse(cur_pat);
+        ui.close_menu();
+    }
+    if ui.button(ru("Flip pitches")).on_hover_text(ru("Mirror the notes upside down")).clicked() {
+        st.flip(cur_pat);
+        ui.close_menu();
+    }
+    if ui.button(ru("Legato")).on_hover_text(ru("Each note lasts until the next one")).clicked() {
+        st.legato(cur_pat);
+        ui.close_menu();
+    }
+    if ui.button(ru("Stretch...")).on_hover_text(ru("Window with a slider: select the notes, then stretch them in time (x2, x3, x4 ...)")).clicked() {
+        st.open_stretch(cur_pat);
+        ui.close_menu();
+    }
+    if ui.button(ru("Stretch x2")).clicked() {
+        st.stretch(cur_pat, 2.0);
+        ui.close_menu();
+    }
+    if ui.button(ru("Stretch /2")).clicked() {
+        st.stretch(cur_pat, 0.5);
+        ui.close_menu();
+    }
+    if ui.button(ru("Double loop")).on_hover_text(ru("Pattern twice as long, notes repeated")).clicked() {
+        st.double_loop(cur_pat);
+        ui.close_menu();
+    }
+    if ui.button(ru("Octave up")).clicked() {
+        st.octave(cur_pat, 12);
+        ui.close_menu();
+    }
+    if ui.button(ru("Octave down")).clicked() {
+        st.octave(cur_pat, -12);
+        ui.close_menu();
+    }
+    if ui.button(ru("Strum chords")).on_hover_text(ru("Spread chord notes from low to high")).clicked() {
+        st.strum(cur_pat);
+        ui.close_menu();
+    }
+    if ui.button(ru("Humanize velocity")).clicked() {
+        st.humanize(cur_pat);
+        ui.close_menu();
+    }
+}
+
+/// The window of the "Stretch..." command.
+fn stretch_window(ui: &mut Ui, project: &mut Project, st: &mut RollState, cur: usize) {
+    if st.stretch_open {
+        let mut open = true;
+        let mut keep = false;
+        let mut cancel = false;
+        let n_notes = st.stretch_snap.len();
+        egui::Window::new(ru("Stretch")).id(egui::Id::new("roll_stretch_window")).open(&mut open).collapsible(false).resizable(false).default_width(300.0).show(ui.ctx(), |ui| {
+            ui.label(RichText_dim(&format!("{n_notes} {}", ru("notes: select them in the roll, then pick a factor"))));
+            ui.add_space(4.0);
+            let mut f = st.stretch_f;
+            ui.horizontal_wrapped(|ui| {
+                for (label, v) in [("x1/4", 0.25f32), ("x1/2", 0.5), ("x1", 1.0), ("x2", 2.0), ("x3", 3.0), ("x4", 4.0)] {
+                    if ui.selectable_label((f - v).abs() < 1e-3, label).clicked() { f = v; }
+                }
+            });
+            ui.add(egui::Slider::new(&mut f, 0.25..=4.0).logarithmic(true).text("x").fixed_decimals(2));
+            if (f - st.stretch_f).abs() > 1e-4 {
+                st.stretch_f = f;
+                st.apply_stretch(&mut project.patterns[cur], f);
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button(ru("Done")).clicked() { keep = true; }
+                if ui.button(ru("Cancel")).clicked() { cancel = true; }
+            });
+        });
+        if cancel {
+            st.apply_stretch(&mut project.patterns[cur], 1.0);
+        }
+        if !open || keep || cancel {
+            st.stretch_open = false;
+            st.stretch_snap.clear();
+        }
+    }
+}
+
+fn hotkey_lines(ui: &mut Ui) {
+    for line in [
+        "Ctrl+1 / 2 / 3  Draw / Cut / Select",
+        "Ctrl+M  magnet",
+        "Z S X D C V G B H N J M  piano keys (like FL), Q 2 W 3 E R 5 T 6 Y 7 U  the octave above",
+        "- / =  typing piano octave down / up",
+        "Tab  place suggested note",
+        "Ctrl+A / C / X / V / D  select, copy, cut, paste, duplicate",
+        "Alt+2 / 3 / 4 / 6 / 8  chop the notes into parts - Alt+Shift+2 / 3 / 4  roll with a build-up",
+        "Del  delete - Ctrl+Q  quantize",
+        "Arrows  nudge - Shift+Up/Down  octave",
+        "Ctrl+R  reverse - Ctrl+I  flip pitches",
+        "Ctrl+L  legato - Ctrl+K  strum",
+        "Ctrl+B  double loop",
+        "Ctrl+= / Ctrl+-  stretch x2 / :2",
+        "Ctrl+H  humanize velocity",
+        "Ctrl+wheel / Alt+wheel  zoom width / height",
+        "Ctrl+Z / Ctrl+Y  undo / redo",
+    ] {
+        ui.label(RichText_dim(line));
+    }
+}
+
+fn progression_items(ui: &mut Ui, pat: &mut Pattern, st: &mut RollState, kr: u8, ks: usize) {
+    ui.label(RichText_dim("one chord per bar, in the key of the project, at the cursor"));
+    let mut genre = "";
+    for (g, name, chords) in theory::PROGRESSIONS {
+        if *g != genre {
+            genre = g;
+            ui.separator();
+            ui.label(egui::RichText::new(*g).strong().color(TEAL()));
+        }
+        if ui.button(*name).clicked() {
+            st.insert_progression(pat, chords, kr, ks);
+            ui.close_menu();
+        }
+    }
+}
+
 pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Shared) {
     // a press inside this panel gives it the keyboard, a press anywhere else takes it away; the full-window roll always has it
     if !st.compact {
@@ -662,6 +969,10 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
     }
 
     // ---------------- toolbar ----------------
+    let album = landscape_ocean();
+    if album {
+        album_toolbar(ui, project, st, cur);
+    } else {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let lane = st.lane;
@@ -673,14 +984,14 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
             if t.arm {
                 ui.painter().circle_stroke(ar.center(), 9.5, Stroke::new(1.5, RED));
             }
-            if aresp.on_hover_text("Arm for recording").clicked() {
+            if aresp.on_hover_text(ru("Arm for recording")).clicked() {
                 t.arm = !t.arm;
             }
-            ui.toggle_value(&mut t.mute, "M").on_hover_text("Mute the track");
-            ui.toggle_value(&mut t.solo, "S").on_hover_text("Solo the track");
+            super::toggle_button(ui, &mut t.mute, "M").on_hover_text(ru("Mute the track"));
+            super::toggle_button(ui, &mut t.solo, "S").on_hover_text(ru("Solo the track"));
             ui.label(RichText_dim("Out"));
             super::mixer_ui::output_picker(ui, "roll_out", &mut t.output);
-            ui.label(RichText_dim(&format!("{clips} clip(s)")));
+            ui.label(RichText_dim(&format!("{clips} {}", ru("clip(s)"))));
         } else {
             let is_clip = project.patterns[cur].clip_only;
             let (badge, bcol) = if is_clip { ("MIDI CLIP", lane_col(3)) } else { ("PATTERN", TEAL()) };
@@ -699,301 +1010,139 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
         if tool_btn(ui, 4, st.preview_on, "Hear the notes while you draw and click them") { st.preview_on = !st.preview_on; }
         ui.separator();
         ui.label(RichText_dim("Snap"));
-        egui::ComboBox::from_id_salt("snap").width(60.0).selected_text(snap_name(st.snap)).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("snap").width(60.0).selected_text(ru(snap_name(st.snap))).show_ui(ui, |ui| {
             for s in [96u32, 48, 24, 12, 6, 1] {
-                ui.selectable_value(&mut st.snap, s, snap_name(s));
+                ui.selectable_value(&mut st.snap, s, ru(snap_name(s)));
             }
         });
         ui.label(RichText_dim("Length"));
-        egui::ComboBox::from_id_salt("nlen").width(60.0).selected_text(len_name(st.note_len)).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("nlen").width(60.0).selected_text(ru(len_name(st.note_len))).show_ui(ui, |ui| {
             for s in [6u32, 12, 24, 48, 96, 192, 384, 768] {
-                ui.selectable_value(&mut st.note_len, s, len_name(s));
+                ui.selectable_value(&mut st.note_len, s, ru(len_name(s)));
             }
         });
         ui.label(RichText_dim("Chord"));
-        egui::ComboBox::from_id_salt("chord").width(110.0).selected_text(CHORDS[st.chord].0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("chord").width(110.0).selected_text(ru(CHORDS[st.chord].0)).show_ui(ui, |ui| {
             for (i, (n, _)) in CHORDS.iter().enumerate() {
-                ui.selectable_value(&mut st.chord, i, *n);
+                ui.selectable_value(&mut st.chord, i, ru(n));
             }
         });
         // Slide mode (like FL's slide notes): notes written while it is on glide from the sounding note to their own pitch
         {
             let on = st.slide_new;
-            if ui.add(egui::Button::new(egui::RichText::new("Slide").color(if on { Color32::WHITE } else { TEXT() })).fill(if on { TEAL() } else { PANEL3() })).on_hover_text("Slide mode: notes you draw now are slide notes - they glide from the note before them to their own pitch, over their own length. Works on every plugin. Double-click a note to turn its slide on or off.").clicked() {
+            if ui.add(egui::Button::new(egui::RichText::new(ru("Slide")).color(if on { Color32::WHITE } else { TEXT() })).fill(if on { TEAL() } else { PANEL3() })).on_hover_text(ru("Slide mode: notes you draw now are slide notes - they glide from the note before them to their own pitch, over their own length. Works on every plugin. Double-click a note to turn its slide on or off.")).clicked() {
                 st.slide_new = !st.slide_new;
             }
         }
         ui.separator();
         ui.label(RichText_dim("V"));
-        ui.add(egui::Slider::new(&mut st.row_h, 12.0..=56.0).show_value(false)).on_hover_text("Note height (Alt+wheel)");
+        ui.add(egui::Slider::new(&mut st.row_h, 12.0..=56.0).show_value(false)).on_hover_text(ru("Note height (Alt+wheel)"));
         ui.label(RichText_dim("H"));
-        ui.add(egui::Slider::new(&mut st.zoom, 10.0..=160.0).show_value(false)).on_hover_text("Horizontal zoom (Ctrl+wheel)");
-        if ui.button("Fit").on_hover_text("Zoom so that the whole pattern fills the window").clicked() {
+        ui.add(egui::Slider::new(&mut st.zoom, 10.0..=160.0).show_value(false)).on_hover_text(ru("Horizontal zoom (Ctrl+wheel)"));
+        if ui.button(ru("Fit")).on_hover_text(ru("Zoom so that the whole pattern fills the window")).clicked() {
             st.zoom = ((ui.available_width() - KEYW - 40.0) / project.patterns[cur].length_steps.max(1) as f32).clamp(10.0, 160.0);
         }
-        ui.menu_button("Notes", |ui| {
-            let (kr, ks) = (project.key_root, project.key_scale);
-            let cur_pat = &mut project.patterns[cur];
-            ui.label(RichText_dim("applies to the selected notes (all notes when none is selected)"));
-            if ui.button("Select all   Ctrl+A").clicked() {
-                st.select_all(cur_pat);
-                ui.close_menu();
-            }
-            if ui.button("Quantize   Ctrl+Q").on_hover_text("Snap the starts to the grid").clicked() {
-                st.quantize(cur_pat);
-                ui.close_menu();
-            }
-            if ui.button("Transpose +1 semitone").clicked() {
-                st.nudge(cur_pat, 0, 1);
-                ui.close_menu();
-            }
-            if ui.button("Transpose -1 semitone").clicked() {
-                st.nudge(cur_pat, 0, -1);
-                ui.close_menu();
-            }
-            if ui.button("Move later by one step").clicked() {
-                st.nudge(cur_pat, TICKS_PER_STEP as i64, 0);
-                ui.close_menu();
-            }
-            if ui.button("Move earlier by one step").clicked() {
-                st.nudge(cur_pat, -(TICKS_PER_STEP as i64), 0);
-                ui.close_menu();
-            }
-            if ui.button("Fit to the project scale").on_hover_text("Move every note to the nearest note of the key").clicked() {
-                st.fit_to_scale(cur_pat, kr, ks);
-                ui.close_menu();
-            }
-            if ui.button("Toggle slide (808)").clicked() {
-                st.toggle_slide(cur_pat);
-                ui.close_menu();
-            }
-            if ui.button("Duplicate   Ctrl+D").clicked() {
-                st.duplicate(cur_pat);
-                ui.close_menu();
-            }
-            ui.separator();
-            ui.label(RichText_dim("chop: cut each note into equal parts (Alt+2 / 3 / 4 / 6 / 8)"));
-            ui.horizontal(|ui| {
-                for n in [2u32, 3, 4, 6, 8] {
-                    if ui.button(format!("Chop {n}")).on_hover_text(format!("Alt+{n}")).clicked() {
-                        st.chop(cur_pat, n, false);
-                        ui.close_menu();
-                    }
-                }
-            });
-            ui.label(RichText_dim("roll: chop with a build-up in velocity (Alt+Shift+2 / 4 / 8)"));
-            ui.horizontal(|ui| {
-                for n in [4u32, 8, 16] {
-                    if ui.button(format!("Roll x{n}")).clicked() {
-                        st.chop(cur_pat, n, true);
-                        ui.close_menu();
-                    }
-                }
-            });
-            if ui.button("Delete   Del").clicked() {
-                st.delete_selected(cur_pat);
-                ui.close_menu();
-            }
-            ui.separator();
-            ui.checkbox(&mut st.show_ghost, "Ghost notes of the previous clip").on_hover_text("The notes of the clip you had open before show through, to write a new part against them");
+        ui.menu_button(ru("Notes"), |ui| {
+            notes_items(ui, project, st, cur);
         });
-        ui.menu_button("Tools", |ui| {
-            let cur_pat = &mut project.patterns[cur];
-            if ui.button("Reverse").on_hover_text("Mirror the notes in time").clicked() {
-                st.reverse(cur_pat);
-                ui.close_menu();
-            }
-            if ui.button("Flip pitches").on_hover_text("Mirror the notes upside down").clicked() {
-                st.flip(cur_pat);
-                ui.close_menu();
-            }
-            if ui.button("Legato").on_hover_text("Each note lasts until the next one").clicked() {
-                st.legato(cur_pat);
-                ui.close_menu();
-            }
-            if ui.button("Stretch...").on_hover_text("Window with a slider: select the notes, then stretch them in time (x2, x3, x4 ...)").clicked() {
-                st.open_stretch(cur_pat);
-                ui.close_menu();
-            }
-            if ui.button("Stretch x2").clicked() {
-                st.stretch(cur_pat, 2.0);
-                ui.close_menu();
-            }
-            if ui.button("Stretch /2").clicked() {
-                st.stretch(cur_pat, 0.5);
-                ui.close_menu();
-            }
-            if ui.button("Double loop").on_hover_text("Pattern twice as long, notes repeated").clicked() {
-                st.double_loop(cur_pat);
-                ui.close_menu();
-            }
-            if ui.button("Octave up").clicked() {
-                st.octave(cur_pat, 12);
-                ui.close_menu();
-            }
-            if ui.button("Octave down").clicked() {
-                st.octave(cur_pat, -12);
-                ui.close_menu();
-            }
-            if ui.button("Strum chords").on_hover_text("Spread chord notes from low to high").clicked() {
-                st.strum(cur_pat);
-                ui.close_menu();
-            }
-            if ui.button("Humanize velocity").clicked() {
-                st.humanize(cur_pat);
-                ui.close_menu();
-            }
+        ui.menu_button(ru("Tools"), |ui| {
+            tools_items(ui, project, st, cur);
         });
-        if st.stretch_open {
-            let mut open = true;
-            let mut keep = false;
-            let mut cancel = false;
-            let n_notes = st.stretch_snap.len();
-            egui::Window::new("Stretch").id(egui::Id::new("roll_stretch_window")).open(&mut open).collapsible(false).resizable(false).default_width(300.0).show(ui.ctx(), |ui| {
-                ui.label(RichText_dim(&format!("{n_notes} notes: select them in the roll, then pick a factor")));
-                ui.add_space(4.0);
-                let mut f = st.stretch_f;
-                ui.horizontal_wrapped(|ui| {
-                    for (label, v) in [("x1/4", 0.25f32), ("x1/2", 0.5), ("x1", 1.0), ("x2", 2.0), ("x3", 3.0), ("x4", 4.0)] {
-                        if ui.selectable_label((f - v).abs() < 1e-3, label).clicked() { f = v; }
-                    }
-                });
-                ui.add(egui::Slider::new(&mut f, 0.25..=4.0).logarithmic(true).text("x").fixed_decimals(2));
-                if (f - st.stretch_f).abs() > 1e-4 {
-                    st.stretch_f = f;
-                    st.apply_stretch(&mut project.patterns[cur], f);
-                }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Done").clicked() { keep = true; }
-                    if ui.button("Cancel").clicked() { cancel = true; }
-                });
-            });
-            if cancel {
-                st.apply_stretch(&mut project.patterns[cur], 1.0);
-            }
-            if !open || keep || cancel {
-                st.stretch_open = false;
-                st.stretch_snap.clear();
-            }
-        }
-        if ui.button("Clean").on_hover_text("Remove duplicate notes and trim overlaps of the same pitch").clicked() {
+        if ui.button(ru("Clean")).on_hover_text(ru("Remove duplicate notes and trim overlaps of the same pitch")).clicked() {
             st.clean(&mut project.patterns[cur]);
         }
         if st.compact {
             ui.separator();
-            ui.toggle_value(&mut st.show_more, "Tools bar").on_hover_text("Select all, copy / paste, quantize, scale and chord helpers");
+            super::toggle_button(ui, &mut st.show_more, ru("Tools bar")).on_hover_text(ru("Select all, copy / paste, quantize, scale and chord helpers"));
         }
         ui.separator();
-        ui.toggle_value(&mut st.show_auto, "Panel").on_hover_text("The Note / Channel / Track window (a floating window you can move; closed by default)");
+        super::toggle_button(ui, &mut st.show_auto, ru("Panel")).on_hover_text(ru("The Note / Channel / Track window (a floating window you can move; closed by default)"));
     });
+    }
+    stretch_window(ui, project, st, cur);
     ui.add_space(4.0);
-    if !st.compact || st.show_more {
+    if !album && (!st.compact || st.show_more) {
     egui::TopBottomPanel::bottom("roll_bottom")
         .resizable(false)
         .frame(egui::Frame::none().fill(SIDE()).stroke(Stroke::new(border_w(), border())).inner_margin(egui::Margin::symmetric(10.0, 8.0)))
         .show_inside(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut st.suggest, "Suggest next note").on_hover_text("A ghost shows where the melody could continue. Tab places it.");
-                ui.menu_button("Hotkeys", |ui| {
-                    for line in [
-                        "Ctrl+1 / 2 / 3  Draw / Cut / Select",
-                        "Ctrl+M  magnet",
-                        "Z S X D C V G B H N J M  piano keys (like FL), Q 2 W 3 E R 5 T 6 Y 7 U  the octave above",
-                        "- / =  typing piano octave down / up",
-                        "Tab  place suggested note",
-                        "Ctrl+A / C / X / V / D  select, copy, cut, paste, duplicate",
-                        "Alt+2 / 3 / 4 / 6 / 8  chop the notes into parts - Alt+Shift+2 / 3 / 4  roll with a build-up",
-                        "Del  delete - Ctrl+Q  quantize",
-                        "Arrows  nudge - Shift+Up/Down  octave",
-                        "Ctrl+R  reverse - Ctrl+I  flip pitches",
-                        "Ctrl+L  legato - Ctrl+K  strum",
-                        "Ctrl+B  double loop",
-                        "Ctrl+= / Ctrl+-  stretch x2 / :2",
-                        "Ctrl+H  humanize velocity",
-                        "Ctrl+wheel / Alt+wheel  zoom width / height",
-                        "Ctrl+Z / Ctrl+Y  undo / redo",
-                    ] {
-                        ui.label(RichText_dim(line));
-                    }
+                ui.checkbox(&mut st.suggest, ru("Suggest next note")).on_hover_text(ru("A ghost shows where the melody could continue. Tab places it."));
+                ui.menu_button(ru("Hotkeys"), |ui| {
+                    hotkey_lines(ui);
                 });
                 ui.separator();
                 let pat = &mut project.patterns[cur];
                 let n_sel = st.sel(pat).len();
-                if ui.button("Select all").on_hover_text("Ctrl+A").clicked() {
+                if ui.button(ru("Select all")).on_hover_text("Ctrl+A").clicked() {
                     st.select_all(pat);
                 }
-                if ui.add_enabled(n_sel > 0, egui::Button::new("Duplicate")).on_hover_text("Ctrl+D - or Ctrl/Alt+drag a note").clicked() {
+                // like in FL: the selected notes get a beat longer or shorter (Shift+Left / Shift+Right: one grid step)
+                if ui.add_enabled(n_sel > 0, egui::Button::new("− Бит")).on_hover_text("Укоротить выбранные ноты на бит (Shift+Влево)").clicked() {
+                    st.lengthen(pat, -96);
+                }
+                if ui.add_enabled(n_sel > 0, egui::Button::new("+ Бит")).on_hover_text("Растянуть выбранные ноты на бит (Shift+Вправо)").clicked() {
+                    st.lengthen(pat, 96);
+                }
+                if ui.add_enabled(n_sel > 0, egui::Button::new(ru("Duplicate"))).on_hover_text(ru("Ctrl+D - or Ctrl/Alt+drag a note")).clicked() {
                     st.duplicate(pat);
                 }
-                if ui.add_enabled(n_sel > 0, egui::Button::new("Copy")).on_hover_text("Ctrl+C").clicked() {
+                if ui.add_enabled(n_sel > 0, egui::Button::new(ru("Copy"))).on_hover_text("Ctrl+C").clicked() {
                     st.copy(pat);
                 }
-                if ui.add_enabled(!st.clip.is_empty(), egui::Button::new("Paste")).on_hover_text("Ctrl+V - pastes at the cursor line").clicked() {
+                if ui.add_enabled(!st.clip.is_empty(), egui::Button::new(ru("Paste"))).on_hover_text(ru("Ctrl+V - pastes at the cursor line")).clicked() {
                     st.paste(pat);
                 }
-                if ui.add_enabled(n_sel > 0, egui::Button::new("Delete")).on_hover_text("Delete / Backspace").clicked() {
+                if ui.add_enabled(n_sel > 0, egui::Button::new(ru("Delete"))).on_hover_text("Delete / Backspace").clicked() {
                     st.delete_selected(pat);
                 }
-                if ui.button("Quantize").on_hover_text("Ctrl+Q - snap note starts to the grid (selection, or all notes)").clicked() {
+                if ui.button(ru("Quantize")).on_hover_text(ru("Ctrl+Q - snap note starts to the grid (selection, or all notes)")).clicked() {
                     st.quantize(pat);
                 }
-                if st.track == Track::Bass808 && ui.add_enabled(n_sel > 0, egui::Button::new("Toggle slide")).clicked() {
+                if st.track == Track::Bass808 && ui.add_enabled(n_sel > 0, egui::Button::new(ru("Toggle slide"))).clicked() {
                     st.toggle_slide(pat);
                 }
-                if ui.button("Clear track").clicked() {
+                if ui.button(ru("Clear track")).clicked() {
                     let t = st.track;
                     pat.notes.retain(|n| n.track != t);
                     st.selected.clear();
                 }
-                ui.label(RichText_dim(&format!("{n_sel} selected")));
+                ui.label(RichText_dim(&format!("{n_sel} {}", ru("selected"))));
                 ui.separator();
-                section_label(ui, "SCALE");
+                section_label(ui, ru("SCALE"));
                 egui::ComboBox::from_id_salt("key_root").width(52.0).selected_text(theory::pc_name(kr, ks, kr)).show_ui(ui, |ui| {
                     for r in 0..12u8 {
                         ui.selectable_value(&mut project.key_root, r, theory::pc_name(r, ks, r));
                     }
                 });
-                egui::ComboBox::from_id_salt("key_scale").width(130.0).selected_text(theory::SCALES[ks].0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("key_scale").width(130.0).selected_text(ru(theory::SCALES[ks].0)).show_ui(ui, |ui| {
                     for (i, (n, _)) in theory::SCALES.iter().enumerate() {
-                        ui.selectable_value(&mut project.key_scale, i, *n);
+                        ui.selectable_value(&mut project.key_scale, i, ru(n));
                     }
                 });
-                ui.checkbox(&mut st.highlight, "Highlight").on_hover_text("Tint the rows of the key; foreign notes are dimmed");
-                ui.checkbox(&mut st.fold, "Fold").on_hover_text("Show only the rows that belong to the key (rows that already hold notes stay)");
-                ui.checkbox(&mut st.snap_scale, "Snap to scale").on_hover_text("New and moved notes jump to the nearest scale tone; Up/Down arrows step through the scale");
-                ui.checkbox(&mut st.diatonic, "Diatonic chords").on_hover_text("With a chord selected above, stack thirds inside the key instead of fixed intervals");
-                if ui.selectable_label(st.circle_open, "Circle of 5ths").on_hover_text("Pick a key, play and insert the chords of the key").clicked() {
+                ui.checkbox(&mut st.highlight, ru("Highlight")).on_hover_text(ru("Tint the rows of the key; foreign notes are dimmed"));
+                ui.checkbox(&mut st.fold, ru("Fold")).on_hover_text(ru("Show only the rows that belong to the key (rows that already hold notes stay)"));
+                ui.checkbox(&mut st.snap_scale, ru("Snap to scale")).on_hover_text(ru("New and moved notes jump to the nearest scale tone; Up/Down arrows step through the scale"));
+                ui.checkbox(&mut st.diatonic, ru("Diatonic chords")).on_hover_text(ru("With a chord selected above, stack thirds inside the key instead of fixed intervals"));
+                if ui.selectable_label(st.circle_open, ru("Circle of 5ths")).on_hover_text(ru("Pick a key, play and insert the chords of the key")).clicked() {
                     st.circle_open = !st.circle_open;
                 }
                 let pat = &mut project.patterns[cur];
-                ui.menu_button("Progressions", |ui| {
-                    ui.label(RichText_dim("one chord per bar, in the key of the project, at the cursor"));
-                    let mut genre = "";
-                    for (g, name, chords) in theory::PROGRESSIONS {
-                        if *g != genre {
-                            genre = g;
-                            ui.separator();
-                            ui.label(egui::RichText::new(*g).strong().color(TEAL()));
-                        }
-                        if ui.button(*name).clicked() {
-                            st.insert_progression(pat, chords, kr, ks);
-                            ui.close_menu();
-                        }
-                    }
+                ui.menu_button(ru("Progressions"), |ui| {
+                    progression_items(ui, pat, st, kr, ks);
                 });
-                if ui.button("Fit to scale").on_hover_text("Snap the selection (or all notes) onto the key").clicked() {
+                if ui.button(ru("Fit to scale")).on_hover_text(ru("Snap the selection (or all notes) onto the key")).clicked() {
                     st.fit_to_scale(pat, kr, ks);
                 }
                 let n_sel = st.work_sel(pat).len();
                 for (label, d) in [("-12", -12), ("-1", -1), ("+1", 1), ("+12", 12)] {
-                    if ui.add_enabled(n_sel > 0, egui::Button::new(label).small()).on_hover_text("Transpose the selection in semitones").clicked() {
+                    if ui.add_enabled(n_sel > 0, egui::Button::new(label).small()).on_hover_text(ru("Transpose the selection in semitones")).clicked() {
                         st.nudge(pat, 0, d);
                     }
                 }
                 let pitches: Vec<u8> = st.work_sel(pat).iter().map(|&i| pat.notes[i].pitch).collect();
                 if let Some(name) = theory::chord_name(&pitches, kr, ks) {
-                    ui.label(egui::RichText::new(format!("Chord: {name}")).color(TEAL()).strong());
+                    ui.label(egui::RichText::new(format!("{}: {name}", ru("Chord"))).color(TEAL()).strong());
                 }
             });
             ui.label(RichText_dim("click: add - click/drag note: select & move - Shift: add to selection - drag right edge: resize - Ctrl/Alt+drag: duplicate - right-click: delete - arrows: nudge - Ctrl+Q quantize - drag on the ruler: range for the functions (right-click the ruler clears it)"));
@@ -1003,7 +1152,7 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
     if st.show_auto {
         let mut open = true;
         let right = ui.max_rect().right();
-        egui::Window::new("Note / Channel / Track")
+        egui::Window::new(ru("Note / Channel / Track"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -1158,6 +1307,10 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
                 st.preview.push((st.track, p));
             }
         }
+        let stretch = ui.input_mut(|i| {
+            i64::from(i.consume_key(Modifiers::SHIFT, Key::ArrowRight)) - i64::from(i.consume_key(Modifiers::SHIFT, Key::ArrowLeft))
+        });
+        if stretch != 0 { st.lengthen(pat, stretch * snap); }
         let (l, r, u, d, su, sd) = ui.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::ArrowLeft),
@@ -1211,8 +1364,30 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
     let grid_w = total_ticks as f32 * tw;
     // the roll fills the available width; whatever lies past the end of the pattern is shaded
     let full_w = (KEYW + grid_w).max(ui.available_width() - 4.0);
-    let playing = shared.playing.load(Ordering::Relaxed) && !project.song_mode;
-    let pos_tick = shared.position.load(Ordering::Relaxed);
+    let mut playing = shared.playing.load(Ordering::Relaxed) && !project.song_mode;
+    let mut pos_tick = shared.position.load(Ordering::Relaxed);
+    // the song playing: the pattern shows its playhead while one of its clips sounds in the Playlist
+    if shared.playing.load(Ordering::Relaxed) && project.song_mode {
+        if let Some(c) = project.arrangement.clips.iter()
+            .find(|c| !c.audio && c.pattern == cur && (c.start..c.end_tick()).contains(&pos_tick))
+        {
+            pos_tick = pos_tick - c.start + c.offset;
+            playing = true;
+        }
+    }
+    // "Ехать за курсором": the view turns along once the playhead passes the middle or jumps back
+    let follow = ui.data(|d| d.get_temp::<bool>(egui::Id::new("m_playlist_follow"))).unwrap_or(true);
+    if playing && follow && !ui.input(|i| i.pointer.any_down()) {
+        let head = (pos_tick % total_ticks.max(1)) as f32 * tw;
+        let view = (ui.available_width() - KEYW).max(1.0);
+        if head < st.scroll_x || head > st.scroll_x + view * 0.5 {
+            let x = (head - view * 0.5).min(grid_w - view).max(0.0);
+            if (x - st.scroll_x).abs() > 0.5 {
+                st.scroll_x = x;
+                st.scroll_to_x = Some(x);
+            }
+        }
+    }
 
     // bar / beat ruler (synced with the grid, click to move the cursor)
     {
@@ -1311,6 +1486,10 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
                         }
                     } else if s % 4 == 0 {
                         p.line_segment([pos2(x, rect.bottom() - 7.0), pos2(x, rect.bottom())], Stroke::new(1.0, MID()));
+                        // beats are numbered too while there is room for the text
+                        if st.zoom * 4.0 >= 40.0 && s < steps {
+                            p.text(pos2(x + 4.0, rect.center().y - 1.0), Align2::LEFT_CENTER, format!("{}.{}", s / 16 + 1, s % 16 / 4 + 1), FontId::monospace(9.0), TEXT().gamma_multiply(0.55));
+                        }
                     }
                 }
                 if let Some(c) = st.cursor {
@@ -1338,23 +1517,45 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
         .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 for (n, v) in [("Velocity", 0u8), ("Pan", 2), ("Chance", 1)] {
-                    ui.selectable_value(&mut st.lane_param, v, n);
+                    ui.selectable_value(&mut st.lane_param, v, ru(n));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (param, pat) = (st.lane_param, &mut project.patterns[cur]);
-                    if ui.button("Reset").on_hover_text("Back to the default value").clicked() {
+                    if album {
+                        ui.menu_button("Форма", |ui| {
+                            for (name, tip, kind) in [("Line", "Straight ramp between the first and last note", 0u8),
+                                ("Curve", "S-curve from the From to the To value of the Note panel", 1),
+                                ("Smooth", "Even out the values of neighbouring notes", 4), ("Randomize", "", 3),
+                                ("Reset", "Back to the default value", 5)] {
+                                let mut button = ui.button(ru(name));
+                                if !tip.is_empty() { button = button.on_hover_text(ru(tip)); }
+                                if button.clicked() {
+                                    shape_values(st, pat, param, kind);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        let n_sel = st.sel(pat).len();
+                        if n_sel > 0 { ui.label(RichText_dim(&format!("{n_sel} {}", ru("selected")))); }
+                        let pitches: Vec<u8> = st.work_sel(pat).iter().map(|&i| pat.notes[i].pitch).collect();
+                        if let Some(name) = theory::chord_name(&pitches, kr, ks) {
+                            ui.label(egui::RichText::new(format!("{}: {name}", ru("Chord"))).color(TEAL()).strong());
+                        }
+                        return;
+                    }
+                    if ui.button(ru("Reset")).on_hover_text(ru("Back to the default value")).clicked() {
                         shape_values(st, pat, param, 5);
                     }
-                    if ui.button("Randomize").clicked() {
+                    if ui.button(ru("Randomize")).clicked() {
                         shape_values(st, pat, param, 3);
                     }
-                    if ui.button("Smooth").on_hover_text("Even out the values of neighbouring notes").clicked() {
+                    if ui.button(ru("Smooth")).on_hover_text(ru("Even out the values of neighbouring notes")).clicked() {
                         shape_values(st, pat, param, 4);
                     }
-                    if ui.button("Curve").on_hover_text("S-curve from the From to the To value of the Note panel").clicked() {
+                    if ui.button(ru("Curve")).on_hover_text(ru("S-curve from the From to the To value of the Note panel")).clicked() {
                         shape_values(st, pat, param, 1);
                     }
-                    if ui.button("Line").on_hover_text("Straight ramp between the first and last note").clicked() {
+                    if ui.button(ru("Line")).on_hover_text(ru("Straight ramp between the first and last note")).clicked() {
                         shape_values(st, pat, param, 0);
                     }
                     ui.label(RichText_dim("Draw: drag a bar"));
@@ -1397,7 +1598,8 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
                         let x = gx + n.start as f32 * tw;
                         let v = lane_get(n, param);
                         let y = rect.bottom() - 4.0 - (h - 8.0) * v;
-                        let col = if sel_set.contains(&i) { Color32::WHITE } else { track_color(n.track) };
+                        // the chosen one stands out white on the dark ocean and in ink on the light one
+                        let col = if !sel_set.contains(&i) { track_color(n.track) } else if super::theme::ocean_light() { TEXT() } else { Color32::WHITE };
                         p.line_segment([pos2(x, rect.bottom() - 4.0), pos2(x, y)], Stroke::new(2.0, col));
                         p.circle_filled(pos2(x, y), 3.5, col);
                     }
@@ -1476,17 +1678,23 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
         }
         // the grid goes on past the pattern's end (dimmed below), so the roll never looks cut off
         let end_s = (((full_w - KEYW) / st.zoom.max(1.0)).ceil() as u32 + 1).min(4096).max(pat.length_steps);
-        for s in 0..=end_s {
-            let x = gx + s as f32 * st.zoom;
-            // step < beat < bar, hairlines only: quiet but clearly separated in both themes
-            let (w, c) = if s % 16 == 0 {
-                (1.0, LIGHT().linear_multiply(0.75))
-            } else if s % 4 == 0 {
-                (1.0, MID())
+        // the lines follow the chosen grid (1/4 … 1/64); at low zoom they thin out by powers of two
+        let tick_w = st.zoom / TICKS_PER_STEP as f32;
+        let mut unit = if st.snap <= 1 { TICKS_PER_STEP } else { st.snap };
+        while unit < 384 && unit as f32 * tick_w < 5.0 { unit *= 2; }
+        let end_tick = end_s * TICKS_PER_STEP;
+        let mut t = 0u32;
+        while t <= end_tick {
+            let x = gx + t as f32 * tick_w;
+            let c = if t % 384 == 0 {
+                LIGHT().linear_multiply(0.75)
+            } else if t % 96 == 0 {
+                MID()
             } else {
-                (1.0, ROLL_LINE())
+                ROLL_LINE()
             };
-            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(w, c));
+            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, c));
+            t += unit;
         }
         if full_w > KEYW + grid_w {
             painter.rect_filled(Rect::from_min_max(pos2(gx + grid_w, rect.top()), rect.max), 0.0, Color32::from_black_alpha(if is_dark() { 70 } else { 16 }));
@@ -1522,7 +1730,7 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
                 play_fill(&painter, r, base, (now - n.start) as f32, n.len as f32, ui.input(|i| i.time));
             }
             if active {
-                painter.rect_stroke(r, small(), if selected { Stroke::new(2.0, Color32::WHITE) } else { Stroke::new(1.0, base.linear_multiply(0.7)) });
+                painter.rect_stroke(r, small(), if selected { Stroke::new(2.0, if super::theme::ocean_light() { TEXT() } else { Color32::WHITE }) } else { Stroke::new(1.0, base.linear_multiply(0.7)) });
                 if n.slide {
                     // a slide note: diagonal hatching, and a glide line up from the note it slides away from
                     let hp = painter.with_clip_rect(r);
@@ -1616,6 +1824,8 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
             if st.drag.is_some() {
                 st.drag = None;
             }
+            // the keys were painted before the release was seen: draw once more so they do not stay lit
+            if !st.preview.is_empty() { ui.ctx().request_repaint(); }
             st.stop_preview(shared);
         }
         let track = st.track;
@@ -1636,7 +1846,9 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
             if pos.x >= gx && st.drag.is_none() {
                 // hover row + ghost note + pitch label
                 let hp = snap_p(to_pitch(pos.y));
-                painter.rect_filled(Rect::from_min_size(pos2(rect.left(), row_y(hp)), vec2(full_w, rh)), 0.0, TEAL().linear_multiply(0.10));
+                // quiet: a faint wash over the row and a mark on its key, so the notes stay the brightest things
+                painter.rect_filled(Rect::from_min_size(pos2(gx, row_y(hp)), vec2(full_w - KEYW, rh)), 0.0, TEAL().gamma_multiply(0.09));
+                painter.rect_filled(Rect::from_min_size(pos2(rect.left(), row_y(hp) + 2.0), vec2(4.0, rh - 4.0)), 1.0, TEAL());
                 if hit.is_none() && st.tool == Tool::Draw && !mods.shift {
                     let tick = snap_tick(to_tick(pos.x).max(0), false, &[]).clamp(0, total_ticks as i64 - 1) as u32;
                     let ghost = Rect::from_min_size(pos2(gx + tick as f32 * tw, row_y(hp)), vec2((st.note_len as f32 * tw).max(3.0), rh)).shrink2(vec2(0.0, 1.0));
@@ -1774,8 +1986,13 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
                     Some(Drag::Resize { orig, anchor }) => {
                         let moving: BTreeSet<usize> = orig.iter().map(|(i, _)| *i).collect();
                         let edges = edges_excluding(pat, &moving);
-                        if let Some((_, a)) = orig.iter().find(|(i, _)| *i == anchor) {
-                            let end = snap_tick(to_tick(pos.x), true, &edges).max(a.start as i64 + 1);
+                        // a plain press changes nothing: a length is dragged out only once the pointer has really moved
+                        // (the nearest grid line under a resting pointer can be the start of the note itself)
+                        let moved = ui.input(|i| i.pointer.press_origin()).is_some_and(|origin| origin.distance(pos) > 4.0)
+                            || orig.iter().any(|(i, o)| pat.notes.get(*i).is_some_and(|n| n.len != o.len));
+                        if let Some((_, a)) = orig.iter().find(|(i, _)| *i == anchor).filter(|_| moved) {
+                            // never shorter than one grid step (or than the note already was, if it was shorter)
+                            let end = snap_tick(to_tick(pos.x), true, &edges).max(a.start as i64 + unit.min(a.len as i64).max(1));
                             let delta = end - (a.start + a.len) as i64;
                             for (i, o) in &orig {
                                 if *i < pat.notes.len() {
@@ -1865,7 +2082,7 @@ fn radial_menu(ui: &mut Ui, project: &mut Project, st: &mut RollState) {
         ("Glow", CYAN()),
         ("Ripple", TEAL_HI()),
         ("Fill off", MID()),
-        (if st.track == Track::Bass808 { "Slide" } else { "Copy" }, AMBER),
+        (if st.track == Track::Bass808 { "Slide" } else if landscape_ocean() { "Копия" } else { "Copy" }, AMBER),
         ("Delete", RED),
     ];
     let (r0, r1) = (26.0f32, 84.0f32);
@@ -1890,7 +2107,7 @@ fn radial_menu(ui: &mut Ui, project: &mut Project, st: &mut RollState) {
         let fill = if on { col.linear_multiply(0.85) } else { PANEL2() };
         sector(&pt, c, r0, r1, a0 + 0.02, a1 - 0.02, fill, col.linear_multiply(0.7));
         let am = (a0 + a1) * 0.5;
-        pt.text(c + vec2(am.cos(), am.sin()) * (r0 + r1) * 0.5, Align2::CENTER_CENTER, *label, FontId::proportional(11.5), if on { Color32::WHITE } else { TEXT() });
+        pt.text(c + vec2(am.cos(), am.sin()) * (r0 + r1) * 0.5, Align2::CENTER_CENTER, ru(label), FontId::proportional(11.5), if on { Color32::WHITE } else { TEXT() });
     }
     pt.circle_filled(c, r0 - 3.0, PANEL3());
     pt.text(c, Align2::CENTER_CENTER, "x", FontId::proportional(12.0), DIM());
@@ -1960,7 +2177,7 @@ fn sector(p: &egui::Painter, c: Pos2, r0: f32, r1: f32, a0: f32, a1: f32, fill: 
 /// Circle of fifths: click a key, hear and insert the diatonic chords of the key.
 fn circle_window(ctx: &egui::Context, key_root: &mut u8, key_scale: &mut usize, pat: &mut Pattern, st: &mut RollState, shared: &Shared) {
     let mut open = st.circle_open;
-    egui::Window::new("Circle of Fifths").open(&mut open).resizable(false).default_width(300.0).show(ctx, |ui| {
+    egui::Window::new(ru("Circle of Fifths")).open(&mut open).resizable(false).default_width(300.0).show(ctx, |ui| {
         let size = 270.0;
         let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
         let c = rect.center();
@@ -2018,11 +2235,11 @@ fn circle_window(ctx: &egui::Context, key_root: &mut u8, key_scale: &mut usize, 
         }
         let (kr, ks) = (*key_root, *key_scale);
         let tones: Vec<&str> = theory::SCALES[ks].1.iter().map(|s| theory::pc_name(kr, ks, kr + s)).collect();
-        ui.label(egui::RichText::new(format!("Notes: {}", tones.join("  "))).color(DIM()));
+        ui.label(egui::RichText::new(format!("{}: {}", ru("Notes"), tones.join("  "))).color(DIM()));
         ui.separator();
         ui.horizontal(|ui| {
-            section_label(ui, "CHORDS OF THE KEY");
-            ui.checkbox(&mut st.sevenths, "7ths");
+            section_label(ui, ru("CHORDS OF THE KEY"));
+            ui.checkbox(&mut st.sevenths, ru("7ths"));
         });
         ui.label(RichText_dim("hold to hear - click to insert at the cursor line"));
         let n = theory::SCALES[ks].1.len().min(7);
@@ -2067,7 +2284,7 @@ fn circle_window(ctx: &egui::Context, key_root: &mut u8, key_scale: &mut usize, 
 
 #[allow(non_snake_case)]
 fn RichText_dim(s: &str) -> egui::RichText {
-    egui::RichText::new(s).color(DIM()).size(11.0)
+    egui::RichText::new(ru(s)).color(DIM()).size(11.0)
 }
 
 fn snap_name(s: u32) -> &'static str {
@@ -2174,7 +2391,7 @@ fn shape_values(st: &mut RollState, pat: &mut Pattern, param: u8, kind: u8) {
     let (a, b) = (st.ramp_from, st.ramp_to);
     let n = idx.len();
     let old: Vec<f32> = idx.iter().map(|&i| lane_get(&pat.notes[i], param)).collect();
-    let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(1) | 1;
+    let mut seed = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(1) | 1;
     for (k, &i) in idx.iter().enumerate() {
         let u = if n < 2 { 0.0 } else { k as f32 / (n - 1) as f32 };
         let v = match kind {
@@ -2228,7 +2445,7 @@ fn tool_btn(ui: &mut Ui, icon: u8, active: bool, tip: &str) -> bool {
             p.add(egui::Shape::line((0..=8).map(|k| { let a = -0.9 + 1.8 * k as f32 / 8.0; c + vec2(2.0 + 4.0 * a.cos(), 4.5 * a.sin()) }).collect(), s));
         }
     }
-    resp.on_hover_text(tip).clicked()
+    resp.on_hover_text(ru(tip)).clicked()
 }
 
 fn lane_get(n: &Note, p: u8) -> f32 {
@@ -2271,7 +2488,7 @@ fn lane_default(p: u8) -> f32 {
 fn inspector(ui: &mut Ui, st: &mut RollState, project: &mut Project, cur: usize) {
     ui.horizontal(|ui| {
         for (i, n) in ["Note", "Channel", "Track"].into_iter().enumerate() {
-            ui.selectable_value(&mut st.side_tab, i as u8, n);
+            ui.selectable_value(&mut st.side_tab, i as u8, ru(n));
         }
     });
     ui.add_space(6.0);
@@ -2310,9 +2527,9 @@ fn card_titled(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) -> bool {
     let mut reset = false;
     side_card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(title).strong().size(13.0));
+            ui.label(egui::RichText::new(ru(title)).strong().size(13.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Reset").on_hover_text("Back to the defaults").clicked() {
+                if ui.small_button(ru("Reset")).on_hover_text(ru("Back to the defaults")).clicked() {
                     reset = true;
                 }
             });
@@ -2330,13 +2547,13 @@ fn note_tab(ui: &mut Ui, st: &mut RollState, project: &mut Project, cur: usize) 
     side_card(ui, |ui| {
         let pat = &mut project.patterns[cur];
         let Some(&first_i) = sel.first() else {
-            ui.label(egui::RichText::new("Note").strong().size(13.0));
+            ui.label(egui::RichText::new(ru("Note")).strong().size(13.0));
             ui.label(RichText_dim("select a note to edit its values"));
             return;
         };
         let first = pat.notes[first_i];
         let total = pat.len_ticks();
-        ui.label(egui::RichText::new(if sel.len() > 1 { format!("{} notes", sel.len()) } else { "Note".to_string() }).strong().size(13.0));
+        ui.label(egui::RichText::new(if sel.len() > 1 { format!("{} {}", sel.len(), ru("notes")) } else { ru("Note").to_string() }).strong().size(13.0));
         let mut pitch = first.pitch as i32;
         prop_row(ui, "Pitch", |ui| {
             if ui.add(egui::DragValue::new(&mut pitch).range(0..=127).custom_formatter(move |v, _| note_name_in(kr, ks, v as u8))).changed() {
@@ -2362,8 +2579,8 @@ fn note_tab(ui: &mut Ui, st: &mut RollState, project: &mut Project, cur: usize) 
             let r = ui.add(
                 egui::DragValue::new(&mut len)
                     .range(1..=total as i32)
-                    .custom_formatter(|v, _| { let n = v as u32; if len_name(n) != "custom" { len_name(n).to_string() } else { format!("{n} t") } })
-                    .custom_parser(|t| match t.trim() { "1/64" => Some(6.0), "1/32" => Some(12.0), "1/16" => Some(24.0), "1/8" => Some(48.0), "1/4" => Some(96.0), "1/2" => Some(192.0), "1 bar" => Some(384.0), x => x.trim_end_matches('t').trim().parse().ok() }),
+                    .custom_formatter(|v, _| { let n = v as u32; if len_name(n) != "custom" { ru(len_name(n)).to_string() } else { format!("{n} t") } })
+                    .custom_parser(|t| match t.trim() { "1/64" => Some(6.0), "1/32" => Some(12.0), "1/16" => Some(24.0), "1/8" => Some(48.0), "1/4" => Some(96.0), "1/2" => Some(192.0), "1 bar" | "1 такт" => Some(384.0), "2 bars" | "2 такта" => Some(768.0), x => x.trim_end_matches('t').trim().parse().ok() }),
             );
             if r.changed() {
                 for &i in &sel {
@@ -2431,7 +2648,7 @@ fn note_tab(ui: &mut Ui, st: &mut RollState, project: &mut Project, cur: usize) 
             });
             let mut slide = first.slide;
             prop_row(ui, "Slide", |ui| {
-                if ui.checkbox(&mut slide, "").on_hover_text("Glide from the previous note (808 and compatible instruments)").changed() {
+                if ui.checkbox(&mut slide, "").on_hover_text(ru("Glide from the previous note (808 and compatible instruments)")).changed() {
                     for &i in &sel {
                         pat.notes[i].slide = slide;
                     }
@@ -2451,9 +2668,9 @@ fn note_tab(ui: &mut Ui, st: &mut RollState, project: &mut Project, cur: usize) 
     // ---- Quantize
     let reset = card_titled(ui, "Quantize", |ui| {
         prop_row(ui, "Grid", |ui| {
-            egui::ComboBox::from_id_salt("insp_snap").width(90.0).selected_text(snap_name(st.snap)).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("insp_snap").width(90.0).selected_text(ru(snap_name(st.snap))).show_ui(ui, |ui| {
                 for s in [96u32, 48, 24, 12, 6] {
-                    ui.selectable_value(&mut st.snap, s, snap_name(s));
+                    ui.selectable_value(&mut st.snap, s, ru(snap_name(s)));
                 }
             });
         });
@@ -2461,7 +2678,7 @@ fn note_tab(ui: &mut Ui, st: &mut RollState, project: &mut Project, cur: usize) 
             ui.spacing_mut().slider_width = 90.0;
             ui.add(egui::Slider::new(&mut st.qstrength, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
         });
-        if ui.button("Quantize  (Alt+Q)").clicked() {
+        if ui.button(ru("Quantize  (Alt+Q)")).clicked() {
             st.quantize(&mut project.patterns[cur]);
         }
     });
@@ -2479,9 +2696,9 @@ fn note_tab(ui: &mut Ui, st: &mut RollState, project: &mut Project, cur: usize) 
             });
         });
         prop_row(ui, "Scale", |ui| {
-            egui::ComboBox::from_id_salt("insp_scale").width(110.0).selected_text(theory::SCALES[ks].0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("insp_scale").width(110.0).selected_text(ru(theory::SCALES[ks].0)).show_ui(ui, |ui| {
                 for (i, (n, _)) in theory::SCALES.iter().enumerate() {
-                    ui.selectable_value(&mut project.key_scale, i, *n);
+                    ui.selectable_value(&mut project.key_scale, i, ru(n));
                 }
             });
         });
@@ -2493,9 +2710,9 @@ fn note_tab(ui: &mut Ui, st: &mut RollState, project: &mut Project, cur: usize) 
     // ---- Chord
     let reset = card_titled(ui, "Chord", |ui| {
         prop_row(ui, "Type", |ui| {
-            egui::ComboBox::from_id_salt("insp_chord").width(110.0).selected_text(CHORDS[st.chord.min(CHORDS.len() - 1)].0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("insp_chord").width(110.0).selected_text(ru(CHORDS[st.chord.min(CHORDS.len() - 1)].0)).show_ui(ui, |ui| {
                 for (i, (n, _)) in CHORDS.iter().enumerate() {
-                    ui.selectable_value(&mut st.chord, i, *n);
+                    ui.selectable_value(&mut st.chord, i, ru(n));
                 }
             });
         });
@@ -2514,15 +2731,15 @@ fn channel_tab(ui: &mut Ui, st: &mut RollState, project: &mut Project) {
         Track::Drums => 0,
     };
     side_card(ui, |ui| {
-        section_label(ui, "INSTRUMENT CHANNEL");
+        section_label(ui, ru("INSTRUMENT CHANNEL"));
         ui.label(egui::RichText::new(st.track.name()).strong().color(track_color(st.track)));
         let c = &mut project.channels[ch];
-        ui.add(egui::Slider::new(&mut c.volume, 0.0..=1.5).text("Volume"));
-        ui.add(egui::Slider::new(&mut c.pan, -1.0..=1.0).text("Pan"));
-        ui.add(egui::Slider::new(&mut c.delay_send, 0.0..=1.0).text("Delay send"));
+        ui.add(egui::Slider::new(&mut c.volume, 0.0..=1.5).text(ru("Volume")));
+        ui.add(egui::Slider::new(&mut c.pan, -1.0..=1.0).text(ru("Pan")));
+        ui.add(egui::Slider::new(&mut c.delay_send, 0.0..=1.0).text(ru("Delay send")));
         ui.horizontal(|ui| {
-            ui.toggle_value(&mut c.mute, "Mute");
-            ui.toggle_value(&mut c.solo, "Solo");
+            super::toggle_button(ui, &mut c.mute, ru("Mute"));
+            super::toggle_button(ui, &mut c.solo, ru("Solo"));
             super::mixer_ui::output_picker(ui, "insp_ch_out", &mut c.output);
         });
     });
@@ -2530,24 +2747,24 @@ fn channel_tab(ui: &mut Ui, st: &mut RollState, project: &mut Project) {
 
 fn track_tab(ui: &mut Ui, st: &mut RollState, project: &mut Project) {
     side_card(ui, |ui| {
-        section_label(ui, "PLAYLIST TRACK");
+        section_label(ui, ru("PLAYLIST TRACK"));
         let Some(t) = project.arrangement.tracks.get_mut(st.lane) else {
             ui.label(RichText_dim("open the editor from a Playlist clip"));
             return;
         };
         ui.text_edit_singleline(&mut t.name);
         ui.horizontal(|ui| {
-            ui.toggle_value(&mut t.mute, "Mute");
-            ui.toggle_value(&mut t.solo, "Solo");
-            ui.toggle_value(&mut t.arm, "Rec");
+            super::toggle_button(ui, &mut t.mute, ru("Mute"));
+            super::toggle_button(ui, &mut t.solo, ru("Solo"));
+            super::toggle_button(ui, &mut t.arm, ru("Rec"));
         });
-        ui.add(egui::Slider::new(&mut t.transpose, -24..=24).text("Transpose"));
-        ui.add(egui::Slider::new(&mut t.volume, 0.0..=1.5).text("Level"));
+        ui.add(egui::Slider::new(&mut t.transpose, -24..=24).text(ru("Transpose")));
+        ui.add(egui::Slider::new(&mut t.volume, 0.0..=1.5).text(ru("Level")));
         ui.horizontal(|ui| {
-            ui.label("Output");
+            ui.label(ru("Output"));
             super::mixer_ui::output_picker(ui, "insp_trk_out", &mut t.output);
         });
-        ui.checkbox(&mut t.sidechain_src, "Sidechain source");
+        ui.checkbox(&mut t.sidechain_src, ru("Sidechain source"));
     });
 }
 
@@ -2586,21 +2803,21 @@ fn automation_panel(ui: &mut Ui, st: &mut RollState, pat: &mut Pattern) {
     let param = st.lane_param;
     let mut idx = st.targets(pat);
     idx.sort_by_key(|&i| pat.notes[i].start);
-    let scope = if st.selected.is_empty() { "all notes of the track".to_string() } else { format!("{} selected notes", idx.len()) };
+    let scope = if st.selected.is_empty() { "all notes of the track".to_string() } else { format!("{} {}", idx.len(), ru("selected notes")) };
     let get = |n: &Note| lane_get(n, param);
     let put = |n: &mut Note, v: f32| lane_put(n, param, v);
     side_card(ui, |ui| {
-        section_label(ui, "NOTE AUTOMATION");
+        section_label(ui, ru("NOTE AUTOMATION"));
         ui.horizontal(|ui| {
             for (n, v) in [("Velocity", 0u8), ("Pan", 2), ("Chance", 1)] {
-                ui.selectable_value(&mut st.lane_param, v, n);
+                ui.selectable_value(&mut st.lane_param, v, ru(n));
             }
         });
         ui.label(RichText_dim(match param { 0 => "how hard each note plays", 2 => "left / right position of each note", _ => "how often each note plays (100 % = always)" }));
         ui.label(RichText_dim(&scope));
     });
     side_card(ui, |ui| {
-        section_label(ui, "VALUE");
+        section_label(ui, ru("VALUE"));
         if idx.is_empty() {
             ui.label(RichText_dim("no notes on this track yet"));
             return;
@@ -2614,9 +2831,9 @@ fn automation_panel(ui: &mut Ui, st: &mut RollState, pat: &mut Pattern) {
         }
     });
     side_card(ui, |ui| {
-        section_label(ui, "SHAPE OVER TIME");
-        ui.add(egui::Slider::new(&mut st.ramp_from, 0.0..=1.0).text("From").show_value(false));
-        ui.add(egui::Slider::new(&mut st.ramp_to, 0.0..=1.0).text("To").show_value(false));
+        section_label(ui, ru("SHAPE OVER TIME"));
+        ui.add(egui::Slider::new(&mut st.ramp_from, 0.0..=1.0).text(ru("From")).show_value(false));
+        ui.add(egui::Slider::new(&mut st.ramp_to, 0.0..=1.0).text(ru("To")).show_value(false));
         if idx.len() < 2 {
             ui.label(RichText_dim("select two or more notes"));
             return;
@@ -2633,22 +2850,22 @@ fn automation_panel(ui: &mut Ui, st: &mut RollState, pat: &mut Pattern) {
             }
         };
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Line").on_hover_text("Straight ramp from -> to").clicked() {
+            if ui.button(ru("Line")).on_hover_text(ru("Straight ramp from -> to")).clicked() {
                 apply(&|u, _| a + (b - a) * u);
             }
-            if ui.button("Curve").on_hover_text("Smooth S-curve from -> to").clicked() {
+            if ui.button(ru("Curve")).on_hover_text(ru("Smooth S-curve from -> to")).clicked() {
                 apply(&|u, _| a + (b - a) * u * u * (3.0 - 2.0 * u));
             }
-            if ui.button("Swell").on_hover_text("From -> to -> from, like a breath").clicked() {
+            if ui.button(ru("Swell")).on_hover_text(ru("From -> to -> from, like a breath")).clicked() {
                 apply(&|u, _| a + (b - a) * (u * std::f32::consts::PI).sin());
             }
-            if ui.button("Random").on_hover_text("Random values between from and to").clicked() {
+            if ui.button(ru("Random")).on_hover_text(ru("Random values between from and to")).clicked() {
                 apply(&|_, n| {
                     let h = (n.start.wrapping_mul(2654435761) ^ (n.pitch as u32).wrapping_mul(40503)) >> 8;
                     a.min(b) + (a - b).abs() * ((h % 1000) as f32 / 1000.0)
                 });
             }
-            if ui.button("Reset").on_hover_text("Velocity 100 / chance 100 %").clicked() {
+            if ui.button(ru("Reset")).on_hover_text(ru("Velocity 100 / chance 100 %")).clicked() {
                 apply(&|_, _| lane_default(param));
             }
         });

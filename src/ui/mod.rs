@@ -5,6 +5,7 @@ mod devices_ui;
 pub mod browser;
 pub mod browser_panel;
 pub mod instruments_ui;
+mod lang;
 pub mod library;
 pub mod mixer_ui;
 pub mod roll_ui;
@@ -16,7 +17,10 @@ pub mod session_ui;
 pub mod theme;
 pub mod track_ui;
 pub mod widgets;
+mod rec_session;
 mod mobile;
+mod desktop_layout;
+pub use mobile::CRASH_FILE;
 mod navigation;
 mod account_ui;
 mod transport_ui;
@@ -35,13 +39,14 @@ use crate::project::Project;
 use crate::sequencer::*;
 use crossbeam_channel::{unbounded, Receiver};
 use egui::{pos2, vec2, Color32, Key, RichText, Stroke};
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
 use crate::rfd;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use theme::*;
+use lang::{edge_rr, fs, rr, ru, state_button, toggle_button};
 use widgets::*;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -126,6 +131,11 @@ fn process_memory_mb() -> f32 {
     0.0
 }
 
+fn default_hub_dir() -> PathBuf {
+    let base = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    base.join("Documents").join("Winteria Projects")
+}
+
 /// Folder where the hub keeps its projects.
 fn hub_dir() -> PathBuf {
     // a chosen sync folder (a cloud-drive / Syncthing folder shared by the PC and the phone) wins
@@ -135,16 +145,7 @@ fn hub_dir() -> PathBuf {
             return p;
         }
     }
-    #[cfg(target_os = "android")]
-    {
-        // shared storage, so the phone and a synced folder see the same projects (needs the "all files" permission)
-        let d = PathBuf::from("/storage/emulated/0/Documents/WYNTERIA Projects");
-        if std::fs::create_dir_all(&d).is_ok() {
-            return d;
-        }
-    }
-    let base = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let d = base.join("Documents").join("SYNTHESIA Projects");
+    let d = default_hub_dir();
     let _ = std::fs::create_dir_all(&d);
     d
 }
@@ -164,8 +165,22 @@ fn set_sync_folder(p: Option<&std::path::Path>) {
 /// Every project the hub knows: the hub folder, the Documents folder and the recent list, newest first.
 fn hub_projects(recent: &[PathBuf]) -> Vec<(PathBuf, std::time::SystemTime, u64)> {
     let hub = hub_dir();
+    // Keep the built-in folders visible even after the user picks a sync folder.
+    let original = default_hub_dir();
+    let legacy = original.with_file_name("SYNTHESIA Projects");
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut projects = crate::web::projects(&hub);
+        for dir in [&original, &legacy] {
+            if dir != &hub {
+                projects.extend(crate::web::projects(dir));
+            }
+        }
+        projects.sort_by_key(|(_, saved, _)| std::cmp::Reverse(*saved));
+        return projects;
+    }
     let mut files: Vec<PathBuf> = Vec::new();
-    for dir in [Some(hub.clone()), hub.parent().map(|p| p.to_path_buf())].into_iter().flatten() {
+    for dir in [Some(hub.as_path()), Some(original.as_path()), Some(legacy.as_path()), hub.parent(), original.parent()].into_iter().flatten() {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
                 let p = e.path();
@@ -193,10 +208,19 @@ fn hub_projects(recent: &[PathBuf]) -> Vec<(PathBuf, std::time::SystemTime, u64)
 
 /// Full-window dark splash in the Windows 11 style: a ring of dots that fan out, speed round and gather again, text underneath.
 fn splash(ctx: &egui::Context, id: &str, sub: &str) {
+    let mut sub = sub.to_owned();
+    if landscape_ocean() {
+        for (from, to) in [("→ new audio track", "→ новая аудиодорожка"), ("Selected clips", "Выделенные клипы"),
+            ("Playlist mix", "Весь плейлист"), ("Your song is being rendered to a WAV file", "Песня сохраняется в WAV")] {
+            sub = sub.replace(from, to);
+        }
+    }
     let screen = ctx.screen_rect();
     egui::Area::new(egui::Id::new(id)).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
         let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
-        ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(215));
+        let album = landscape_ocean();
+        ui.painter().rect_filled(rect, 0.0, if album { BG().gamma_multiply(0.92) } else { Color32::from_black_alpha(215) });
+        let dot = if album { TEAL() } else { Color32::WHITE };
         let c = rect.center() - egui::vec2(0.0, 24.0);
         let t = ui.input(|i| i.time) as f32;
         let (period, travel, gap) = (2.6_f32, 1.7_f32, 0.11_f32);
@@ -206,11 +230,17 @@ fn splash(ctx: &egui::Context, id: &str, sub: &str) {
             let a = -std::f32::consts::FRAC_PI_2 + e * std::f32::consts::TAU;
             let fade = if u <= 0.0 || u >= 1.0 { 0.0 } else { (u.min(1.0 - u) * 8.0).min(1.0) };
             let p = c + egui::vec2(a.cos(), a.sin()) * 22.0;
-            ui.painter().circle_filled(p, 3.6 - k as f32 * 0.25, Color32::from_white_alpha((255.0 * fade) as u8));
+            ui.painter().circle_filled(p, 3.6 - k as f32 * 0.25, dot.gamma_multiply(fade));
         }
-        ui.painter().text(rect.center() + egui::vec2(0.0, 48.0), egui::Align2::CENTER_CENTER, "Rendering...", egui::FontId::proportional(20.0), Color32::WHITE);
-        ui.painter().text(rect.center() + egui::vec2(0.0, 76.0), egui::Align2::CENTER_CENTER, sub, egui::FontId::proportional(13.0), Color32::from_white_alpha(170));
+        ui.painter().text(rect.center() + egui::vec2(0.0, 48.0), egui::Align2::CENTER_CENTER, if album { "Свожу в аудио…" } else { "Rendering..." }, egui::FontId::proportional(20.0), if album { TEXT() } else { Color32::WHITE });
+        ui.painter().text(rect.center() + egui::vec2(0.0, 76.0), egui::Align2::CENTER_CENTER, sub, egui::FontId::proportional(13.0), if album { DIM() } else { Color32::from_white_alpha(170) });
     });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct TrackRender {
+    source_name: String,
+    result: Receiver<Result<Option<(Project, usize)>, String>>,
 }
 
 struct ExportUi {
@@ -259,11 +289,11 @@ pub struct VinteriaApp {
     sent_lane: usize,
     /// how many times a split-off channel clip is repeated in the Playlist
     split_repeat: u32,
-    last_auto_check: std::time::Instant,
+    last_auto_check: web_time::Instant,
     /// undo history: snapshots of the project before an edit (edits within 0.4 s are one step)
     undo: Vec<Arc<Project>>,
     redo: Vec<Arc<Project>>,
-    last_undo: std::time::Instant,
+    last_undo: web_time::Instant,
     undo_skip: bool,
     /// the Piano Roll page exists only after a MIDI track (or a Channel Rack sound) was picked
     roll_tab: bool,
@@ -275,20 +305,23 @@ pub struct VinteriaApp {
     /// Retrospective Record: the notes played so far (the keyboard / MIDI), kept even while not recording
     retro: Vec<crate::project::RetroNote>,
     retro_held: HashMap<u8, (f64, u8)>,
-    started: std::time::Instant,
+    started: web_time::Instant,
     /// the project as it was last saved / opened (what "unsaved changes" are measured against)
     saved: Arc<Project>,
-    last_autosave: std::time::Instant,
+    last_autosave: web_time::Instant,
     /// start of the logo splash shown when the program opens
-    splash: std::time::Instant,
-    /// tab of the phone layout
+    splash: Option<web_time::Instant>,
+    /// phone layout: dock tab (0 Projects, 1 Studio, 2 Settings, 3 Profile) and the section picked in the icon rail
     m_tab: usize,
-    /// true when the user entered a project (DAW screen); false = hub/launcher
-    m_daw: bool,
+    desktop_layout: desktop_layout::DesktopLayout,
+    m_sec: usize,
+    m_export: mobile::MobileExport,
+    #[cfg(not(target_arch = "wasm32"))]
+    track_render: Option<TrackRender>,
     /// waveform of the whole arrangement (signature it was rendered for, peaks), the render in flight and the one waiting
     song_wave: Option<(u64, Vec<f32>)>,
     song_rx: Option<Receiver<(u64, Vec<f32>)>>,
-    song_pending: Option<(u64, std::time::Instant)>,
+    song_pending: Option<(u64, web_time::Instant)>,
     hub_cache: Option<Vec<(PathBuf, std::time::SystemTime, u64)>>,
     last_sel_lane: usize,
     dock_prev: Tab,
@@ -299,33 +332,45 @@ pub struct VinteriaApp {
     arr: arrangement_ui::ArrState,
     lib: library::Library,
     viz: visualizer::VizState,
+    /// "Запись экрана" while it runs
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    screen_rec: Option<crate::screen_rec::ScreenRecorder>,
     inst: instruments_ui::Inst,
     show_help: bool,
     browser_open: bool,
     account_open: bool,
     /// the exe this live copy was started from and its time stamp: a new build replaces it and the program restarts into it
     live_origin: Option<(PathBuf, std::time::SystemTime)>,
+    #[cfg(not(target_os = "android"))]
     updater: crate::updater::Updater,
-    update_seen: Option<(std::time::SystemTime, std::time::Instant)>,
-    last_update_check: std::time::Instant,
+    #[cfg(target_os = "android")]
+    pub(crate) android_updater: Option<crate::android_update::Updater>,
+    update_seen: Option<(std::time::SystemTime, web_time::Instant)>,
+    last_update_check: web_time::Instant,
     export: ExportUi,
     path: Option<PathBuf>,
     status: String,
     /// short notices at the bottom centre: (text, born, kind 0 info / 1 done / 2 problem)
-    toasts: Vec<(String, std::time::Instant, u8)>,
+    toasts: Vec<(String, web_time::Instant, u8)>,
     last_status: String,
     record: bool,
     /// what the record button captures: 0 notes (keyboard / MIDI), 1 audio (input device), 2 both
     rec_mode: u8,
+    /// what the record button of the PC workspace records, and the take that is running
+    rec: rec_session::RecSession,
     recorder: crate::audio_rec::AudioRecorder,
     /// song position (ticks) where the audio recording began
     rec_from: u32,
+    #[cfg(target_arch = "wasm32")]
+    voice_lane: usize,
     octave: i32,
     live_track: Track,
     key_held: HashMap<Key, u8>,
     rec_held: HashMap<u8, (u32, u32)>,
     meters: [[f32; 2]; NUM_STRIPS + 1],
     show_audio: bool,
+    /// listening correction of the live output (headphones, EQ); not a part of the project
+    listening: crate::audio_engine::monitor::Settings,
     buffer_sel: u32,
     rate_sel: u32,
     dev_sel: String,
@@ -333,7 +378,9 @@ pub struct VinteriaApp {
 
 impl VinteriaApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::boot_log("theme");
         theme::apply(&cc.egui_ctx);
+        crate::boot_log("project");
         let mut project = Project::default();
         project.arrangement.tracks = crate::arrangement::Arrangement::starter_tracks();
         let mut lib = library::Library::new();
@@ -342,7 +389,9 @@ impl VinteriaApp {
         project.adopt_track_params();
         let published = Arc::new(project.clone());
         let shared = Shared::new(Arc::clone(&published));
-        let audio = AudioIo::new(Arc::clone(&shared));
+        crate::boot_log(if crate::safe_mode() { "audio skipped (safe mode)" } else { "audio open" });
+        let audio = if crate::safe_mode() { AudioIo::silent(Arc::clone(&shared)) } else { AudioIo::new(Arc::clone(&shared)) };
+        crate::boot_log("audio ready, midi");
         let midi = MidiIn::new(Arc::clone(&shared));
         let status = match &audio.error {
             Some(e) => e.clone(),
@@ -358,9 +407,9 @@ impl VinteriaApp {
             project,
             retro: Vec::new(),
             retro_held: HashMap::new(),
-            started: std::time::Instant::now(),
+            started: web_time::Instant::now(),
             saved: Arc::clone(&published),
-            last_autosave: std::time::Instant::now(),
+            last_autosave: web_time::Instant::now(),
             published,
             shared,
             audio,
@@ -379,18 +428,22 @@ impl VinteriaApp {
             rack_mode: 0,
             sent_lane: usize::MAX,
             split_repeat: 4,
-            last_auto_check: std::time::Instant::now().checked_sub(std::time::Duration::from_secs(60)).unwrap_or_else(std::time::Instant::now),
+            last_auto_check: web_time::Instant::now().checked_sub(std::time::Duration::from_secs(60)).unwrap_or_else(web_time::Instant::now),
             undo: vec![],
             redo: vec![],
-            last_undo: std::time::Instant::now(),
+            last_undo: web_time::Instant::now(),
             undo_skip: false,
             roll_tab: false,
             recent: std::fs::read_to_string("recent_projects.txt").map(|t| t.lines().map(PathBuf::from).filter(|p| p.exists()).collect()).unwrap_or_default(),
             show_projects: false,
             hub_open: false,
-            splash: std::time::Instant::now(),
-            m_tab: 0,
-            m_daw: false,
+            splash: None,
+            m_tab: 4,
+            desktop_layout: desktop_layout::DesktopLayout::load(),
+            m_sec: 0,
+            m_export: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            track_render: None,
             song_wave: None,
             song_rx: None,
             song_pending: None,
@@ -404,14 +457,19 @@ impl VinteriaApp {
             arr: arrangement_ui::ArrState::new(),
             lib,
             viz: visualizer::VizState::new(),
+            #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+            screen_rec: None,
             inst: instruments_ui::Inst::Poly,
             show_help: false,
             browser_open: true,
             account_open: false,
             live_origin,
+            #[cfg(not(target_os = "android"))]
             updater: crate::updater::Updater::new(),
+            #[cfg(target_os = "android")]
+            android_updater: None,
             update_seen: None,
-            last_update_check: std::time::Instant::now(),
+            last_update_check: web_time::Instant::now(),
             export: ExportUi { open: false, rate: 44100, depth: BitDepth::Pcm24, bars: 8, tail: 2.0, song: true, only_picked: false, pick: Vec::new(), rx: None, result: String::new(), path: None },
             path: None,
             status,
@@ -420,13 +478,17 @@ impl VinteriaApp {
             record: false,
             rec_mode: 0,
             recorder: Default::default(),
+            rec: Default::default(),
             rec_from: 0,
+            #[cfg(target_arch = "wasm32")]
+            voice_lane: 0,
             octave: 4,
             live_track: Track::Synth,
             key_held: HashMap::new(),
             rec_held: HashMap::new(),
             meters: [[0.0; 2]; NUM_STRIPS + 1],
             show_audio: false,
+            listening: crate::audio_engine::monitor::load(),
             buffer_sel: 512,
             rate_sel,
             dev_sel,
@@ -451,7 +513,7 @@ impl VinteriaApp {
                 } else {
                     0
                 };
-                self.toasts.push((text, std::time::Instant::now(), kind));
+                self.toasts.push((text, web_time::Instant::now(), kind));
                 if self.toasts.len() > 3 {
                     self.toasts.remove(0);
                 }
@@ -464,26 +526,88 @@ impl VinteriaApp {
         }
     }
 
-    /// "Render this track to audio": a full-screen dimmed splash with a spinner while the render runs.
-    /// The job is queued by the Playlist's track menu; the first frame only shows the splash, the next one renders.
-    fn render_overlay(&mut self, ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_overlay(&mut self, ctx: &egui::Context) -> bool {
         let id = egui::Id::new("render_job");
-        let Some((lane, phase)) = ctx.data(|d| d.get_temp::<(usize, u8)>(id)) else { return };
-        let name = self.project.arrangement.tracks.get(lane).map(|t| t.name.clone()).unwrap_or_default();
-        splash(ctx, "render_splash", &format!("{name} is being rendered to a new audio track"));
-        ctx.request_repaint();
-        if phase == 0 {
-            ctx.data_mut(|d| d.insert_temp(id, (lane, 1u8)));
-            return;
+        if let Some(job) = self.track_render.as_ref() {
+            let result = match job.result.try_recv() {
+                Ok(result) => result,
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    splash(ctx, "render_splash", &format!("{} → new audio track", job.source_name));
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    return true;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => Err("Rendering stopped unexpectedly".into()),
+            };
+            self.track_render = None;
+            self.arr.msg = match result {
+                Ok(Some((project, lane))) => {
+                    if self.is_mobile() {
+                        self.m_playlist_undo_step();
+                    }
+                    self.project = project;
+                    if self.is_mobile() {
+                        self.arr.sel_lane = lane;
+                        self.arr.sel_clip = Some(self.project.arrangement.clips.len() - 1);
+                        self.arr.sel.clear();
+                        let start = self.project.arrangement.clips.last().map_or(0, |clip| clip.start);
+                        ctx.data_mut(|d| {
+                            d.insert_temp(egui::Id::new("m_playlist_reveal_track"), lane);
+                            d.insert_temp(egui::Id::new("m_playlist_reveal_tick"), start);
+                        });
+                    }
+                    self.action_sound(crate::Chime::Done);
+                    let track = &self.project.arrangement.tracks[lane];
+                    let others_off = self.project.arrangement.tracks.iter().enumerate().any(|(other, track)| other != lane && track.mute);
+                    if landscape_ocean() && track.rendered_mix && !others_off {
+                        format!("Готово: аудио на дорожке {}, исходные клипы выключены", track.name)
+                    } else if landscape_ocean() && track.rendered_mix {
+                        format!("Микс на дорожке {}. Остальные дорожки выключены кнопкой M", track.name)
+                    } else { format!("Rendered to {}", track.name) }
+                }
+                Ok(None) => "Nothing audible to render".into(),
+                Err(error) => format!("Render failed: {error}"),
+            };
+            self.status.clone_from(&self.arr.msg);
+            return false;
         }
-        ctx.data_mut(|d| d.remove::<(usize, u8)>(id));
-        let project = &mut self.project;
-        self.arr.msg = match crate::bounce::render_track_to_audio(project, lane) {
-            Ok(Some(n)) => format!("Rendered '{}' to the audio track '{}'", project.arrangement.tracks[lane].name, project.arrangement.tracks[n].name),
-            Ok(None) => "Nothing audible on that track to render".into(),
-            Err(e) => format!("Render failed: {e}"),
+
+        let (target, selection) = ctx.data_mut(|d| (
+            d.remove_temp::<Option<usize>>(id),
+            d.remove_temp::<Vec<usize>>(egui::Id::new("render_selection_job")),
+        ));
+        let Some(target) = target.or_else(|| selection.as_ref().map(|_| None)) else { return false; };
+        let source_name = match target {
+            Some(lane) => {
+                let Some(track) = self.project.arrangement.tracks.get(lane) else { return false };
+                track.name.clone()
+            }
+            None if selection.is_some() => "Selected clips".into(),
+            None => "Playlist mix".into(),
         };
-        self.status = self.arr.msg.clone();
+        let mut project = self.project.clone();
+        let (tx, result) = crossbeam_channel::bounded(1);
+        let worker = std::thread::Builder::new().name("winteria-track-render".into()).spawn(move || {
+            let result = match (target, selection) {
+                (_, Some(indices)) => crate::bounce::render_selection_to_audio(&mut project, &indices),
+                (Some(lane), None) => crate::bounce::render_track_to_audio(&mut project, lane),
+                (None, None) => crate::bounce::render_mix_to_audio(&mut project),
+            }.map(|lane| lane.map(|lane| (project, lane)));
+            let _ = tx.send(result);
+        });
+        match worker {
+            Ok(_) => {
+                splash(ctx, "render_splash", &format!("{source_name} → new audio track"));
+                self.track_render = Some(TrackRender { source_name, result });
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                true
+            }
+            Err(error) => {
+                self.arr.msg = format!("Could not start render: {error}");
+                self.status.clone_from(&self.arr.msg);
+                false
+            }
+        }
     }
 
     /// The dock under the Playlist: Track Settings / Instruments / Track Effects, and the clip editor.
@@ -540,7 +664,7 @@ impl VinteriaApp {
         if self.last_update_check.elapsed() < std::time::Duration::from_millis(1000) {
             return;
         }
-        self.last_update_check = std::time::Instant::now();
+        self.last_update_check = web_time::Instant::now();
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         let Ok(meta) = std::fs::metadata(&orig) else { return };
         let Ok(m) = meta.modified() else { return };
@@ -555,7 +679,7 @@ impl VinteriaApp {
                     self.restart_into(&orig, m);
                 }
             }
-            _ => self.update_seen = Some((m, std::time::Instant::now())),
+            _ => self.update_seen = Some((m, web_time::Instant::now())),
         }
     }
 
@@ -600,7 +724,7 @@ impl VinteriaApp {
         if !self.dirty() || !holds_something {
             return None;
         }
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let name: String = self.project.name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
         let path = backup_dir().join(format!("{name} {secs}.wd"));
         if self.project.save(&path).is_err() {
@@ -615,6 +739,29 @@ impl VinteriaApp {
             }
         }
         Some(path)
+    }
+
+    /// Hand edits to the audio thread (lock-free snapshot swap) and keep the undo history.
+    fn publish_edits(&mut self) {
+        if self.project != *self.published {
+            // Play and a click on a clip change the mode and the selection only: the audio thread needs them, undo does not
+            let view = only_view_changed(&self.published, &self.project);
+            if !view && !self.undo_skip && self.last_undo.elapsed() > std::time::Duration::from_millis(400) {
+                self.undo.push(Arc::clone(&self.published));
+                if self.undo.len() > 100 {
+                    self.undo.remove(0);
+                }
+                self.redo.clear();
+            }
+            if !self.undo_skip && !view {
+                self.last_undo = web_time::Instant::now();
+            }
+            self.undo_skip = false;
+            let snap = Arc::new(self.project.clone());
+            crate::audio_engine::stretch::prepare(&snap);
+            self.shared.project.store(Arc::clone(&snap));
+            self.published = snap;
+        }
     }
 
     fn playing(&self) -> bool {
@@ -651,9 +798,10 @@ impl VinteriaApp {
         if let Some(kit) = crate::templates::template_kit(name) {
             self.lib.apply_kit(&mut self.project, &kit);
         }
-        if let Some(file) = crate::templates::cowbell_sample(name) {
+        // the cowbell pack is not shipped (no third-party samples in the APK): without it the hook stays on the Analog synth
+        if let Some(path) = crate::templates::cowbell_sample_path(name) {
             crate::templates::cowbell_to_sampler(&mut self.project);
-            self.lib.assign_sampler(&mut self.project, &std::path::PathBuf::from("samples").join(file));
+            self.lib.assign_sampler(&mut self.project, &path);
         }
         {
             let lib = &mut self.lib;
@@ -668,8 +816,159 @@ impl VinteriaApp {
         self.status = format!("Template: {name} - press Play (Pattern mode loops the selected pattern, Song mode plays the playlist)");
     }
 
-    /// Logo screen over the program for the first moments, fading out (like the splash of FL Studio / Ableton).
-    fn splash_ui(&self, _ctx: &egui::Context) { }
+    /// Sound of a finished or failed action; silent while the project plays, so it never gets into the music.
+    fn action_sound(&self, kind: crate::Chime) {
+        if !self.playing() {
+            crate::chime(kind);
+        }
+    }
+
+    /// Start-up logo (phone and PC): the ring fills like water, then the W mark and the name appear.
+    fn splash_ui(&mut self, ctx: &egui::Context) -> bool {
+        #[cfg(target_os = "android")]
+        if self.splash.is_none() {
+            if let Some(android) = &self.android_updater {
+                android.play_startup_sound();
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        if self.splash.is_none() {
+            crate::chime(crate::Chime::Start);
+        }
+        // its own clock: a frame that takes long while the program loads must not skip a part of the logo
+        let clock = egui::Id::new("startup_clock");
+        let before = ctx.data(|d| d.get_temp::<f32>(clock)).unwrap_or(0.0);
+        if before.is_infinite() { return false; }
+        let now = web_time::Instant::now();
+        let elapsed = before + now.duration_since(self.splash.replace(now).unwrap_or(now)).as_secs_f32().min(1.0 / 30.0);
+        ctx.data_mut(|d| d.insert_temp(clock, elapsed));
+        let album = landscape_ocean();
+        if album { let (fill, text, edge) = title_bar(); crate::paint_title_bar(fill, text, edge); }
+        let back = if album { BG() } else { Color32::from_rgb(14, 16, 23) };
+        // PC: the logo plays in a small window, which then opens to the whole screen
+        let card = cfg!(not(any(target_os = "android", target_arch = "wasm32"))) && std::env::var("SYNTHESIA_SIZE").is_err();
+        let length = if card { 0.85 } else { 1.50 };
+        let screen = ctx.screen_rect();
+        if elapsed >= length {
+            // the program is drawn under the card's colour, which then melts away
+            let fade_id = egui::Id::new("startup_fade");
+            let reveal_program = || {
+                let start = ctx.data_mut(|d| *d.get_temp_mut_or(fade_id, elapsed));
+                let left = 1.0 - (elapsed - start) / 0.18;
+                if left <= 0.0 {
+                    ctx.data_mut(|d| d.insert_temp(clock, f32::INFINITY));
+                    if card { crate::window_transitions(true); }
+                } else {
+                    ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, fade_id)).rect_filled(screen, 0.0, back.gamma_multiply(left));
+                    ctx.request_repaint();
+                }
+                false
+            };
+            if !card {
+                return reveal_program();
+            }
+            let asked = egui::Id::new("startup_window_opened");
+            if ctx.data(|d| d.get_temp::<bool>(asked)).is_none() {
+                ctx.data_mut(|d| d.insert_temp(asked, true));
+                crate::window_transitions(false);
+                // the title bar comes together with the new size, not a moment later
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(self.desktop_layout != desktop_layout::DesktopLayout::Classic));
+                // the size the window returns to when it is not maximised any more, around the same point of the same screen
+                let size = egui::vec2(1440.0, 900.0);
+                if let Some(now) = ctx.input(|i| i.viewport().outer_rect) {
+                    let corner = now.center() - size * 0.5;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(corner.max(egui::pos2(0.0, 0.0).min(now.min))));
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+            // nothing of the program is drawn into the small window
+            if screen.width() > crate::SPLASH_SIZE[0] + 60.0 || elapsed > length + 0.6 {
+                return reveal_program();
+            }
+            ctx.layer_painter(egui::LayerId::background()).rect_filled(screen, 0.0, back);
+            ctx.request_repaint();
+            return true;
+        }
+
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("startup_splash"),
+        ));
+        painter.rect_filled(screen, 0.0, back);
+
+        let center = screen.center();
+        let radius = (screen.width().min(screen.height()) * 0.13).clamp(20.0, 56.0);
+        let ring_width = radius * 0.065;
+        let accent = if album { TEAL() } else { egui::Color32::from_rgb(167, 156, 255) };
+        let progress = (elapsed / 0.48).clamp(0.0, 1.0);
+        if progress > 0.0 {
+            // up to the middle of the ring, which hides the steps of the edge
+            let inner_radius = radius - ring_width * 0.2;
+            let level = inner_radius * (1.0 - 1.28 * progress);
+            let amplitude = inner_radius * 0.11 * progress.min(1.0) * (1.0 - 0.55 * progress);
+            let surface = if album { tint(BG(), TEAL(), 0.45) } else { egui::Color32::from_rgb(91, 75, 151) };
+            let depth = if album { tint(BG(), TEAL(), 0.14) } else { egui::Color32::from_rgb(36, 33, 72) };
+            let mut water = egui::Mesh::default();
+            const STRIPS: u32 = 64;
+            for i in 0..=STRIPS {
+                // closer together at the sides, where the circle is steep
+                let x = -(std::f32::consts::PI * i as f32 / STRIPS as f32).cos();
+                let extent = inner_radius * (1.0 - x * x).max(0.0).sqrt();
+                let wave = (x * 4.2 - elapsed * 12.0).sin()
+                    + 0.28 * (x * 8.0 + elapsed * 8.0).sin();
+                let y = (level + amplitude * wave).clamp(-extent, extent);
+                water.colored_vertex(center + egui::vec2(x * inner_radius, y), surface);
+                water.colored_vertex(center + egui::vec2(x * inner_radius, extent), depth);
+                if i < STRIPS {
+                    let vertex = 2 * i;
+                    water.add_triangle(vertex, vertex + 1, vertex + 2);
+                    water.add_triangle(vertex + 2, vertex + 1, vertex + 3);
+                }
+            }
+            painter.add(egui::Shape::mesh(water));
+        }
+
+        painter.circle_stroke(
+            center,
+            radius,
+            egui::Stroke::new(ring_width, if album { border() } else { egui::Color32::from_rgb(43, 46, 63) }),
+        );
+        if progress >= 1.0 {
+            painter.circle_stroke(center, radius, egui::Stroke::new(ring_width, accent));
+        } else if progress > 0.0 {
+            let segments = (64.0 * progress).ceil() as usize;
+            let points = (0..=segments)
+                .map(|i| {
+                    let angle = std::f32::consts::TAU * progress * i as f32 / segments as f32
+                        - std::f32::consts::FRAC_PI_2;
+                    center + egui::vec2(angle.cos(), angle.sin()) * radius
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, egui::Stroke::new(ring_width, accent)));
+        }
+
+        let reveal = ((elapsed - 0.48) / 0.18).clamp(0.0, 1.0);
+        if reveal > 0.0 {
+            let alpha = (255.0 * reveal * reveal * (3.0 - 2.0 * reveal)).round() as u8;
+            let points = [(-0.54, -0.25), (-0.30, 0.28), (0.0, -0.17), (0.30, 0.28), (0.54, -0.25)]
+                .into_iter()
+                .map(|(x, y)| center + egui::vec2(x, y) * radius)
+                .collect();
+            let color = egui::Color32::from_rgba_unmultiplied(231, 236, 255, alpha);
+            painter.add(egui::Shape::line(points, egui::Stroke::new(radius * 0.10, color)));
+            painter.text(
+                center + egui::vec2(0.0, radius + 14.0),
+                egui::Align2::CENTER_TOP,
+                "Winteria DAW",
+                egui::FontId::proportional((radius * 0.48).clamp(17.0, 27.0)),
+                color,
+            );
+        }
+
+        ctx.request_repaint();
+        true
+    }
 
     /// Action history: every undo step as a row; a click returns the project to that moment (the later steps stay redoable).
     fn history_ui(&mut self, ui: &mut egui::Ui) {
@@ -714,9 +1013,10 @@ impl VinteriaApp {
         if let Some(kit) = crate::templates::template_kit(name) {
             self.lib.apply_kit(&mut t, &kit);
         }
-        if let Some(file) = crate::templates::cowbell_sample(name) {
+        // the cowbell pack is not shipped (no third-party samples in the APK): without it the hook stays on the Analog synth
+        if let Some(path) = crate::templates::cowbell_sample_path(name) {
             crate::templates::cowbell_to_sampler(&mut t);
-            self.lib.assign_sampler(&mut t, &std::path::PathBuf::from("samples").join(file));
+            self.lib.assign_sampler(&mut t, &path);
         }
         {
             let lib = &mut self.lib;
@@ -733,7 +1033,7 @@ impl VinteriaApp {
             self.redo.push(Arc::new(self.project.clone()));
             self.project = (*prev).clone();
             self.undo_skip = true;
-            self.status = format!("Undo ({} left)", self.undo.len());
+            self.status = format!("Отменено, осталось шагов: {}", self.undo.len());
         }
     }
 
@@ -763,28 +1063,36 @@ impl VinteriaApp {
             self.save_project(false);
         }
         let cmd = "timeout /t 2 /nobreak >nul & cargo build --release & start \"\" target\\release\\VinteriaDaw.exe";
-        match std::process::Command::new("cmd").args(["/C", "start", "Vinteria Daw rebuild", "cmd", "/C", cmd]).spawn() {
+        match std::process::Command::new("cmd").args(["/C", "start", "Winteria DAW rebuild", "cmd", "/C", cmd]).spawn() {
             Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Err(e) => self.status = format!("Restart failed: {e}"),
         }
     }
 
-    /// Save into the hub folder: a new project gets a free name there, a project that already lives there keeps its file.
-    fn save_to_hub(&mut self) {
+    /// Save an open project in place, or give a new project a free name in the hub folder.
+    fn save_to_hub(&mut self) -> bool {
         let dir = hub_dir();
         let stem: String = self.project.name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' }).collect();
         let stem = if stem.trim().is_empty() { "Project".to_string() } else { stem };
         let mut path = dir.join(format!("{stem}.wd"));
         match &self.path {
-            Some(p) if p.parent() == Some(dir.as_path()) => path = p.clone(),
+            // Keep existing projects beside their media, including those in the old SYNTHESIA folder.
+            Some(p) if p.parent().is_some_and(|parent| parent == dir
+                || parent == default_hub_dir()
+                || parent == default_hub_dir().with_file_name("SYNTHESIA Projects")) => path = p.clone(),
             _ => {
                 let mut n = 2;
-                while path.exists() {
+                #[cfg(target_arch = "wasm32")]
+                let exists = |path: &std::path::Path| crate::web::read_project(path).is_ok();
+                #[cfg(not(target_arch = "wasm32"))]
+                let exists = |path: &std::path::Path| path.exists();
+                while exists(&path) {
                     path = dir.join(format!("{stem} {n}.wd"));
                     n += 1;
                 }
             }
         }
+        let original_name = self.project.name.clone();
         if let Some(st) = path.file_stem() {
             self.project.name = st.to_string_lossy().to_string();
         }
@@ -794,8 +1102,14 @@ impl VinteriaApp {
                 self.push_recent(&path);
                 self.path = Some(path);
                 self.hub_cache = None;
+                self.mark_clean();
+                true
             }
-            Err(e) => self.status = format!("Save failed: {e}"),
+            Err(e) => {
+                self.project.name = original_name;
+                self.status = format!("Save failed: {e}");
+                false
+            }
         }
     }
 
@@ -815,14 +1129,14 @@ impl VinteriaApp {
             if age < 90 { "just now".to_string() } else if age < 3600 { format!("{} min ago", age / 60) } else if age < 86400 { format!("{} h ago", age / 3600) } else { format!("{} days ago", age / 86400) }
         };
         // one column, scrolling down: a wide horizontal card for every project
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(BG()).inner_margin(egui::Margin::symmetric(mx, 16.0))).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(mx, 16.0))).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Vinteria Daw").size(26.0).strong().color(TEAL()));
+                ui.label(RichText::new("Winteria DAW").size(26.0).strong().color(TEAL()));
                 ui.label(RichText::new(" BETA 1 ").size(11.0).strong().color(Color32::WHITE).background_color(CYAN()));
-                ui.label(RichText::new(format!("v{}  -  Vinteria Studio  -  project hub", env!("CARGO_PKG_VERSION"))).size(14.0).color(DIM()));
+                ui.label(RichText::new(format!("v{}  -  Winteria Studio  -  project hub", env!("CARGO_PKG_VERSION"))).size(14.0).color(DIM()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Open file...").clicked() {
-                        pick = rfd::FileDialog::new().add_filter("Vinteria Daw project (*.wd)", &["wd", "vpd", "synthesia"]).pick_file().map(Some);
+                        pick = rfd::FileDialog::new().add_filter("Winteria DAW project (*.wd)", &["wd", "vpd", "synthesia"]).pick_file().map(Some);
                     }
                     if self.path.is_some() && ui.button("Back to the program").clicked() {
                         resume = true;
@@ -832,7 +1146,7 @@ impl VinteriaApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("Sync folder: {}", hub_dir().display())).size(11.0).color(DIM()));
                 if ui.small_button("Change...").on_hover_text("Pick one folder for the PC and the phone (Google Drive / OneDrive / Syncthing): projects saved there show up on both").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().set_title("Sync folder for Vinteria Daw projects").pick_folder() {
+                    if let Some(dir) = rfd::FileDialog::new().set_title("Sync folder for Winteria DAW projects").pick_folder() {
                         set_sync_folder(Some(&dir));
                         self.hub_cache = None;
                     }
@@ -928,11 +1242,16 @@ impl VinteriaApp {
     }
 
     fn open_project(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("Vinteria Daw project (*.wd)", &["wd", "vpd", "synthesia"]).pick_file() else { return };
+        if cfg!(target_os = "android") {
+            self.hub_open = true;
+            return;
+        }
+
+        let Some(path) = rfd::FileDialog::new().add_filter("Winteria DAW project (*.wd)", &["wd", "vpd", "synthesia"]).pick_file() else { return };
         self.open_path(path);
     }
 
-    fn open_path(&mut self, path: PathBuf) {
+    fn open_path(&mut self, path: PathBuf) -> bool {
         match Project::load(&path) {
             Ok((p, warns)) => {
                 self.shared.send(Cmd::Stop);
@@ -946,14 +1265,18 @@ impl VinteriaApp {
                 self.status = if warns.is_empty() { format!("Opened {}", path.display()) } else { format!("Opened with warnings: {}", warns.join("; ")) };
                 self.push_recent(&path);
                 self.path = Some(path);
+                true
             }
-            Err(e) => self.status = format!("Open failed: {e}"),
+            Err(e) => {
+                self.status = format!("Open failed: {e}");
+                false
+            }
         }
     }
 
     fn save_project(&mut self, save_as: bool) {
         let path = if save_as || self.path.is_none() {
-            rfd::FileDialog::new().add_filter("Vinteria Daw project (*.wd)", &["wd"]).set_directory(hub_dir()).set_file_name(format!("{}.wd", self.project.name)).save_file()
+            rfd::FileDialog::new().add_filter("Winteria DAW project (*.wd)", &["wd"]).set_directory(hub_dir()).set_file_name(format!("{}.wd", self.project.name)).save_file()
         } else {
             self.path.clone()
         };
@@ -970,6 +1293,7 @@ impl VinteriaApp {
             Ok(()) => {
                 self.mark_clean();
                 self.status = format!("Saved {}", path.display());
+                self.action_sound(crate::Chime::Saved);
                 self.push_recent(&path);
                 self.path = Some(path);
             }
@@ -984,26 +1308,14 @@ impl VinteriaApp {
         if !self.project.song_mode {
             return Some((self.project.current_pattern, pos));
         }
+        if let Some(clip) = self.rec.clip {
+            return rec_session::clip_target(&self.project, &clip, pos);
+        }
         let lane = self.project.arrangement.tracks.iter().position(|t| t.arm && t.kind == crate::arrangement::TrackKind::Midi).unwrap_or(self.arr.sel_lane);
         if self.project.arrangement.kind(lane) != crate::arrangement::TrackKind::Midi {
             return None;
         }
-        let pi = self.project.lane_pattern(lane);
-        let bar = pos / TICKS_PER_BAR;
-        let existing = self.project.arrangement.clips.iter().find(|c| c.lane == lane && !c.audio && c.start_tick() <= pos && pos < c.end_tick()).copied();
-        let clip = match existing {
-            Some(c) => c,
-            None => {
-                let bars = ((self.project.patterns[pi].len_ticks() + TICKS_PER_BAR - 1) / TICKS_PER_BAR).max(1);
-                let c = crate::arrangement::Clip::bars(pi, lane, bar, bars, false);
-                if !self.project.arrangement.can_place(&c, None) {
-                    return None;
-                }
-                self.project.arrangement.clips.push(c);
-                c
-            }
-        };
-        Some((clip.pattern, pos - clip.start_tick() + clip.offset))
+        rec_session::take_target(&mut self.project, lane, &mut self.rec.take, pos)
     }
 
     /// The input setting of the track that receives live notes (the armed MIDI track, else the selected one) decides which
@@ -1101,6 +1413,23 @@ impl VinteriaApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        // FL: holding Alt while dragging a clip bypasses the snap; the grid comes back when the button or Alt is let go
+        {
+            let saved_id = egui::Id::new("alt_snap_saved");
+            let saved = ctx.data(|d| d.get_temp::<u32>(saved_id));
+            let (alt, down) = ctx.input(|i| (i.modifiers.alt && !i.modifiers.command, i.pointer.any_down()));
+            match saved {
+                None if alt && down && self.arr.snap > 1 => {
+                    ctx.data_mut(|d| d.insert_temp(saved_id, self.arr.snap as u32));
+                    self.arr.snap = 1;
+                }
+                Some(old) if !(alt && down) => {
+                    self.arr.snap = old as _;
+                    ctx.data_mut(|d| d.remove::<u32>(saved_id));
+                }
+                _ => {}
+            }
+        }
         while let Ok(ev) = self.midi.rx.try_recv() {
             if ev.on {
                 self.live_note_on(ev.pitch, ev.vel, false);
@@ -1140,12 +1469,13 @@ impl VinteriaApp {
             return;
         }
         // the Playlist's key commands (select all, duplicate, quantize, repeat...) are off while the piano roll has the keyboard
-        let arr_keys = self.main == Tab::Arrangement && !roll_ui::roll_has_focus(ctx);
+        let arr_keys = self.main == Tab::Arrangement && !roll_ui::roll_has_focus(ctx)
+            && (!self.is_mobile() || self.m_sec == 0);
         // one window at a time: while the piano roll has the keyboard the Playlist keeps no selected clips, and the other way round
         if roll_ui::roll_has_focus(ctx) {
             if !self.arr.sel.is_empty() {
                 self.arr.sel.clear();
-                self.arr.sel_clip = None;
+                if self.desktop_layout != desktop_layout::DesktopLayout::Landscape { self.arr.sel_clip = None; }
             }
         } else if !self.arr.sel.is_empty() {
             self.roll.clear_selection();
@@ -1176,12 +1506,13 @@ impl VinteriaApp {
                         Key::M if modifiers.shift => arrangement_ui::new_midi_clip(&mut self.project, &mut self.arr),
                         Key::K if modifiers.shift => self.retro_capture(),
                         Key::D if arr_keys => arrangement_ui::duplicate_selection(&mut self.project, &mut self.arr),
-                        // Ctrl+Shift+Up / Down: the selected clips a whole octave up / down
-                        Key::ArrowUp | Key::ArrowDown if arr_keys && modifiers.shift => {
+                        // Ctrl+Up / Down (FL's piano roll): the selected clips a whole octave up / down
+                        Key::ArrowUp | Key::ArrowDown if arr_keys => {
                             let ids = self.arr.selection();
                             let d = if key == Key::ArrowUp { 12 } else { -12 };
                             let n = arrangement_ui::transpose_clips(&mut self.project, &ids, d);
                             self.status = format!("{n} clip(s) {d:+} semitones");
+                            self.arr.msg = if n > 0 { format!("Тон {d:+}") } else { String::new() };
                         }
                         // Ctrl+K: cut the selected clips at the playhead (all clips under it when none is selected)
                         // Ctrl+M: mute / unmute the selected clips (FL's clip mute)
@@ -1228,8 +1559,33 @@ impl VinteriaApp {
                 }
                 continue;
             }
+            // Shift + letter: the single-key shortcuts of FL Studio and Ableton (with Shift, because the letters play the piano)
+            if pressed && modifiers.shift && !modifiers.command && !modifiers.alt && arr_keys && !ctx.wants_keyboard_input() {
+                let select_id = egui::Id::new("m_playlist_select");
+                let mut handled = true;
+                match key {
+                    // FL: P pencil, C slice, Y (playback tool) here the hand, S select
+                    Key::P => { self.arr.tool = 0; ctx.data_mut(|d| d.insert_temp(select_id, false)); self.arr.auto_edit = false; }
+                    Key::C => { self.arr.tool = 1; ctx.data_mut(|d| d.insert_temp(select_id, false)); self.arr.auto_edit = false; }
+                    Key::Y => { self.arr.tool = 2; ctx.data_mut(|d| d.insert_temp(select_id, false)); self.arr.auto_edit = false; }
+                    Key::S => { self.arr.tool = 0; ctx.data_mut(|d| d.insert_temp(select_id, true)); self.arr.auto_edit = false; }
+                    // FL: D delete, T mute
+                    Key::D => arrangement_ui::delete_selection(&mut self.project, &mut self.arr),
+                    Key::T => {
+                        let ids = self.arr.selection();
+                        let all_muted = ids.iter().all(|&i| self.project.arrangement.clips.get(i).map_or(true, |c| c.mute));
+                        for i in ids {
+                            if let Some(c) = self.project.arrangement.clips.get_mut(i) { c.mute = !all_muted; }
+                        }
+                    }
+                    // Ableton: O metronome
+                    Key::O => self.project.metronome = !self.project.metronome,
+                    _ => handled = false,
+                }
+                if handled { continue; }
+            }
             if pressed && key == Key::Space {
-                self.toggle_play();
+                if self.is_mobile() { self.m_toggle_play(ctx); } else { self.toggle_play(); }
                 continue;
             }
             // Playlist: arrows nudge the selected clips by the grid, Alt+2 / 3 / 4 / 6 / 8 cut them into equal parts
@@ -1368,7 +1724,7 @@ impl VinteriaApp {
         let sig = song_signature(&self.project);
         if self.song_wave.as_ref().map(|w| w.0) != Some(sig) {
             if self.song_pending.map(|p| p.0) != Some(sig) {
-                self.song_pending = Some((sig, std::time::Instant::now()));
+                self.song_pending = Some((sig, web_time::Instant::now()));
             }
             if let Some((ps, t0)) = self.song_pending {
                 if ps == sig && t0.elapsed().as_secs_f32() > 1.5 && self.song_rx.is_none() {
@@ -1665,9 +2021,10 @@ impl VinteriaApp {
     }
 
     fn help_window(&mut self, ctx: &egui::Context) {
+        if landscape_ocean() { return self.album_help_panel(ctx); }
         let mut open = self.show_help;
         egui::Window::new("Keyboard shortcuts").open(&mut open).default_width(420.0).show(ctx, |ui| {
-            ui.label(RichText::new(format!("Vinteria Daw  Beta 1  (v{})  -  Vinteria Studio", env!("CARGO_PKG_VERSION"))).strong().color(TEAL()));
+            ui.label(RichText::new(format!("Winteria DAW  Beta 1  (v{})  -  Winteria Studio", env!("CARGO_PKG_VERSION"))).strong().color(TEAL()));
             ui.label(RichText::new("Wave Audio Synthesis Digital - a DAW written from scratch: own audio engine, synths, sequencer, piano roll, playlist, mixer").size(11.0).color(DIM()));
             ui.add_space(6.0);
             let rows = [
@@ -1736,6 +2093,7 @@ impl VinteriaApp {
     }
 
     fn audio_window(&mut self, ctx: &egui::Context) {
+        if landscape_ocean() { return self.album_audio_panel(ctx); }
         let mut open = self.show_audio;
         egui::Window::new("Audio / MIDI settings").open(&mut open).default_width(380.0).show(ctx, |ui| {
             let mut reopen = false;
@@ -1772,7 +2130,7 @@ impl VinteriaApp {
                 });
             });
             if reopen {
-                self.audio.open(&self.dev_sel, self.rate_sel, self.buffer_sel);
+                self.audio.open_pinned(&self.dev_sel, self.rate_sel, self.buffer_sel);
                 self.rate_sel = self.audio.sample_rate;
                 self.status = match &self.audio.error {
                     Some(e) => e.clone(),
@@ -1817,10 +2175,29 @@ impl VinteriaApp {
     fn audio_recording(&mut self) {
         let want = self.record && self.rec_mode != 0;
         if want && !self.recorder.active() {
+            #[cfg(target_os = "android")]
+            match self.android_updater.as_ref().and_then(|android| android.microphone_permission_state().ok()) {
+                Some(1) => {}
+                Some(0) => return,
+                _ => {
+                    self.record = false;
+                    self.status = "Microphone permission is required for voice recording".into();
+                    return;
+                }
+            }
             match self.recorder.start() {
                 Ok(()) => {
                     self.rec_from = self.shared.position.load(Ordering::Relaxed);
                     self.status = "Recording audio...".into();
+                    // a voice take gets a track of its own, named Voice, unless an audio track is armed or selected
+                    if self.rec_mode == 1 {
+                        use crate::arrangement::TrackKind;
+                        let arr = &self.project.arrangement;
+                        let lane = arr.tracks.iter().position(|t| t.kind == TrackKind::Audio && t.arm)
+                            .or_else(|| arr.tracks.get(self.arr.sel_lane).filter(|t| t.kind == TrackKind::Audio).map(|_| self.arr.sel_lane))
+                            .or_else(|| browser::resolve_lane(&mut self.project, usize::MAX, TrackKind::Audio, "Voice"));
+                        if let Some(lane) = lane { self.arr.sel_lane = lane; }
+                    }
                 }
                 Err(e) => {
                     self.status = format!("Audio recording failed: {e}");
@@ -1880,6 +2257,8 @@ impl VinteriaApp {
         if self.project.arrangement.can_place(&c, None) {
             self.project.arrangement.clips.push(c);
             self.project.song_mode = true;
+            self.arr.sel_lane = c.lane;
+            self.arr.sel_clip = Some(self.project.arrangement.clips.len() - 1);
             self.status = format!("Recorded {secs:.1} s -> {}", path.display());
         }
     }
@@ -1900,17 +2279,39 @@ impl VinteriaApp {
         }
     }
 
+    /// Ask where to save and render the song there with the settings of the export window.
+    fn start_export_file(&mut self) {
+        if let Some(path) = rfd::FileDialog::new().add_filter("WAV audio", &["wav"]).set_file_name(format!("{}.wav", self.project.name)).save_file() {
+            let s = ExportSettings { sample_rate: self.export.rate, depth: self.export.depth, bars: self.export.bars, tail_secs: self.export.tail };
+            let mut proj = self.project.clone();
+            proj.song_mode = self.export.song;
+            if self.export.only_picked {
+                proj.render_only_tracks(&self.export.pick);
+            }
+            let (tx, rx) = unbounded();
+            self.export.rx = Some(rx);
+            self.export.path = Some(path.clone());
+            self.export.result = "Rendering...".into();
+            std::thread::spawn(move || {
+                let _ = tx.send(export::export(&proj, &s, &path).map(|m| format!("{} -> {}", m, path.display())));
+            });
+        }
+    }
+
     fn export_window(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.export.rx {
             if let Ok(r) = rx.try_recv() {
                 self.export.result = match r {
+                    Ok(_) if landscape_ocean() => format!("Экспорт готов: {}", self.export.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
                     Ok(m) => format!("Verified {m}"),
                     Err(e) => format!("EXPORT FAILED: {e}"),
                 };
-                if self.export.result.starts_with("Verified") {
-                    if let Some(path) = self.export.path.take() {
+                if self.export.result.starts_with("Verified") || self.export.result.starts_with("Экспорт готов") {
+                    // PC album: the file stays a file, a copy of the whole song on a new track would double the sound
+                    if let Some(path) = self.export.path.take().filter(|_| !landscape_ocean()) {
                         self.import_render(&path);
                     }
+                    self.action_sound(crate::Chime::Done);
                     // done: the card goes away, the result stays in the status line
                     self.export.open = false;
                 }
@@ -1921,6 +2322,10 @@ impl VinteriaApp {
         if self.export.rx.is_some() {
             splash(ctx, "export_splash", "Your song is being rendered to a WAV file");
             ctx.request_repaint();
+        }
+        if landscape_ocean() {
+            if self.export.open && self.export.rx.is_none() { self.album_export_panel(ctx); }
+            return;
         }
         let mut open = self.export.open;
         // the same dim full-window backdrop as the render splash, and the settings in a card in the middle of it (no title bar)
@@ -2014,23 +2419,7 @@ impl VinteriaApp {
             }
             ui.label(RichText::new(if self.export.song { "Renders the Playlist arrangement." } else { "Renders the current pattern, looped for the chosen length." }).color(DIM()));
             let busy = self.export.rx.is_some();
-            if ui.add_enabled(!busy, egui::Button::new("Render and save...")).clicked() {
-                if let Some(path) = rfd::FileDialog::new().add_filter("WAV audio", &["wav"]).set_file_name(format!("{}.wav", self.project.name)).save_file() {
-                    let s = ExportSettings { sample_rate: self.export.rate, depth: self.export.depth, bars: self.export.bars, tail_secs: self.export.tail };
-                    let mut proj = self.project.clone();
-                    proj.song_mode = self.export.song;
-                    if self.export.only_picked {
-                        proj.render_only_tracks(&self.export.pick);
-                    }
-                    let (tx, rx) = unbounded();
-                    self.export.rx = Some(rx);
-                    self.export.path = Some(path.clone());
-                    self.export.result = "Rendering...".into();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(export::export(&proj, &s, &path).map(|m| format!("{} -> {}", m, path.display())));
-                    });
-                }
-            }
+            if ui.add_enabled(!busy, egui::Button::new("Render and save...")).clicked() { self.start_export_file(); }
             if busy {
                 ui.spinner();
             }
@@ -2101,18 +2490,47 @@ impl eframe::App for VinteriaApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // closing with unsaved work keeps a copy in the Backups folder
         self.backup_if_dirty();
+        // a video that is still being recorded gets its ending, or it could not be played
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        if let Some(recorder) = self.screen_rec.take() { let _ = recorder.stop(); }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.audio.poll_error();
+        theme::set_landscape_ocean(cfg!(not(any(target_os = "android", target_arch = "wasm32")))
+            && self.desktop_layout == desktop_layout::DesktopLayout::Landscape);
+        // without vsync a fast mouse would ask for hundreds of frames a second: at most ~120 are drawn
+        #[cfg(windows)]
+        {
+            let id = egui::Id::new("last_frame_started");
+            let gap = std::time::Duration::from_millis(8);
+            if let Some(wait) = ctx.data(|d| d.get_temp::<web_time::Instant>(id)).and_then(|at| gap.checked_sub(at.elapsed())) {
+                std::thread::sleep(wait);
+            }
+            ctx.data_mut(|d| d.insert_temp(id, web_time::Instant::now()));
+        }
+        let frame_no = ctx.cumulative_pass_nr();
+        if frame_no < 4 {
+            crate::boot_log(&format!("frame {frame_no}"));
+        } else if frame_no == 4 {
+            crate::boot_done();
+        }
+        if self.splash_ui(ctx) {
+            return;
+        }
+        paint_glass_background(ctx);
+        self.audio.keep_alive();
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        self.screen_record_tick(ctx);
         crate::silence_system_beeps();
         self.check_update(ctx);
         self.toasts_ui(ctx);
-        self.splash_ui(ctx);
-        self.render_overlay(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.render_overlay(ctx) {
+            return;
+        }
         // rolling autosave of unsaved work (not while playing: writing a big file must not touch the audio)
         if self.last_autosave.elapsed() > std::time::Duration::from_secs(90) {
-            self.last_autosave = std::time::Instant::now();
+            self.last_autosave = web_time::Instant::now();
             if self.dirty() && !self.playing() {
                 let _ = self.project.save(&backup_dir().join("_autosave.wd"));
             }
@@ -2131,15 +2549,80 @@ impl eframe::App for VinteriaApp {
         }
         // every track with a built-in synth plays its own copy of the plugin's settings
         self.project.adopt_track_params();
-        if self.hub_open && self.is_mobile() {
-            self.hub_open = false;
-            self.m_daw = false;
-            self.m_tab = 0;
-        }
+        // Reclaim retired snapshots on the UI thread, including on mobile.
+        self.shared.drain_garbage();
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        self.desktop_layout_bar(ctx);
+        // Both workspace orientations and the classic desktop share the project and engine.
         if self.is_mobile() {
+            self.hub_open = false;
+            #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+            {
+                if let Some(instrument) = self.project.arrangement.tracks.get(self.arr.sel_lane).and_then(|track| track.instrument) {
+                    self.live_track = instrument;
+                }
+                if self.arr.sel_lane != self.sent_lane {
+                    self.sent_lane = self.arr.sel_lane;
+                    self.shared.send(Cmd::SetLiveLane(self.arr.sel_lane));
+                }
+                self.shared.live_track.store(self.live_track.id(), Ordering::Relaxed);
+                self.m_desktop_toolbar_keys(ctx);
+                self.handle_keys(ctx);
+                self.mobile_keyboard_view();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            self.audio_recording();
+            #[cfg(target_arch = "wasm32")]
+            if let Some(voice) = crate::web::take_voice_result() {
+                if self.rec_mode == 1 {
+                    self.record = false;
+                }
+                match voice {
+                    Ok(path) => {
+                        use crate::arrangement::TrackKind;
+                        let lane = Some(self.voice_lane)
+                            .filter(|&lane| self.project.arrangement.tracks.get(lane).is_some_and(|track| track.kind == TrackKind::Audio))
+                            .or_else(|| self.project.arrangement.tracks.iter().position(|track| track.kind == TrackKind::Audio))
+                            .unwrap_or(self.project.arrangement.tracks.len());
+                        let before = self.project.arrangement.clips.len();
+                        let bpm = self.project.bpm;
+                        let item = browser::DragItem::Sample(path.clone());
+                        self.lib.message.clear();
+                        let placed_lane = arrangement_ui::drop_item(&mut self.project, &mut self.lib, &item, lane, self.rec_from, bpm);
+                        let index = if self.project.arrangement.clips.len() > before {
+                            Ok(before)
+                        } else {
+                            self.lib.insert_audio_clip(&mut self.project, &path, placed_lane, 1)
+                        };
+                        match index {
+                            Ok(index) => {
+                                let clip = self.project.arrangement.clips[index];
+                                self.arr.sel_lane = clip.lane;
+                                self.arr.sel_clip = Some(index);
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(egui::Id::new("m_playlist_reveal_tick"), clip.start);
+                                    d.insert_temp(egui::Id::new("m_playlist_reveal_track"), clip.lane);
+                                });
+                                self.status = "Voice recording added to Playlist".into();
+                            }
+                            Err(error) => self.status = error,
+                        }
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
             self.mobile_ui(ctx);
+            #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+            {
+                if self.show_audio { self.audio_window(ctx); }
+                self.album_settings_panel(ctx);
+                if self.show_help { self.help_window(ctx); }
+                if self.export.open || self.export.rx.is_some() { self.export_window(ctx); }
+            }
+            self.publish_edits();
             return;
         }
+        theme::set_mobile_accent(None);
         // the selected Playlist track is the one whose sampler plays live notes
         if self.arr.sel_lane != self.sent_lane {
             self.sent_lane = self.arr.sel_lane;
@@ -2147,13 +2630,12 @@ impl eframe::App for VinteriaApp {
         }
         // automatic day / night theme
         if auto() && self.last_auto_check.elapsed() > std::time::Duration::from_secs(20) {
-            self.last_auto_check = std::time::Instant::now();
+            self.last_auto_check = web_time::Instant::now();
             if night_now() != is_dark() {
                 set_dark(night_now());
                 apply_visuals(ctx);
             }
         }
-        self.shared.drain_garbage();
         // debugging aid: `SYNTH_VIZ=<template 0..5> synthesia.exe` opens the visualizer and starts playback
         static VIZ_ONCE: std::sync::Once = std::sync::Once::new();
         VIZ_ONCE.call_once(|| {
@@ -2188,15 +2670,32 @@ impl eframe::App for VinteriaApp {
             }
         }
 
-        egui::TopBottomPanel::top("transport").frame(egui::Frame::none().fill(BG()).inner_margin(egui::Margin::symmetric(16.0, 10.0))).show(ctx, |ui| {
+        egui::TopBottomPanel::top("transport").frame(glass_frame().inner_margin(egui::Margin::symmetric(16.0, 10.0))).show(ctx, |ui| {
+            if cfg!(target_os = "android") {
+                egui::ScrollArea::horizontal().id_salt("android_menu_bar").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        #[cfg(target_os = "android")]
+                        if let Some(updater) = &mut self.android_updater {
+                            updater.show(ui);
+                        }
+                        self.header_brand(ui);
+                    });
+                });
+                egui::ScrollArea::horizontal().id_salt("android_transport_bar").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        self.transport(ui);
+                        transport_ui::show_status(self, ui);
+                    });
+                });
+                return;
+            }
+
             let wide = ui.available_width() >= 1750.0;
             if !wide {
                 ui.horizontal(|ui| { self.header_brand(ui); });
                 ui.add_space(4.0);
             }
             let width = ui.available_width();
-            // AOS-style floating pill behind the whole header row
-            // flat header: a straight full-width band, no corners, no shadow, only a thin line along its lower edge
             let band = egui::Rect::from_min_max(
                 pos2(ui.max_rect().left() - 16.0, ui.cursor().min.y - 10.0),
                 pos2(ui.max_rect().right() + 16.0, ui.cursor().min.y + 46.0 + 10.0),
@@ -2259,7 +2758,7 @@ impl eframe::App for VinteriaApp {
                 });
             });
         });
-        egui::TopBottomPanel::bottom("status").frame(egui::Frame::none().fill(BG()).inner_margin(egui::Margin::symmetric(10.0, 4.0))).show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("status").frame(glass_frame().inner_margin(egui::Margin::symmetric(10.0, 4.0))).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("Octave {} (- / =)", self.octave + 1)).color(DIM()));
                 if self.record {
@@ -2289,7 +2788,7 @@ impl eframe::App for VinteriaApp {
             let mut out = browser_panel::Out::default();
             let sec = ctx.data(|d| d.get_temp::<u8>(egui::Id::new("browser_filter"))).unwrap_or(browser_panel::SEC_SAMPLES);
             egui::SidePanel::left("studio_browser").default_width(270.0).min_width(220.0).max_width(420.0)
-                .frame(egui::Frame::none().fill(SIDE()).stroke(Stroke::new(border_w(), border())).inner_margin(egui::Margin::symmetric(10.0, 6.0)))
+                .frame(glass_frame().inner_margin(egui::Margin::symmetric(10.0, 6.0)))
                 .show(ctx, |ui| {
                     // Project Files: the clip list, the action history and the project summary live at the bottom
                     if sec == browser_panel::SEC_PROJECTS {
@@ -2329,7 +2828,7 @@ impl eframe::App for VinteriaApp {
             return;
         }
         // page tabs: a bar of their own right under the header, centred above the work area (right of the browser / pattern columns)
-        egui::TopBottomPanel::top("pages_bar").frame(egui::Frame::none().fill(BG()).inner_margin(egui::Margin::symmetric(14.0, 6.0))).show(ctx, |ui| {
+        egui::TopBottomPanel::top("pages_bar").frame(glass_frame().inner_margin(egui::Margin::symmetric(14.0, 6.0))).show(ctx, |ui| {
             // centred: the row's width from the previous frame decides the left padding
             let wid = egui::Id::new("pages_bar_w");
             let row_w: f32 = ui.data(|d| d.get_temp(wid)).unwrap_or(0.0);
@@ -2534,7 +3033,7 @@ impl eframe::App for VinteriaApp {
                         ui.separator();
                     }
                     match self.dock {
-                        Tab::Track => track_ui::sample_panel(ui, &mut self.project, lane, self.arr.sel_sample, &mut self.lib, &self.shared),
+                        Tab::Track => track_ui::sample_panel(ui, &mut self.project, lane, self.arr.sel_sample, true, &self.shared),
                         Tab::Instruments => {
                             let has = self.project.arrangement.tracks.get(lane).map_or(false, |t| t.instrument.is_some());
                             if has {
@@ -2660,7 +3159,7 @@ impl eframe::App for VinteriaApp {
             }
             None => {}
         }
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(BG()).inner_margin(10.0)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(10.0)).show(ctx, |ui| {
             match self.main {
                 Tab::Session => session_ui::show(ui, &mut self.project, &self.shared, &mut self.lib, &mut self.arr),
                 Tab::Sequencer => {
@@ -2728,7 +3227,7 @@ impl eframe::App for VinteriaApp {
                             rack_action = sequencer_ui::show(ui, &mut self.project, &mut self.seq, &self.shared, &mut self.lib);
                         });
                     }
-                    egui::CentralPanel::default().frame(egui::Frame::none().fill(BG())).show_inside(ui, |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::none()).show_inside(ui, |ui| {
                         session_ui::show(ui, &mut self.project, &self.shared, &mut self.lib, &mut self.arr);
                     });
                 }
@@ -2856,7 +3355,7 @@ impl eframe::App for VinteriaApp {
             egui::Window::new("Projects").open(&mut open).default_size([520.0, 360.0]).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Open file...").clicked() {
-                        pick = rfd::FileDialog::new().add_filter("Vinteria Daw project (*.wd)", &["wd", "vpd", "synthesia"]).pick_file();
+                        pick = rfd::FileDialog::new().add_filter("Winteria DAW project (*.wd)", &["wd", "vpd", "synthesia"]).pick_file();
                     }
                     ui.label(RichText::new(format!("Current: {}", self.project.name)).color(DIM()));
                 });
@@ -2890,23 +3389,7 @@ impl eframe::App for VinteriaApp {
         }
         self.project.stamp_warp();
         self.audio_recording();
-        // publish edits to the audio thread (lock-free snapshot swap)
-        if self.project != *self.published {
-            if !self.undo_skip && self.last_undo.elapsed() > std::time::Duration::from_millis(400) {
-                self.undo.push(Arc::clone(&self.published));
-                if self.undo.len() > 100 {
-                    self.undo.remove(0);
-                }
-                self.redo.clear();
-            }
-            if !self.undo_skip {
-                self.last_undo = std::time::Instant::now();
-            }
-            self.undo_skip = false;
-            let snap = Arc::new(self.project.clone());
-            self.shared.project.store(Arc::clone(&snap));
-            self.published = snap;
-        }
+        self.publish_edits();
         // floating label under the cursor while an item is dragged out of the Browser
         if let Some(item) = egui::DragAndDrop::payload::<browser::DragItem>(ctx) {
             if let Some(pos) = ctx.pointer_hover_pos() {
@@ -2933,4 +3416,15 @@ impl eframe::App for VinteriaApp {
         };
         ctx.request_repaint_after(std::time::Duration::from_millis(ms));
     }
+}
+
+/// Playback mode and what is being looked at travel with the project but are not edits of the song.
+fn only_view_changed(old: &Project, new: &Project) -> bool {
+    let brushes = old.arrangement.tracks.iter().zip(&new.arrangement.tracks).any(|(a, b)| a.audio_brush != b.audio_brush);
+    if old.song_mode == new.song_mode && old.current_pattern == new.current_pattern && !brushes { return false; }
+    let mut same = new.clone();
+    same.song_mode = old.song_mode;
+    same.current_pattern = old.current_pattern;
+    for (track, before) in same.arrangement.tracks.iter_mut().zip(&old.arrangement.tracks) { track.audio_brush = before.audio_brush; }
+    same == *old
 }

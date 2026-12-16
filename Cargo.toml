@@ -19,22 +19,30 @@ egui = "0.29"
 hound = "3.5"
 arc-swap = "1"
 crossbeam-channel = "0.5"
+web-time = "1"
+cpal = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # desktop only: audio device, file dialogs and MIDI input (the first Android beta has the interface only)
 [target.'cfg(not(target_os = "android"))'.dependencies]
-cpal = "0.15"
 rfd = "0.15"
+vst3 = "0.3"
+libloading = "0.8"
 midir = "0.10"
+
+# screen recording: the MP4 encoder built into Windows (the same `windows` version cpal already brings)
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.54", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
 android-activity = { version = "0.6", features = ["native-activity"] }
+jni = "0.21"
 winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
 
 [package.metadata.android]
-package = "com.synthesia.daw"
+package = "com.winteria.daw"
 build_targets = ["aarch64-linux-android"]
 apk_name = "VinteriaDaw"
 
@@ -49,7 +57,7 @@ name = "android.permission.MANAGE_EXTERNAL_STORAGE"
 
 [package.metadata.android.sdk]
 min_sdk_version = 26
-target_sdk_version = 34
+target_sdk_version = 35
 
 [package.metadata.android.application]
 label = "Vinteria Daw"

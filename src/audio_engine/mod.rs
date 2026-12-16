@@ -4,6 +4,8 @@ pub mod device;
 pub mod dsp;
 pub mod fastmath;
 pub mod export;
+pub mod monitor;
+pub mod stretch;
 
 use crate::effects::{Biquad, Compressor, Delay, Limiter};
 use crate::instruments::bass808::Bass808;
@@ -21,6 +23,8 @@ use std::sync::Arc;
 
 pub enum Cmd {
     Play,
+    PatternLoop(bool),
+    PatternRange(Option<(usize, u32, u32)>),
     /// halt without rewinding: the next Play goes on from the same place
     Pause,
     /// move the playhead: while playing the song jumps there, when stopped the next Play starts from there
@@ -29,6 +33,8 @@ pub enum Cmd {
     NoteOn { track: Track, pitch: u8, vel: u8 },
     NoteOff { track: Track, pitch: u8 },
     DrumHit { lane: usize, vel: u8 },
+    /// A pad played at a pitch, from the mini Piano Roll of the Drum Rack.
+    DrumPreview { lane: usize, vel: u8, pitch: i8 },
     Preview(Arc<SampleData>),
     /// start the preview player at a point of the sound (0..1)
     PreviewFrom(Arc<SampleData>, f32),
@@ -190,9 +196,11 @@ impl LaneSyn {
 }
 
 /// Playback of one audio-track clip.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct AudioVoice {
     active: bool,
+    /// the stretched sound of a clip that keeps its tempo; None: the sound of the pool as it is
+    sound: Option<Arc<SampleData>>,
     pool: usize,
     lane: usize,
     pos: f64,
@@ -220,6 +228,7 @@ struct ClipFx {
     pitch: i8,
     len: u32,
     warp: f32,
+    keep: bool,
 }
 
 impl Engine {
@@ -236,6 +245,7 @@ pub struct Engine {
     /// stopped by Pause: Play resumes instead of starting over
     paused: bool,
     countdown: f64,
+    resume_audio_at_seek: bool,
     abs_tick: u64,
     song_tick: u32,
     /// position shown in the UI, in ticks (pattern-local in pattern mode)
@@ -262,8 +272,10 @@ pub struct Engine {
     duck_env: f32,
     /// the live player: a song that reaches its end starts again until the user presses Stop (export and tests stop at the end)
     pub live_loop: bool,
-    /// velocity multiplier of the MIDI clip being fired (its fade in / out)
-    clip_fade: f32,
+    pattern_loop: bool,
+    pattern_range: Option<(usize, u32, u32)>,
+    /// MIDI clip gain and fade at the note or step being fired.
+    clip_level: f32,
     fx_run: Vec<crate::fx::FxChain>,
     master_run: crate::fx::FxChain,
     /// metronome click: envelope, oscillator phase and pitch
@@ -272,6 +284,8 @@ pub struct Engine {
     click_hz: f32,
     delay: Delay,
     limiter: Limiter,
+    punch: crate::effects::Punch,
+    pub(super) output_gain: f32,
     comp: Compressor,
     eq_lo: [Biquad; 2],
     eq_hi: [Biquad; 2],
@@ -289,6 +303,7 @@ impl Engine {
             playing: false,
             paused: false,
             countdown: 0.0,
+            resume_audio_at_seek: false,
             abs_tick: 0,
             song_tick: 0,
             position: 0,
@@ -309,7 +324,9 @@ impl Engine {
             master_auto: 1.0,
             duck_env: 0.0,
             live_loop: false,
-            clip_fade: 1.0,
+            pattern_loop: true,
+            pattern_range: None,
+            clip_level: 1.0,
             fx_run: (0..NUM_INSERTS).map(|_| crate::fx::FxChain::new()).collect(),
             master_run: crate::fx::FxChain::new(),
             click_env: 0.0,
@@ -317,6 +334,8 @@ impl Engine {
             click_hz: 1000.0,
             delay: Delay::new(sr),
             limiter: Limiter::new(),
+            punch: crate::effects::Punch::new(),
+            output_gain: 1.0,
             comp: Compressor::new(),
             eq_lo: [Biquad::default(); 2],
             eq_hi: [Biquad::default(); 2],
@@ -345,6 +364,8 @@ impl Engine {
     pub fn apply(&mut self, c: Cmd) {
         match c {
             Cmd::Play => self.play(),
+            Cmd::PatternLoop(looping) => self.pattern_loop = looping,
+            Cmd::PatternRange(range) => self.pattern_range = range,
             Cmd::Stop => self.stop(),
             Cmd::Pause => {
                 if self.playing {
@@ -387,6 +408,11 @@ impl Engine {
                     self.banks[0].drums[lane].trigger(vel as f32 / 127.0);
                 }
             }
+            Cmd::DrumPreview { lane, vel, pitch } => {
+                if lane < NUM_DRUMS {
+                    self.banks[0].drums[lane].trigger_ex(vel as f32 / 127.0, pitch as i32, false);
+                }
+            }
             Cmd::Preview(s) => self.preview = Some((s, 0.0, true)),
             Cmd::PreviewFrom(s, f) => {
                 let pos = f.clamp(0.0, 1.0) as f64 * s.mono.len() as f64;
@@ -395,18 +421,23 @@ impl Engine {
             Cmd::PreviewStop => self.preview = None,
             Cmd::PreviewGain(g) => self.preview_gain = g.clamp(0.0, 1.0),
             Cmd::Seek(t) => {
+                self.resume_audio_at_seek = true;
+                self.position = t;
+                self.song_tick = t;
+                self.countdown = 0.0;
                 if self.playing {
                     self.release_everything();
                     self.stop_audio_clips();
-                    self.song_tick = t;
                 } else {
                     self.abs_tick = 0;
-                    self.song_tick = t;
-                    self.position = t;
                     self.paused = true;
+                    for voice in &mut self.audio {
+                        voice.active = false;
+                    }
                 }
             }
             Cmd::PlayFrom(t) => {
+                self.resume_audio_at_seek = true;
                 self.paused = false;
                 if !self.playing {
                     self.abs_tick = 0;
@@ -466,7 +497,8 @@ impl Engine {
             self.song_tick = if let Some((s, _)) = Self::context_range(&self.project) {
                 s
             } else if self.project.song_mode && self.project.loop_on {
-                self.project.loop_start * TICKS_PER_BAR
+                self.resume_audio_at_seek = true;
+                self.project.loop_range().0
             } else {
                 0
             };
@@ -529,6 +561,7 @@ impl Engine {
         self.queue = [None; MAX_LANES];
         self.playing = false;
         self.song_tick = 0;
+        self.resume_audio_at_seek = false;
         self.position = 0;
         self.release_everything();
         self.stop_audio_clips();
@@ -568,6 +601,14 @@ impl Engine {
         proj.arrangement.tracks.get(lane).and_then(|t| t.output).map(|o| 1 + o.min(NUM_INSERTS - 1)).unwrap_or(0)
     }
 
+    fn tick_metronome(&mut self, musical_tick: u32) {
+        if self.project.metronome && musical_tick % PPQ == 0 {
+            self.click_env = 1.0;
+            self.click_ph = 0.0;
+            self.click_hz = if musical_tick % TICKS_PER_BAR == 0 { 1600.0 } else { 1000.0 };
+        }
+    }
+
     fn on_tick(&mut self) {
         let proj = Arc::clone(&self.project);
         let abs = self.abs_tick;
@@ -585,6 +626,7 @@ impl Engine {
         let swing = swing_ticks(proj.swing);
         if self.session_on {
             let st = self.song_tick;
+            self.tick_metronome(st);
             if st % TICKS_PER_BAR == 0 {
                 self.session_bar(&proj);
             }
@@ -606,7 +648,7 @@ impl Engine {
             let (loop_start, loop_ticks) = if let Some((s, e)) = ctx_range {
                 (s, e)
             } else if proj.loop_on {
-                (proj.loop_start * TICKS_PER_BAR, (proj.loop_start + proj.loop_bars.max(1)) * TICKS_PER_BAR)
+                proj.loop_range()
             } else {
                 (0, proj.arrangement.song_end_bar().max(1) * TICKS_PER_BAR)
             };
@@ -620,10 +662,24 @@ impl Engine {
                 st = loop_start;
                 self.song_tick = st;
             }
+            self.tick_metronome(if ctx_range.is_some() { st - loop_start } else { st });
+            let seek = std::mem::take(&mut self.resume_audio_at_seek);
             for clip in &proj.arrangement.clips {
                 if clip.audio {
-                    if st == clip.start_tick() && !proj.arrangement.muted(clip.lane) && !clip.mute {
-                        self.start_audio(clip.pattern, clip.lane, abs + (clip.end_tick() - st) as u64, clip.offset, clip.gain, ClipFx { reverse: clip.reverse, fade_in: clip.fade_in, fade_out: clip.fade_out, pitch: clip.pitch, len: clip.len, warp: clip.warp });
+                    let start = clip.start_tick();
+                    let end = clip.end_tick();
+                    let inside = seek && st > start && st < end;
+                    if (st == start || inside) && !proj.arrangement.muted(clip.lane) && !clip.mute {
+                        let sample_rate = self.sr;
+                        let voice = self.start_audio(clip.pattern, clip.lane, abs + (end - st) as u64, clip.offset, clip.gain, ClipFx { reverse: clip.reverse, fade_in: clip.fade_in, fade_out: clip.fade_out, pitch: clip.pitch, len: clip.len, warp: clip.warp, keep: clip.keep });
+                        if inside {
+                            let rate = proj.audio_pool.get(clip.pattern).and_then(|sample| sample.data.as_ref())
+                                .map_or(0.0, |sample| sample.rate as f64);
+                            let secs = f64::from(st - start) * 60.0 / (f64::from(proj.bpm.max(20.0)) * f64::from(PPQ));
+                            let skipped = secs * rate * voice.mul;
+                            voice.pos += if voice.rev { -skipped } else { skipped };
+                            voice.elapsed = secs * f64::from(sample_rate);
+                        }
                     }
                     continue;
                 }
@@ -639,9 +695,9 @@ impl Engine {
                         if clip.fade_out > 0 {
                             fade = fade.min(((clip.len as f32 - pos) / clip.fade_out as f32).clamp(0.0, 1.0));
                         }
-                        self.clip_fade = fade.max(0.05);
+                        self.clip_level = fade.max(0.05) * clip.gain.clamp(0.0, 2.0);
                         self.fire(Self::bank_of(&proj, clip.lane), Some(clip.lane), pat, local, abs, remaining, swing, proj.arrangement.tracks.get(clip.lane).and_then(|t| t.instrument), proj.arrangement.tracks.get(clip.lane).map_or(0, |t| t.transpose) + clip.pitch as i32);
-                        self.clip_fade = 1.0;
+                        self.clip_level = 1.0;
                     }
                 }
             }
@@ -654,6 +710,7 @@ impl Engine {
             if self.song_tick >= loop_ticks {
                 if ctx_range.is_some() || proj.loop_on || self.live_loop {
                     self.song_tick = loop_start;
+                    self.resume_audio_at_seek = true;
                     // cut notes at the loop point so they do not hang into the restart
                     self.release_everything();
                     self.stop_audio_clips();
@@ -662,59 +719,83 @@ impl Engine {
                 }
             }
         } else if let Some(pat) = proj.patterns.get(proj.current_pattern) {
-            let local = self.song_tick % pat.len_ticks();
-            self.fire(0, None, pat, local, abs, u64::MAX, swing, None, 0);
+            let period = pat.len_ticks().max(1);
+            let range = self.pattern_range.filter(|&(pattern, start, end)| {
+                pattern == proj.current_pattern && start < end
+            });
+            let mut local = range.map_or(self.song_tick % period, |_| self.song_tick);
+            if let Some((_, start, end)) = range {
+                if !(start..end).contains(&local) {
+                    self.song_tick = start;
+                    local = start;
+                }
+            }
+            self.tick_metronome(local);
+            let remaining = range.map_or(u64::MAX, |(_, _, end)| u64::from(end - local));
+            self.fire(0, None, pat, local % period, abs, remaining, swing, None, 0);
             self.position = local;
             self.song_tick = self.song_tick.wrapping_add(1);
+            if let Some((_, start, end)) = range {
+                if local + 1 >= end {
+                    if self.pattern_loop {
+                        self.song_tick = start;
+                        self.release_everything();
+                    } else {
+                        self.stop();
+                    }
+                }
+            } else if !self.pattern_loop && local + 1 >= period {
+                self.stop();
+            }
         }
         self.abs_tick += 1;
     }
 
-    fn start_audio(&mut self, pool: usize, lane: usize, end_abs: u64, offset_ticks: u32, gain: f32, fx: ClipFx) {
+    fn start_audio(&mut self, pool: usize, lane: usize, end_abs: u64, offset_ticks: u32, gain: f32, fx: ClipFx) -> &mut AudioVoice {
         if self.project.arrangement.tracks.get(lane).map_or(false, |t| t.sidechain_src) {
             self.duck_env = 1.0;
         }
         let idx = self.audio.iter().position(|v| !v.active).unwrap_or(0);
         // a clip that was cut in two starts playing its sample where the first half ended
         let ref_bpm = if fx.warp > 0.0 { fx.warp as f64 } else { self.project.bpm.max(20.0) as f64 };
-        // the project tempo does not change how fast or how high a recorded sound plays
-        let warp_ratio = 1.0f64;
-        let start = if offset_ticks > 0 {
-            let rate = self.project.audio_pool.get(pool).and_then(|r| r.data.as_deref()).map_or(0.0, |d| d.rate as f64);
-            offset_ticks as f64 / PPQ as f64 * 60.0 / ref_bpm * rate
-        } else {
-            0.0
-        };
         let tr = self.project.arrangement.tracks.get(lane).map_or(0, |t| t.transpose) + fx.pitch as i32;
+        let source = self.project.audio_pool.get(pool).and_then(|r| r.data.as_ref());
+        // a clip that keeps its tempo plays a sound that was made longer (or shorter) beforehand; until that is ready, the plain one
+        let factor = if fx.keep { stretch::factor_of(fx.warp, self.project.bpm, tr) } else { None };
+        let sound = source.zip(factor).and_then(|(source, factor)| stretch::ready(source, factor));
+        let longer = if sound.is_some() { factor.unwrap_or(1.0) } else { 1.0 };
+        let (rate, frames) = sound.as_ref().or(source).map_or((0.0, 0.0), |d| (d.rate as f64, d.mono.len() as f64));
+        let start = offset_ticks as f64 / PPQ as f64 * 60.0 / ref_bpm * rate * longer;
         let spt = 60.0 / (self.project.bpm.max(20.0) as f64 * PPQ as f64) * self.sr as f64;
-        let rate = self.project.audio_pool.get(pool).and_then(|r| r.data.as_deref()).map_or(0.0, |d| d.rate as f64);
         let len_s = if fx.len > 0 { fx.len as f64 * spt } else { f64::MAX };
         // a reversed clip plays the stretch of the sound that the clip covers, from its end back to its start
         let (pos, rev) = if fx.reverse && fx.len > 0 {
-            let secs = fx.len as f64 / PPQ as f64 * 60.0 / self.project.bpm.max(20.0) as f64;
-            let end = (start + secs * rate).min(self.project.audio_pool.get(pool).and_then(|r| r.data.as_deref()).map_or(0.0, |d| d.mono.len() as f64 - 2.0));
+            let secs = fx.len as f64 / PPQ as f64 * 60.0 / self.project.bpm.max(20.0) as f64 * 2f64.powf(tr as f64 / 12.0);
+            let end = (start + secs * rate).min(frames - 2.0);
             (end.max(start), true)
         } else {
             (start, false)
         };
-        self.audio[idx] = AudioVoice { active: true, pool, lane, pos, end_abs, fade: 1.0, mul: 2f64.powf(tr as f64 / 12.0) * warp_ratio, gain: gain * self.project.arrangement.tracks.get(lane).map_or(1.0, |t| t.volume), rev, start_pos: start, elapsed: 0.0, len_s, fade_in_s: fx.fade_in as f64 * spt, fade_out_s: fx.fade_out as f64 * spt };
+        self.audio[idx] = AudioVoice { active: true, sound, pool, lane, pos, end_abs, fade: 1.0, mul: 2f64.powf(tr as f64 / 12.0), gain: gain * self.project.arrangement.tracks.get(lane).map_or(1.0, |t| t.volume), rev, start_pos: start, elapsed: 0.0, len_s, fade_in_s: fx.fade_in as f64 * spt, fade_out_s: fx.fade_out as f64 * spt };
+        &mut self.audio[idx]
     }
 
     fn fire(&mut self, bank: usize, lane: Option<usize>, pat: &Pattern, local: u32, abs: u64, limit: u64, swing: u32, inst: Option<Track>, transpose: i32) {
+        let lane_vol = self.clip_level
+            * lane.and_then(|l| self.project.arrangement.tracks.get(l)).map_or(1.0, |t| t.volume)
+            * lane.map_or(1.0, |l| self.lane_auto.get(l).copied().unwrap_or(1.0));
         if let Some(step) = step_at(local, swing) {
             if step < pat.length_steps as usize {
                 for lane in 0..NUM_DRUMS {
                     let s = pat.drums[lane][step];
                     if s.on && crate::sequencer::step_passes(s.prob, abs / pat.len_ticks().max(1) as u64, step, lane) {
-                        self.banks[bank].drums[lane].trigger_ex(s.vel as f32 / 127.0, s.pitch as i32, s.slide);
+                        self.banks[bank].drums[lane].trigger_ex(s.vel as f32 / 127.0 * lane_vol, s.pitch as i32, s.slide);
                         self.step_pan[lane] = s.pan as f32 / 100.0;
                     }
                 }
             }
         }
-        let pat_remaining = (pat.len_ticks() - local) as u64;
-        // the level of the Playlist track this pattern is played on
-        let lane_vol = self.clip_fade * lane.and_then(|l| self.project.arrangement.tracks.get(l)).map_or(1.0, |t| t.volume) * lane.map_or(1.0, |l| self.lane_auto.get(l).copied().unwrap_or(1.0));
+        let pat_remaining = u64::from(pat.len_ticks().max(1).saturating_sub(local));
         for n in pat.notes.iter().filter(|n| n.start == local && !n.mute) {
             if lane.and_then(|l| self.project.arrangement.tracks.get(l)).map_or(false, |t| t.sidechain_src) {
                 self.duck_env = 1.0;
@@ -750,14 +831,34 @@ impl Engine {
             // a slide note glides the sounding voice over its own length (seconds, sample rate)
             let slide = if n.slide { Some((len as f32 / PPQ as f32 * 60.0 / self.project.bpm.max(20.0), self.sr)) } else { None };
             if let Some(l) = lane.filter(|&l| self.lane_own(l, t)) {
-                self.lane_syn[l].note_on(t, pitch, (n.vel as f32 / 127.0 * lane_vol).min(1.0), slide, abs + len);
+                self.lane_syn[l].note_on(t, pitch, n.vel as f32 / 127.0 * lane_vol, slide, abs + len);
                 continue;
             }
-            self.banks[bank].note_on(t, pitch, (n.vel as f32 / 127.0 * lane_vol).min(1.0), slide, abs + len);
+            self.banks[bank].note_on(t, pitch, n.vel as f32 / 127.0 * lane_vol, slide, abs + len);
         }
     }
 
     /// Render interleaved stereo into `out`.
+    fn update_fx_automation(proj: &Project, tick: u32, owners: &[Option<usize>; NUM_INSERTS],
+        values: &mut [[[f32; crate::fx::MAX_PARAMS]; 10]; NUM_INSERTS])
+    {
+        for (insert, owner) in owners.iter().enumerate() {
+            let Some(lane) = owner else { continue; };
+            let Some(slots) = proj.insert_fx.get(insert) else { continue; };
+            let values = &mut values[insert];
+            values.fill([f32::NAN; crate::fx::MAX_PARAMS]);
+            for clip in &proj.arrangement.tracks[*lane].fx_automation {
+                if clip.effect == 0 || clip.param >= crate::fx::MAX_PARAMS {
+                    continue;
+                }
+                let Some(value) = clip.value_at(tick) else { continue; };
+                if let Some(slot) = slots.iter().take(values.len()).position(|slot| !slot.empty && slot.automation_key == clip.effect) {
+                    values[slot][clip.param] = value;
+                }
+            }
+        }
+    }
+
     pub fn render(&mut self, out: &mut [f32]) {
         let proj = Arc::clone(&self.project);
         let sr = self.sr;
@@ -789,15 +890,26 @@ impl Engine {
             self.fx_run[i].sync(slots, sr);
         }
         self.master_run.sync(&proj.master_chain, sr);
+        let mut owners = [None; NUM_INSERTS];
+        if proj.song_mode && self.playing {
+            for (lane, _) in proj.arrangement.tracks.iter().enumerate().filter(|(_, track)| !track.fx_automation.is_empty()) {
+                if let Some(insert) = proj.track_automation_insert(lane) {
+                    owners[insert] = Some(lane);
+                }
+            }
+        }
+        let mut values = [[[f32::NAN; crate::fx::MAX_PARAMS]; 10]; NUM_INSERTS];
+        let automated = owners.iter().any(Option::is_some);
+        if automated {
+            Self::update_fx_automation(&proj, self.position, &owners, &mut values);
+        }
         for frame in out.chunks_exact_mut(2) {
             if self.playing {
                 if self.countdown <= 0.0 {
-                    if proj.metronome && self.abs_tick % PPQ as u64 == 0 {
-                        self.click_env = 1.0;
-                        self.click_ph = 0.0;
-                        self.click_hz = if self.abs_tick % TICKS_PER_BAR as u64 == 0 { 1600.0 } else { 1000.0 };
-                    }
                     self.on_tick();
+                    if automated && self.playing {
+                        Self::update_fx_automation(&proj, self.position, &owners, &mut values);
+                    }
                     self.countdown += spt;
                 }
                 self.countdown -= 1.0;
@@ -860,11 +972,13 @@ impl Engine {
                 ins_mono[i] = m + lane_ins[i];
             }
             let mut au = 0.0;
+            let mut rendered_mix = 0.0f32;
+            let (mut au_side, mut rendered_side, mut ins_side) = (0.0f32, 0.0f32, [0.0f32; NUM_INSERTS]);
             for v in self.audio.iter_mut() {
                 if !v.active || self.paused {
                     continue;
                 }
-                let Some(sd) = proj.audio_pool.get(v.pool).and_then(|r| r.data.as_deref()) else {
+                let Some(sd) = v.sound.as_deref().or_else(|| proj.audio_pool.get(v.pool).and_then(|r| r.data.as_deref())) else {
                     v.active = false;
                     continue;
                 };
@@ -883,10 +997,24 @@ impl Engine {
                     cg = cg.min(((v.len_s - v.elapsed) / v.fade_out_s).clamp(0.0, 1.0) as f32);
                 }
                 v.elapsed += 1.0;
-                let x = (sd.mono[i] * (1.0 - fr) + sd.mono[i + 1] * fr) * v.fade * v.gain * cg * self.lane_auto.get(v.lane).copied().unwrap_or(1.0);
-                match proj.arrangement.tracks.get(v.lane).and_then(|t| t.output) {
-                    Some(o) => ins_mono[o.min(NUM_INSERTS - 1)] += x * proj.channels[crate::mixer::CH_AUDIO].volume,
-                    None => au += x,
+                let level = v.fade * v.gain * cg * self.lane_auto.get(v.lane).copied().unwrap_or(1.0);
+                let x = dsp::hermite(&sd.mono, i, fr) * level;
+                // what the left side has more than the middle, and the right one less
+                let wide = sd.side.as_ref().map_or(0.0, |side| dsp::hermite(side, i, fr) * level);
+                let track = proj.arrangement.tracks.get(v.lane);
+                match track.and_then(|track| track.output) {
+                    Some(o) => {
+                        ins_mono[o.min(NUM_INSERTS - 1)] += x * proj.channels[crate::mixer::CH_AUDIO].volume;
+                        ins_side[o.min(NUM_INSERTS - 1)] += wide * proj.channels[crate::mixer::CH_AUDIO].volume;
+                    }
+                    None if track.is_some_and(|track| track.rendered_mix) => {
+                        rendered_mix += x;
+                        rendered_side += wide;
+                    }
+                    None => {
+                        au += x;
+                        au_side += wide;
+                    }
                 }
                 let step = sd.rate as f64 / sr as f64 * if v.mul > 0.0 { v.mul } else { 1.0 };
                 if v.rev {
@@ -902,19 +1030,20 @@ impl Engine {
                 }
             }
             raw[crate::mixer::CH_AUDIO] = au;
-            let (mut ml, mut mr, mut sl, mut sr_) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let (mut ml, mut mr, mut sl, mut sr_) = (rendered_mix + rendered_side, rendered_mix - rendered_side, 0.0f32, 0.0f32);
             // the envelope falls back in about 0.22 s
             self.duck_env *= 1.0 - 4.5 / sr;
             let mut ins_l = [0.0f32; NUM_INSERTS];
             let mut ins_r = [0.0f32; NUM_INSERTS];
             for i in 0..NUM_INSERTS {
-                ins_l[i] = ins_mono[i] * std::f32::consts::FRAC_1_SQRT_2;
-                ins_r[i] = ins_mono[i] * std::f32::consts::FRAC_1_SQRT_2;
+                ins_l[i] = (ins_mono[i] + ins_side[i]) * std::f32::consts::FRAC_1_SQRT_2;
+                ins_r[i] = (ins_mono[i] - ins_side[i]) * std::f32::consts::FRAC_1_SQRT_2;
             }
             for c in 0..NUM_CH {
                 self.gain_s[c] += (gains[c] - self.gain_s[c]) * 0.003;
                 let s = raw[c] * self.gain_s[c];
-                let (l, r) = (s * pan_l[c], s * pan_r[c]);
+                let wide = if c == crate::mixer::CH_AUDIO { au_side * self.gain_s[c] } else { 0.0 };
+                let (l, r) = ((s + wide) * pan_l[c], (s - wide) * pan_r[c]);
                 match route[c] {
                     Some(i) => {
                         ins_l[i] += l;
@@ -934,7 +1063,8 @@ impl Engine {
             for i in 0..NUM_INSERTS {
                 if let Some(slots) = proj.insert_fx.get(i) {
                     if !slots.is_empty() {
-                        let (a, b) = self.fx_run[i].process(slots, ins_l[i], ins_r[i], bpm, sr);
+                        let overrides: &[_] = if self.playing && owners[i].is_some() { &values[i] } else { &[] };
+                        let (a, b) = self.fx_run[i].process_automated(slots, overrides, ins_l[i], ins_r[i], bpm, sr);
                         ins_l[i] = a;
                         ins_r[i] = b;
                     }
@@ -960,9 +1090,9 @@ impl Engine {
                 if *active {
                     let i = *pos as usize;
                     if i + 1 < s.mono.len() {
-                        let v = s.mono[i] * 0.8 * self.preview_gain;
-                        ml += v;
-                        mr += v;
+                        let wide = s.side.as_ref().map_or(0.0, |side| side[i]);
+                        ml += (s.mono[i] + wide) * 0.8 * self.preview_gain;
+                        mr += (s.mono[i] - wide) * 0.8 * self.preview_gain;
                         *pos += s.rate as f64 / sr as f64;
                     } else {
                         *active = false;
@@ -992,6 +1122,7 @@ impl Engine {
                 self.gr_db = self.gr_db.max(gr);
             }
             let (l, r) = if proj.master_chain.is_empty() { (l, r) } else { self.master_run.process(&proj.master_chain, l, r, bpm, sr) };
+            let (l, r) = self.punch.process(l * self.output_gain, r * self.output_gain, proj.punch, sr);
             let (l, r) = self.limiter.process(l, r, sr);
             let l = if l.is_finite() { l } else { 0.0 };
             let r = if r.is_finite() { r } else { 0.0 };
@@ -1059,7 +1190,7 @@ mod tests {
         project.song_mode = true;
         project.audio_pool.push(crate::project::SampleRef {
             name: "pause test".into(), path: "pause-test.wav".into(),
-            data: Some(Arc::new(crate::project::SampleData { rate: 48000, mono: vec![0.25; 48000] })),
+            data: Some(Arc::new(crate::project::SampleData { rate: 48000, mono: vec![0.25; 48000], side: None })),
         });
         let mut engine = Engine::new(48000.0);
         engine.set_project(Arc::new(project));
@@ -1076,7 +1207,7 @@ mod tests {
         engine.apply(Cmd::Play);
         engine.render(&mut out);
         assert!(engine.audio[0].pos > at);
-        engine.apply(Cmd::Preview(Arc::new(crate::project::SampleData { rate: 48000, mono: vec![0.25; 48000] })));
+        engine.apply(Cmd::Preview(Arc::new(crate::project::SampleData { rate: 48000, mono: vec![0.25; 48000], side: None })));
         engine.apply(Cmd::Stop);
         assert!(engine.preview.is_none(), "Stop also silences the browser preview");
         for _ in 0..4 { engine.render(&mut out); }
@@ -1107,7 +1238,7 @@ mod tests {
         let mut e = Engine::new(48000.0);
         e.set_project(Arc::new(Project::default()));
         let mono: Vec<f32> = (0..48000).map(|i| (i as f32 * 0.05).sin() * 0.8).collect();
-        let data = Arc::new(crate::project::SampleData { rate: 48000, mono });
+        let data = Arc::new(crate::project::SampleData { rate: 48000, mono, side: None });
         assert!(e.preview_progress().is_none());
         e.apply(Cmd::Preview(data.clone()));
         let mut buf = vec![0.0f32; 4800 * 2];
@@ -1316,6 +1447,8 @@ mod tests {
         let peaks = |pan: f32| {
             let mut p = routed_project(Some(0));
             p.channels[NUM_CH].pan = pan;
+            // the mixer's pan alone: Punch folds the low end to mono on purpose
+            p.punch = 0.0;
             let (buf, _) = render_secs(p, 1.0);
             let l = buf.iter().step_by(2).fold(0.0f32, |m, v| m.max(v.abs()));
             let r = buf.iter().skip(1).step_by(2).fold(0.0f32, |m, v| m.max(v.abs()));
@@ -1494,7 +1627,7 @@ mod tests {
         let mono: Vec<f32> = (0..n).map(|i| (i as f32 * 0.05).sin() * 0.9 * (1.0 - i as f32 / n as f32)).collect();
         let mut p = Project::default();
         p.arrangement.tracks = Arrangement::default_tracks();
-        p.audio_pool = vec![SampleRef { name: "t".into(), path: String::new(), data: Some(std::sync::Arc::new(SampleData { rate: 48000, mono })) }];
+        p.audio_pool = vec![SampleRef { name: "t".into(), path: String::new(), data: Some(std::sync::Arc::new(SampleData { rate: 48000, mono, side: None })) }];
         let lane = p.arrangement.tracks.iter().position(|t| t.kind == crate::arrangement::TrackKind::Audio).unwrap();
         let mut c = Clip::new(0, lane, 0, 96, true); // a quarter bar: 0.43 s at 140 bpm
         edit(&mut c);
@@ -1593,7 +1726,7 @@ mod tests {
             let t = &mut p.arrangement.tracks[0];
             t.instrument = Some(Track::Sampler);
             t.blank = false;
-            t.sampler.sample = Some(SampleRef { name: "t".into(), path: String::new(), data: Some(std::sync::Arc::new(SampleData { rate: 48000, mono })) });
+            t.sampler.sample = Some(SampleRef { name: "t".into(), path: String::new(), data: Some(std::sync::Arc::new(SampleData { rate: 48000, mono, side: None })) });
         }
         assert!(p.sampler.sample.is_none(), "the shared sample is empty: the sound must come from the track");
         let mut pat = Pattern::new("x", 16);
@@ -1624,6 +1757,26 @@ mod tests {
     }
 
     #[test]
+    fn every_builtin_instrument_sounds_clean_across_the_keys() {
+        use crate::piano_roll::Note;
+        for track in Track::ALL {
+            if track == Track::Sampler { continue; } // needs a sample, covered above
+            for pitch in [24u8, 36, 48, 60, 72, 96] {
+                let mut p = Project::default();
+                let mut pat = Pattern::new("x", 16);
+                let pitch = if track == Track::Drums { 36 + (pitch % 5) } else { pitch };
+                pat.notes.push(Note { start: 0, len: 96, pitch, vel: 110, track, slide: false, mute: false, pan: 0, chance: 100 });
+                p.patterns = vec![pat];
+                let (buf, peaks) = render_secs(p, 1.5);
+                let ch = if track == Track::Drums { usize::from(pitch - 36) } else { track.channel() };
+                assert!(buf.iter().all(|v| v.is_finite()), "{track:?} {pitch}: NaN or inf");
+                assert!(buf.iter().fold(0.0f32, |m, v| m.max(v.abs())) < 4.0, "{track:?} {pitch}: far too loud");
+                assert!(peaks[ch][0] + peaks[ch][1] > 0.0, "{track:?} {pitch}: silent");
+            }
+        }
+    }
+
+    #[test]
     fn wavetable_and_analog_play() {
         use crate::piano_roll::Note;
         let mut p = Project::default();
@@ -1645,7 +1798,7 @@ mod tests {
         use crate::project::{SampleData, SampleRef};
         let mut p = Project::default();
         let mono: Vec<f32> = (0..96000).map(|i| (i as f32 * 0.05).sin() * 0.8).collect();
-        p.audio_pool.push(SampleRef { name: "tone".into(), path: "tone.wav".into(), data: Some(Arc::new(SampleData { rate: 48000, mono })) });
+        p.audio_pool.push(SampleRef { name: "tone".into(), path: "tone.wav".into(), data: Some(Arc::new(SampleData { rate: 48000, mono, side: None })) });
         p.arrangement.tracks = crate::arrangement::Arrangement::default_tracks();
         p.arrangement.clips.push(Clip::bars(0, 4, 0, 1, true));
         p.song_mode = true;
@@ -1659,7 +1812,7 @@ mod tests {
         use crate::arrangement::Clip;
         use crate::project::{SampleData, SampleRef};
         let mut p = Project::default();
-        p.audio_pool.push(SampleRef { name: "tone".into(), path: "t.wav".into(), data: Some(Arc::new(SampleData { rate: 48000, mono: vec![0.5; 96000] })) });
+        p.audio_pool.push(SampleRef { name: "tone".into(), path: "t.wav".into(), data: Some(Arc::new(SampleData { rate: 48000, mono: vec![0.5; 96000], side: None })) });
         p.arrangement.tracks = crate::arrangement::Arrangement::default_tracks();
         p.arrangement.tracks[4].mute = true;
         p.arrangement.clips.push(Clip::bars(0, 4, 0, 1, true));
@@ -1693,7 +1846,7 @@ mod tests {
         use crate::arrangement::Clip;
         use crate::project::{SampleData, SampleRef};
         let mut p = Project::default();
-        p.audio_pool.push(SampleRef { name: "t".into(), path: "t.wav".into(), data: Some(Arc::new(SampleData { rate: 48000, mono: vec![0.5; 96000] })) });
+        p.audio_pool.push(SampleRef { name: "t".into(), path: "t.wav".into(), data: Some(Arc::new(SampleData { rate: 48000, mono: vec![0.5; 96000], side: None })) });
         p.arrangement.tracks = crate::arrangement::Arrangement::default_tracks();
         p.arrangement.tracks[4].output = Some(0);
         p.arrangement.clips.push(Clip::bars(0, 4, 0, 1, true));

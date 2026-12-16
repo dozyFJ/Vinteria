@@ -16,6 +16,8 @@ pub struct SamplerParams {
     pub slice_mode: bool,
     /// start of every slice in sample frames, ascending; slice n runs to the start of slice n + 1 (the last one to the end)
     pub slices: Vec<u32>,
+    /// the sounds of different keys play over each other (a kit); off = a new note cuts the one before it
+    pub poly: bool,
 }
 
 /// Most slices one sample can have (they sit on the keys from `root` up).
@@ -23,7 +25,7 @@ pub const MAX_SLICES: usize = 64;
 
 impl Default for SamplerParams {
     fn default() -> Self {
-        SamplerParams { sample: None, root: 36, volume: 0.9, release: 0.12, slice_mode: false, slices: vec![0] }
+        SamplerParams { sample: None, root: 36, volume: 0.9, release: 0.12, slice_mode: false, slices: vec![0], poly: false }
     }
 }
 
@@ -35,6 +37,8 @@ struct Voice {
     vel: f32,
     gain: f32,
     rel: bool,
+    /// a newer note has started: in a mono sampler this one has to fade out
+    cut: bool,
     fresh: bool,
     pitch: u8,
     end_tick: u64,
@@ -42,26 +46,29 @@ struct Voice {
     end: f64,
 }
 
-const VOICE: Voice = Voice { active: false, pos: 0.0, ratio: 1.0, vel: 0.0, gain: 0.0, rel: false, fresh: false, pitch: 0, end_tick: u64::MAX, end: f64::MAX };
+const VOICE: Voice = Voice { active: false, pos: 0.0, ratio: 1.0, vel: 0.0, gain: 0.0, rel: false, cut: false, fresh: false, pitch: 0, end_tick: u64::MAX, end: f64::MAX };
 
 pub struct Sampler {
-    v: [Voice; 4],
+    v: [Voice; 8],
     next: usize,
+    /// false while nothing sounds: every track has samplers in every bus, and they cost nothing then
+    live: bool,
 }
 
 impl Sampler {
     pub fn new() -> Self {
-        Sampler { v: [VOICE; 4], next: 0 }
+        Sampler { v: [VOICE; 8], next: 0, live: false }
     }
 
     pub fn note_on(&mut self, note: u8, vel: f32, end_tick: u64) {
-        // monophonic: the previous note fades out
         for v in self.v.iter_mut() {
-            v.rel = true;
+            v.cut = true;
+            v.rel |= v.pitch == note;
         }
+        self.live = true;
         let i = self.next;
         self.next = (self.next + 1) % self.v.len();
-        self.v[i] = Voice { active: true, pos: 0.0, ratio: 1.0, vel, gain: 0.0, rel: false, fresh: true, pitch: note, end_tick, end: f64::MAX };
+        self.v[i] = Voice { active: true, pos: 0.0, ratio: 1.0, vel, gain: 0.0, rel: false, cut: false, fresh: true, pitch: note, end_tick, end: f64::MAX };
     }
 
     pub fn note_off(&mut self, note: u8) {
@@ -88,6 +95,9 @@ impl Sampler {
 
     #[inline]
     pub fn render_sample(&mut self, p: &SamplerParams, sr: f32) -> f32 {
+        if !self.live {
+            return 0.0;
+        }
         let Some(sd) = p.sample.as_ref().and_then(|s| s.data.as_deref()) else { return 0.0 };
         let mut out = 0.0;
         let step = sd.rate as f64 / sr as f64;
@@ -95,6 +105,10 @@ impl Sampler {
         for v in self.v.iter_mut() {
             if !v.active {
                 continue;
+            }
+            if v.cut {
+                v.cut = false;
+                v.rel |= !p.poly;
             }
             if v.fresh {
                 if p.slice_mode {
@@ -135,9 +149,10 @@ impl Sampler {
             let f = (v.pos - i as f64) as f32;
             // a slice stops with a 4 ms fade so the cut does not click
             let tail = if v.end < f64::MAX { ((v.end - v.pos) / (0.004 * sd.rate as f64)).min(1.0) as f32 } else { 1.0 };
-            out += (sd.mono[i] * (1.0 - f) + sd.mono[i + 1] * f) * v.gain * v.vel * tail;
+            out += crate::audio_engine::dsp::hermite(&sd.mono, i, f) * v.gain * v.vel * tail;
             v.pos += step * v.ratio;
         }
+        self.live = self.v.iter().any(|v| v.active);
         out * p.volume
     }
 }
@@ -202,7 +217,7 @@ mod tests {
 
     fn params() -> SamplerParams {
         let mono: Vec<f32> = (0..24000).map(|i| (i as f32 * 0.05).sin() * 0.8).collect();
-        SamplerParams { sample: Some(SampleRef { name: "t".into(), path: String::new(), data: Some(Arc::new(SampleData { rate: 48000, mono })) }), ..SamplerParams::default() }
+        SamplerParams { sample: Some(SampleRef { name: "t".into(), path: String::new(), data: Some(Arc::new(SampleData { rate: 48000, mono, side: None })) }), ..SamplerParams::default() }
     }
 
     fn length(note: u8) -> usize {

@@ -56,6 +56,14 @@ fn mtime_secs(p: &Path) -> u64 {
     std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
 }
 
+fn manifest_build(text: &str) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        build: u64,
+    }
+    serde_json::from_str::<Manifest>(text).ok().map(|m| m.build)
+}
+
 impl Updater {
     pub fn new() -> Self {
         Updater { state: Arc::new(Mutex::new(UpState::Idle)) }
@@ -80,12 +88,12 @@ impl Updater {
         };
         Self::set(&st, UpState::Checking);
         std::thread::spawn(move || {
-            let out = curl().args(["-sL", "--max-time", "15", "-H", "Cache-Control: no-cache", &format!("{url}/latest.json")]).output();
+            let out = curl().args(["-fsSL", "--max-time", "15", "-H", "Cache-Control: no-cache", &format!("{url}/latest.json")]).output();
             let text = match out {
                 Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
                 _ => return Self::set(&st, UpState::Error("no connection".into())),
             };
-            let build = text.split("\"build\"").nth(1).and_then(|r| r.trim_start_matches([' ', ':']).split(|c: char| !c.is_ascii_digit()).next().map(|s| s.to_string())).and_then(|s| s.parse::<u64>().ok());
+            let build = manifest_build(&text);
             match build {
                 Some(b) if b > mtime_secs(&orig) + 5 => Self::set(&st, UpState::Available(b)),
                 Some(_) => Self::set(&st, UpState::Latest),
@@ -104,7 +112,7 @@ impl Updater {
         Self::set(&st, UpState::Downloading);
         std::thread::spawn(move || {
             let tmp = orig.with_extension("download");
-            let ok = curl().args(["-sL", "--max-time", "300", "-o"]).arg(&tmp).arg(format!("{url}/VinteriaDaw.exe")).status().map_or(false, |s| s.success());
+            let ok = curl().args(["-fsSL", "--max-time", "300", "-o"]).arg(&tmp).arg(format!("{url}/VinteriaDaw.exe")).status().map_or(false, |s| s.success());
             let big = std::fs::metadata(&tmp).map_or(false, |m| m.len() > 1_000_000);
             if !(ok && big) {
                 let _ = std::fs::remove_file(&tmp);
@@ -115,5 +123,30 @@ impl Updater {
                 Err(e) => Self::set(&st, UpState::Error(format!("cannot replace the exe: {e}"))),
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::manifest_build;
+
+    #[test]
+    fn reads_manifest_with_json_whitespace() {
+        assert_eq!(manifest_build("{\"build\": 1793903409}"), Some(1793903409));
+        assert_eq!(manifest_build("{\n\t\"build\"\r\n:\n\t1793903409\n}"), Some(1793903409));
+    }
+
+    #[test]
+    fn rejects_invalid_manifest_instead_of_reading_a_numeric_prefix() {
+        for text in [
+            "{\"build\": 123oops}",
+            "{\"build\": 123.5}",
+            "{\"build\": -123}",
+            "{\"build\": \"123\"}",
+            "{\"other\": 123}",
+            "{\"build\": 123} trailing text",
+        ] {
+            assert_eq!(manifest_build(text), None, "{text}");
+        }
     }
 }

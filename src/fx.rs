@@ -29,6 +29,8 @@ pub enum FxKind {
     ParaEq,
     ViHalla,
     ViGross,
+    /// an outside VST3 plugin; the file is in `FxSlot::plugin`
+    Vst3,
 }
 
 pub const ALL: [FxKind; 22] = [
@@ -74,6 +76,7 @@ impl FxKind {
             FxKind::ParaEq => "Parametric EQ",
             FxKind::ViHalla => "ViHalla",
             FxKind::ViGross => "ViGross",
+            FxKind::Vst3 => "VST3",
         }
     }
 
@@ -91,6 +94,7 @@ impl FxKind {
             FxKind::Distortion | FxKind::Clipper | FxKind::Saturator | FxKind::Bitcrusher | FxKind::Exciter => "Colour",
             FxKind::Widener | FxKind::Utility => "Utility",
             FxKind::ViGross => "Time / Volume",
+            FxKind::Vst3 => "VST3",
         }
     }
 
@@ -175,6 +179,7 @@ impl FxKind {
                 ("Slice beats", 0.125, 2.0, 0.5), ("Reverse", 0.0, 1.0, 0.0), ("Stutter", 0.0, 1.0, 0.0), ("Stutter len", 0.02, 0.5, 0.125),
                 ("Vol depth", 0.0, 1.0, 0.0), ("Pattern Morph A>B", 0.0, 1.0, 0.0), ("Smooth ms", 0.5, 50.0, 5.0), ("Mix", 0.0, 1.0, 1.0),
             ],
+            FxKind::Vst3 => ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10", "P11", "P12"].into_iter().map(|n| (n, 0.0, 1.0, 0.5)).collect(),
             _ => self.legacy_specs().to_vec(),
         }
     }
@@ -195,6 +200,8 @@ impl FxKind {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct FxSlot {
+    #[serde(default, skip_serializing_if = "is_no_automation")]
+    pub automation_key: u64,
     #[serde(default)]
     pub empty: bool,
     #[serde(default = "full_wet")]
@@ -205,7 +212,12 @@ pub struct FxSlot {
     /// parameters 5..12 of the larger plugins (older projects have none)
     #[serde(default)]
     pub x: [f32; 8],
+    /// file of the VST3 plugin (only for `FxKind::Vst3`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
 }
+
+fn is_no_automation(key: &u64) -> bool { *key == 0 }
 
 fn full_wet() -> f32 { 1.0 }
 
@@ -216,7 +228,7 @@ impl FxSlot {
         for (i, sp) in s.iter().enumerate() {
             v[i] = sp.3;
         }
-        FxSlot { empty: false, wet: 1.0, kind, on: true, p: [v[0], v[1], v[2], v[3]], x: [v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]] }
+        FxSlot { automation_key: 0, empty: false, wet: 1.0, kind, on: true, p: [v[0], v[1], v[2], v[3]], x: [v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]], plugin: None }
     }
 
     /// all parameters as one array
@@ -238,6 +250,19 @@ impl FxSlot {
 
     pub fn set(&mut self, i: usize, v: f32) {
         if i < 4 { self.p[i] = v } else { self.x[i - 4] = v }
+    }
+
+    /// name shown in the UI: the plugin's own file name for a VST3 slot
+    pub fn title(&self) -> String {
+        match (self.kind, &self.plugin) {
+            (FxKind::Vst3, Some(path)) => std::path::Path::new(path).file_stem().map_or_else(|| "VST3".into(), |s| s.to_string_lossy().into_owned()),
+            _ => self.kind.name().to_owned(),
+        }
+    }
+
+    /// a slot that hosts the VST3 plugin in `path`
+    pub fn vst3(path: &str) -> Self {
+        Self { plugin: Some(path.to_owned()), ..Self::new(FxKind::Vst3) }
     }
 
     pub fn empty() -> Self {
@@ -439,31 +464,65 @@ impl FxRun {
             FxKind::ParaEq => FxRun::Dyn(Box::new(ext::ParaEq::new())),
             FxKind::ViHalla => FxRun::Dyn(Box::new(ext::ViHalla::new(sr))),
             FxKind::ViGross => FxRun::Dyn(Box::new(ext::ViGross::new(sr))),
+            FxKind::Vst3 => FxRun::Dyn(Box::new(Silent)),
         }
     }
+
+    fn for_slot(slot: &FxSlot, sr: f32) -> FxRun {
+        #[cfg(not(target_os = "android"))]
+        if let (FxKind::Vst3, Some(path)) = (slot.kind, slot.plugin.as_deref()) {
+            return FxRun::Dyn(Box::new(crate::vst3::Vst3Fx::load(std::path::Path::new(path), sr)));
+        }
+        FxRun::new(slot.kind, sr)
+    }
+}
+
+/// stands in for a plugin that cannot be loaded: lets the audio through
+struct Silent;
+impl Stereo for Silent {
+    fn run(&mut self, l: f32, r: f32, _: &ext::Params, _: f32, _: f32) -> (f32, f32) { (l, r) }
 }
 
 /// The effect chain of one insert.
 pub struct FxChain {
     runs: Vec<(FxKind, FxRun)>,
+    plugins: Vec<Option<String>>,
 }
 
 impl FxChain {
     pub fn new() -> Self {
-        FxChain { runs: vec![] }
+        FxChain { runs: vec![], plugins: vec![] }
     }
 
     /// Rebuild the processors when the chain was edited (kinds or order changed).
     pub fn sync(&mut self, slots: &[FxSlot], sr: f32) {
-        if self.runs.len() == slots.len() && self.runs.iter().zip(slots).all(|((k, _), s)| *k == s.kind) {
+        if self.runs.len() == slots.len() && self.runs.iter().zip(slots).zip(&self.plugins).all(|(((k, _), s), p)| *k == s.kind && *p == s.plugin) {
             return;
         }
-        self.runs = slots.iter().map(|s| (s.kind, FxRun::new(s.kind, sr))).collect();
+        self.runs = slots.iter().map(|s| (s.kind, FxRun::for_slot(s, sr))).collect();
+        self.plugins = slots.iter().map(|s| s.plugin.clone()).collect();
     }
 
     #[inline]
-    pub fn process(&mut self, slots: &[FxSlot], mut l: f32, mut r: f32, bpm: f32, sr: f32) -> (f32, f32) {
-        for ((_, run), slot) in self.runs.iter_mut().zip(slots) {
+    pub fn process(&mut self, slots: &[FxSlot], l: f32, r: f32, bpm: f32, sr: f32) -> (f32, f32) {
+        self.process_automated(slots, &[], l, r, bpm, sr)
+    }
+
+    #[inline]
+    pub fn process_automated(&mut self, slots: &[FxSlot], values: &[[f32; MAX_PARAMS]],
+        mut l: f32, mut r: f32, bpm: f32, sr: f32) -> (f32, f32)
+    {
+        for (index, ((_, run), original)) in self.runs.iter_mut().zip(slots).enumerate() {
+            let mut adjusted;
+            let slot = if let Some(values) = values.get(index).filter(|values| values.iter().any(|value| value.is_finite())) {
+                adjusted = original.clone();
+                for (param, &value) in values.iter().enumerate().filter(|(_, value)| value.is_finite()) {
+                    adjusted.set(param, value);
+                }
+                &adjusted
+            } else {
+                original
+            };
             if slot.empty || !slot.on {
                 continue;
             }
@@ -593,6 +652,25 @@ mod tests {
                 energy += l * l + r * r;
             }
             assert!(energy > 1.0, "{kind:?} silent");
+        }
+    }
+
+    #[test]
+    fn every_effect_preset_is_finite_and_bounded() {
+        let sr = 48000.0;
+        for kind in ALL {
+            for (name, params) in kind.presets() {
+                let mut slot = FxSlot::new(kind);
+                slot.set_all(&params);
+                let slots = vec![slot];
+                let mut ch = FxChain::new();
+                ch.sync(&slots, sr);
+                for i in 0..sr as usize / 2 {
+                    let x = (i as f32 * 110.0 * TAU / sr).sin() * 0.7;
+                    let (l, r) = ch.process(&slots, x, x, 120.0, sr);
+                    assert!(l.is_finite() && r.is_finite() && l.abs() < 16.0 && r.abs() < 16.0, "{kind:?} / {name}: {l} {r}");
+                }
+            }
         }
     }
 

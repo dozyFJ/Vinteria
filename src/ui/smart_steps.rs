@@ -105,121 +105,135 @@ pub fn show(ui: &mut Ui, project: &mut Project, cur: usize, len: usize, play_ste
     let mem_a = egui::Id::new(("morph_a", cur, lane));
     let mem_b = egui::Id::new(("morph_b", cur, lane));
     egui::Frame::none().fill(PANEL2()).rounding(card()).stroke(Stroke::new(border_w(), border())).inner_margin(10.0).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Smart Steps").strong().size(14.0));
-            ui.separator();
-            for l in 0..NUM_DRUMS {
-                if ui.selectable_label(lane == l, DRUM_NAMES[l]).clicked() {
-                    lane = l;
-                }
-            }
-            ui.separator();
-            for (i, (_, name)) in PARAMS.iter().enumerate() {
-                if ui.selectable_label(param == i, *name).clicked() {
-                    param = i;
-                }
-            }
-        });
-        ui.add_space(6.0);
-        let ph = play_step.map(|s| (s % len.max(1)) as f32 / len.max(1) as f32);
-        waveform(ui, project, lane, ph);
-        ui.add_space(6.0);
-
-        // step grid: paint on/off on the top row, edit the chosen value on the bars below (drag across steps)
-        let (p_kind, _) = PARAMS[param];
-        let cw = ((ui.available_width() - 4.0) / len.max(1) as f32).clamp(14.0, 30.0);
-        let h = 86.0;
-        let (rect, resp) = ui.allocate_exact_size(vec2(cw * len as f32, h + 26.0), Sense::click_and_drag());
-        let steps = &mut project.patterns[cur].drums[lane];
-        let pos = resp.interact_pointer_pos().filter(|_| resp.is_pointer_button_down_on());
-        let paint_id = id.with("paint");
-        if let Some(pp) = pos {
-            let i = ((pp.x - rect.left()) / cw).floor();
-            if i >= 0.0 && (i as usize) < len {
-                let i = i as usize;
-                if pp.y < rect.top() + 24.0 {
-                    // Step Paint: the first touched step decides whether the drag paints or erases
-                    let target = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(paint_id, || !steps[i].on));
-                    steps[i].on = target;
-                } else if steps[i].on {
-                    let t = 1.0 - (pp.y - (rect.top() + 26.0)) / h;
-                    if p_kind == Param::Slide {
-                        if resp.drag_started() || resp.clicked() {
-                            steps[i].slide = !steps[i].slide;
+        // Layout: left sidebar (drum lanes) + right content
+        ui.horizontal(|ui| {
+            // Left sidebar: drum lanes (full height, fixed width)
+            egui::Frame::none().fill(PANEL3()).rounding(2.0).inner_margin(6.0).show(ui, |ui| {
+                ui.set_width(120.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Smart Steps").strong().size(13.0));
+                    ui.add_space(8.0);
+                    for l in 0..NUM_DRUMS {
+                        let r = ui.add_sized([ui.available_width(), 32.0], egui::Button::new(RichText::new(DRUM_NAMES[l]).size(12.0)).fill(if lane == l { lane_col(l) } else { PANEL2() }).stroke(Stroke::new(1.0, if lane == l { TEAL() } else { border() })));
+                        if r.clicked() {
+                            lane = l;
                         }
-                    } else {
-                        set_norm(&mut steps[i], p_kind, t);
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            // Right section: params, waveform, grid
+            ui.vertical(|ui| {
+                // Param selector
+                ui.horizontal(|ui| {
+                    for (i, (_, name)) in PARAMS.iter().enumerate() {
+                        if ui.selectable_label(param == i, *name).clicked() {
+                            param = i;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                let ph = play_step.map(|s| (s % len.max(1)) as f32 / len.max(1) as f32);
+                waveform(ui, project, lane, ph);
+                ui.add_space(6.0);
+
+                // step grid: paint on/off on the top row, edit the chosen value on the bars below (drag across steps)
+                let (p_kind, _) = PARAMS[param];
+                let cw = ((ui.available_width() - 4.0) / len.max(1) as f32).clamp(14.0, 30.0);
+                let h = 86.0;
+                let (rect, resp) = ui.allocate_exact_size(vec2(cw * len as f32, h + 26.0), Sense::click_and_drag());
+                let steps = &mut project.patterns[cur].drums[lane];
+                let pos = resp.interact_pointer_pos().filter(|_| resp.is_pointer_button_down_on());
+                let paint_id = id.with("paint");
+                if let Some(pp) = pos {
+                    let i = ((pp.x - rect.left()) / cw).floor();
+                    if i >= 0.0 && (i as usize) < len {
+                        let i = i as usize;
+                        if pp.y < rect.top() + 24.0 {
+                            // Step Paint: the first touched step decides whether the drag paints or erases
+                            let target = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(paint_id, || !steps[i].on));
+                            steps[i].on = target;
+                        } else if steps[i].on {
+                            let t = 1.0 - (pp.y - (rect.top() + 26.0)) / h;
+                            if p_kind == Param::Slide {
+                                if resp.drag_started() || resp.clicked() {
+                                    steps[i].slide = !steps[i].slide;
+                                }
+                            } else {
+                                set_norm(&mut steps[i], p_kind, t);
+                            }
+                        }
+                    }
+                } else {
+                    ui.data_mut(|d| d.remove::<bool>(paint_id));
+                }
+                let p = ui.painter();
+                let col = lane_col(lane);
+                for s in 0..len {
+                    let st = steps[s];
+                    let x0 = rect.left() + s as f32 * cw;
+                    let cell = Rect::from_min_size(pos2(x0 + 1.0, rect.top()), vec2(cw - 2.0, 22.0));
+                    let base = if (s / 4) % 2 == 0 { PANEL3() } else { PANEL3().linear_multiply(0.8) };
+                    p.rect_filled(cell, 6.0, if st.on { col } else { base });
+                    if st.is_smart() && st.on {
+                        p.circle_filled(cell.right_top() + vec2(-4.0, 4.0), 2.0, egui::Color32::WHITE);
+                    }
+                    if play_step.map_or(false, |ps| ps % len == s) {
+                        p.rect_stroke(cell, 6.0, Stroke::new(2.0, CYAN()));
+                    }
+                    let bar_area = Rect::from_min_size(pos2(x0 + 2.0, rect.top() + 26.0), vec2(cw - 4.0, h));
+                    p.rect_filled(bar_area, 4.0, INSET().linear_multiply(0.6));
+                    if st.on {
+                        let t = norm(&st, p_kind);
+                        let bar = if matches!(p_kind, Param::Pitch | Param::Pan) {
+                            let mid = bar_area.bottom() - h * 0.5;
+                            let y = bar_area.bottom() - t * h;
+                            Rect::from_min_max(pos2(bar_area.left(), y.min(mid)), pos2(bar_area.right(), y.max(mid)))
+                        } else {
+                            Rect::from_min_max(pos2(bar_area.left(), bar_area.bottom() - t * h), bar_area.right_bottom())
+                        };
+                        p.rect_filled(bar, 4.0, col.linear_multiply(0.85));
+                        if cw >= 20.0 {
+                            p.text(pos2(bar_area.center().x, bar_area.top() + 8.0), Align2::CENTER_CENTER, label(&st, p_kind), FontId::monospace(8.5), TEXT());
+                        }
                     }
                 }
-            }
-        } else {
-            ui.data_mut(|d| d.remove::<bool>(paint_id));
-        }
-        let p = ui.painter();
-        let col = lane_col(lane);
-        for s in 0..len {
-            let st = steps[s];
-            let x0 = rect.left() + s as f32 * cw;
-            let cell = Rect::from_min_size(pos2(x0 + 1.0, rect.top()), vec2(cw - 2.0, 22.0));
-            let base = if (s / 4) % 2 == 0 { PANEL3() } else { PANEL3().linear_multiply(0.8) };
-            p.rect_filled(cell, 6.0, if st.on { col } else { base });
-            if st.is_smart() && st.on {
-                p.circle_filled(cell.right_top() + vec2(-4.0, 4.0), 2.0, egui::Color32::WHITE);
-            }
-            if play_step.map_or(false, |ps| ps % len == s) {
-                p.rect_stroke(cell, 6.0, Stroke::new(2.0, CYAN()));
-            }
-            let bar_area = Rect::from_min_size(pos2(x0 + 2.0, rect.top() + 26.0), vec2(cw - 4.0, h));
-            p.rect_filled(bar_area, 4.0, INSET().linear_multiply(0.6));
-            if st.on {
-                let t = norm(&st, p_kind);
-                let bar = if matches!(p_kind, Param::Pitch | Param::Pan) {
-                    let mid = bar_area.bottom() - h * 0.5;
-                    let y = bar_area.bottom() - t * h;
-                    Rect::from_min_max(pos2(bar_area.left(), y.min(mid)), pos2(bar_area.right(), y.max(mid)))
-                } else {
-                    Rect::from_min_max(pos2(bar_area.left(), bar_area.bottom() - t * h), bar_area.right_bottom())
-                };
-                p.rect_filled(bar, 4.0, col.linear_multiply(0.85));
-                if cw >= 20.0 {
-                    p.text(pos2(bar_area.center().x, bar_area.top() + 8.0), Align2::CENTER_CENTER, label(&st, p_kind), FontId::monospace(8.5), TEXT());
-                }
-            }
-        }
-        ui.add_space(6.0);
+                ui.add_space(6.0);
 
-        // Morph A/B: store the lane in A and B, then blend with the slider (applies to the real lane immediately)
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Morph").small().color(DIM()));
-            if ui.button("Set A").on_hover_text("Store this lane as A").clicked() {
-                let snap = project.patterns[cur].drums[lane][..len].to_vec();
-                ui.data_mut(|d| d.insert_temp(mem_a, snap));
-            }
-            if ui.button("Set B").on_hover_text("Store this lane as B").clicked() {
-                let snap = project.patterns[cur].drums[lane][..len].to_vec();
-                ui.data_mut(|d| d.insert_temp(mem_b, snap));
-            }
-            let a = ui.data(|d| d.get_temp::<Vec<Step>>(mem_a));
-            let b = ui.data(|d| d.get_temp::<Vec<Step>>(mem_b));
-            let mut t = ui.data(|d| d.get_temp::<f32>(id.with("t"))).unwrap_or(0.0);
-            let ready = a.is_some() && b.is_some();
-            if ui.add_enabled(ready, egui::Slider::new(&mut t, 0.0..=1.0).text("A > B")).changed() {
-                if let (Some(a), Some(b)) = (&a, &b) {
-                    morph(a, b, t, &mut project.patterns[cur].drums[lane][..len]);
-                }
-            }
-            ui.data_mut(|d| d.insert_temp(id.with("t"), t));
-            if ui.button("Clear lane").clicked() {
-                for s in project.patterns[cur].drums[lane].iter_mut() {
-                    *s = Step::default();
-                }
-            }
-            if ui.button("Reset smart values").clicked() {
-                for s in project.patterns[cur].drums[lane].iter_mut() {
-                    let (on, vel) = (s.on, s.vel);
-                    *s = Step::new(on, vel);
-                }
-            }
+                // Morph A/B: store the lane in A and B, then blend with the slider (applies to the real lane immediately)
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Morph").small().color(DIM()));
+                    if ui.button("Set A").on_hover_text("Store this lane as A").clicked() {
+                        let snap = project.patterns[cur].drums[lane][..len].to_vec();
+                        ui.data_mut(|d| d.insert_temp(mem_a, snap));
+                    }
+                    if ui.button("Set B").on_hover_text("Store this lane as B").clicked() {
+                        let snap = project.patterns[cur].drums[lane][..len].to_vec();
+                        ui.data_mut(|d| d.insert_temp(mem_b, snap));
+                    }
+                    let a = ui.data(|d| d.get_temp::<Vec<Step>>(mem_a));
+                    let b = ui.data(|d| d.get_temp::<Vec<Step>>(mem_b));
+                    let mut t = ui.data(|d| d.get_temp::<f32>(id.with("t"))).unwrap_or(0.0);
+                    let ready = a.is_some() && b.is_some();
+                    if ui.add_enabled(ready, egui::Slider::new(&mut t, 0.0..=1.0).text("A > B")).changed() {
+                        if let (Some(a), Some(b)) = (&a, &b) {
+                            morph(a, b, t, &mut project.patterns[cur].drums[lane][..len]);
+                        }
+                    }
+                    ui.data_mut(|d| d.insert_temp(id.with("t"), t));
+                    if ui.button("Clear lane").clicked() {
+                        for s in project.patterns[cur].drums[lane].iter_mut() {
+                            *s = Step::default();
+                        }
+                    }
+                    if ui.button("Reset smart values").clicked() {
+                        for s in project.patterns[cur].drums[lane].iter_mut() {
+                            let (on, vel) = (s.on, s.vel);
+                            *s = Step::new(on, vel);
+                        }
+                    }
+                });
+            });
         });
     });
     ui.data_mut(|d| d.insert_temp(id, (lane, param)));

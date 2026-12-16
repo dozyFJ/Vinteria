@@ -5,7 +5,7 @@ use crate::audio_engine::Cmd;
 use super::widgets::lerp_color;
 use crate::project::{load_wav, Project, SampleData, SampleRef};
 use crate::sequencer::{DRUM_NAMES, NUM_DRUMS};
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
 use crate::rfd;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -42,6 +42,59 @@ fn scan_dir(path: &Path, depth: usize, budget: &mut usize) -> Vec<Node> {
     files.sort_by_key(key);
     dirs.extend(files);
     dirs
+}
+
+/// Unpacks the sounds of a ZIP into `samples/<name of the ZIP>`: only WAV files are kept, with their folders.
+/// Returns the name of the new folder, how many sounds it holds and whether the whole ZIP could be read.
+#[cfg(windows)]
+pub fn import_zip(zip: &Path) -> Result<(String, usize, bool), String> {
+    use std::os::windows::process::CommandExt;
+    fn wavs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            // "._Kick.wav" and __MACOSX are leftovers of a Mac, not sounds; links never lead out of the folder
+            if entry.file_name().to_string_lossy().starts_with("._") || entry.file_name() == "__MACOSX" { continue; }
+            if kind.is_dir() && depth < 12 { wavs(&path, depth + 1, out); }
+            else if kind.is_file() && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")) { out.push(path); }
+        }
+    }
+    let name: String = zip.file_stem().unwrap_or_default().to_string_lossy().chars()
+        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { ' ' } else { c }).collect();
+    let name = match name.trim_matches(|c: char| c == '.' || c.is_whitespace()) { "" => "Звуки", name => name }.to_owned();
+    let stamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    // next to `samples`, so that a half unpacked folder never shows up in the browser
+    let temp = std::env::current_dir().map_err(|e| e.to_string())?.join(format!("samples-import-{stamp}"));
+    std::fs::create_dir_all(&temp).map_err(|e| format!("не получилось создать папку: {e}"))?;
+    let result = (|| {
+        // the archiver that is a part of Windows
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
+        let status = std::process::Command::new(system.join("System32").join("tar.exe")).arg("-xf").arg(zip).arg("-C").arg(&temp)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000).status().map_err(|e| format!("не получилось распаковать: {e}"))?;
+        let mut found = vec![];
+        wavs(&temp, 0, &mut found);
+        if found.is_empty() {
+            return Err(if status.success() { "в архиве нет WAV-файлов" } else { "архив повреждён или закрыт паролем" }.to_owned());
+        }
+        // a ZIP often holds one folder with everything in it: that folder is the pack itself
+        let mut root = temp.clone();
+        while let Some(first) = found[0].strip_prefix(&root).ok().and_then(|p| p.components().next()).map(|part| root.join(part)) {
+            if first.is_dir() && found.iter().all(|path| path.starts_with(&first)) { root = first; } else { break; }
+        }
+        let samples = PathBuf::from("samples");
+        let name = std::iter::once(name.clone()).chain((2..).map(|n| format!("{name} ({n})")))
+            .find(|name| !samples.join(name).exists()).unwrap_or_default();
+        let target = samples.join(&name);
+        for path in &found {
+            let to = target.join(path.strip_prefix(&root).map_err(|e| e.to_string())?);
+            if let Some(dir) = to.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
+            std::fs::rename(path, &to).map_err(|e| format!("не получилось сохранить звук: {e}"))?;
+        }
+        Ok((name, found.len(), status.success()))
+    })();
+    let _ = std::fs::remove_dir_all(&temp);
+    result
 }
 
 pub struct Library {
@@ -161,7 +214,7 @@ impl Library {
         Ok(d)
     }
 
-    pub fn assign(&mut self, project: &mut Project, lane: usize, path: &Path) {
+    pub fn assign(&mut self, project: &mut Project, lane: usize, path: &Path) -> bool {
         match self.get(path) {
             Ok(data) => {
                 let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -169,8 +222,12 @@ impl Library {
                 project.drum_fx.resize(NUM_DRUMS, crate::project::SampleFx::default());
                 project.drum_fx[lane] = crate::project::SampleFx::default();
                 self.message = format!("{name} -> {}", DRUM_NAMES[lane]);
+                true
             }
-            Err(e) => self.message = format!("Load failed: {e}"),
+            Err(e) => {
+                self.message = format!("Load failed: {e}");
+                false
+            }
         }
     }
 
@@ -186,11 +243,11 @@ impl Library {
     }
 
     /// A WAV dropped on a MIDI track: the track plays that sound on every key (the 808 Sampler, with its own sample).
-    pub fn assign_track_sampler(&mut self, project: &mut Project, lane: usize, path: &Path) {
+    pub fn assign_track_sampler(&mut self, project: &mut Project, lane: usize, path: &Path) -> bool {
         match self.get(path) {
             Ok(data) => {
                 if lane >= project.arrangement.tracks.len() {
-                    return;
+                    return false;
                 }
                 let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let t = &mut project.arrangement.tracks[lane];
@@ -198,8 +255,12 @@ impl Library {
                 t.instrument = Some(crate::piano_roll::Track::Sampler);
                 t.blank = false;
                 self.message = format!("{name} -> {}", t.name);
+                true
             }
-            Err(e) => self.message = format!("Load failed: {e}"),
+            Err(e) => {
+                self.message = format!("Load failed: {e}");
+                false
+            }
         }
     }
 
@@ -506,20 +567,27 @@ impl Library {
                 }
             }
             None => {
-                p.text(rect.center(), egui::Align2::CENTER_CENTER, "click a sound in the Browser", egui::FontId::proportional(12.0), LIGHT());
+                p.text(rect.center(), egui::Align2::CENTER_CENTER, super::ru("click a sound in the Browser"), egui::FontId::proportional(12.0), LIGHT());
             }
         }
     }
 
     /// Put a sound on the Playlist: as a clip at the end of the first audio track, or on a new audio track of its own.
     fn send_to_playlist(&mut self, project: &mut Project, f: &Path, new_track: bool) {
+        let lane = if new_track { None } else {
+            project.arrangement.tracks.iter().position(|t| t.kind == crate::arrangement::TrackKind::Audio)
+        };
+        let _ = self.insert_audio_clip(project, f, lane, 1);
+    }
+
+    pub(super) fn insert_audio_clip(&mut self, project: &mut Project, f: &Path, lane: Option<usize>, snap: u32) -> Result<usize, String> {
         use crate::arrangement::{Clip, TrackKind};
-        let Ok(data) = self.get(f) else { return };
+        let data = self.get(f)?;
         let secs = data.mono.len() as f32 / data.rate as f32;
         let name = f.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
         let idx = project.pool_index(&name, &f.to_string_lossy(), data);
-        let lane = match project.arrangement.tracks.iter().position(|t| t.kind == TrackKind::Audio) {
-            Some(l) if !new_track => l,
+        let lane = match lane.filter(|&l| project.arrangement.tracks.get(l).is_some_and(|t| t.kind == TrackKind::Audio)) {
+            Some(l) => l,
             _ => {
                 project.arrangement.add_track(TrackKind::Audio);
                 let l = project.arrangement.tracks.len() - 1;
@@ -528,12 +596,16 @@ impl Library {
             }
         };
         let start = project.arrangement.clips.iter().filter(|c| c.lane == lane).map(|c| c.end_tick()).max().unwrap_or(0);
+        let snap = snap.max(1);
+        let start = start.div_ceil(snap).saturating_mul(snap);
         let ticks = ((secs * project.bpm / 60.0 * crate::sequencer::PPQ as f32).round() as u32).max(24);
         let c = Clip::new(idx, lane, start, ticks, true);
-        if project.arrangement.can_place(&c, None) {
-            project.arrangement.clips.push(c);
-            project.song_mode = true;
+        if !project.arrangement.can_place(&c, None) {
+            return Err("Cannot place this audio clip on the track.".into());
         }
+        project.arrangement.clips.push(c);
+        project.song_mode = true;
+        Ok(project.arrangement.clips.len() - 1)
     }
 
     /// The sound player: Play / Stop, the waveform with a moving playhead (click it to start from that point) and the time.
@@ -605,7 +677,7 @@ impl Library {
                 }
             }
             None => {
-                p.text(rect.center(), egui::Align2::CENTER_CENTER, "click a sound in the Browser", egui::FontId::proportional(12.0), LIGHT());
+                p.text(rect.center(), egui::Align2::CENTER_CENTER, super::ru("click a sound in the Browser"), egui::FontId::proportional(12.0), LIGHT());
             }
         }
     }
@@ -631,6 +703,10 @@ mod tests {
     fn search_list_contains_sounds_from_sub_folders() {
         let l = Library::new();
         let samples = std::path::Path::new("samples");
+        if !std::fs::read_dir(samples).map_or(false, |mut d| d.any(|e| e.map_or(false, |e| e.path().is_dir()))) {
+            eprintln!("no sample sub-folders (packs are local only), skipping");
+            return;
+        }
         // the 808 Mafia / Phonk kits live in sub-folders: the flat list used by the search has to reach them
         assert!(l.files.iter().any(|f| f.parent().map_or(false, |d| d != samples)), "no file from a sub-folder in the search list");
     }
@@ -639,6 +715,10 @@ mod tests {
 
     #[test]
     fn default_kit_loads_all_lanes() {
+        if !std::path::Path::new("samples/808 Mafia").is_dir() {
+            eprintln!("808 Mafia pack not present (local only), skipping");
+            return;
+        }
         let mut p = Project::default();
         let mut l = Library::new();
         l.apply_default_kit(&mut p);

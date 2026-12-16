@@ -34,6 +34,11 @@ pub struct VizState {
     beat: f32,
     cooldown: f32,
     energy: f32,
+    avg_energy: f32,
+    /// a hit in the sound (kick, snare, a stab): 1 when it lands, then fading
+    punch: f32,
+    punch_wait: f32,
+    hits: u32,
     t: f32,
     particles: Vec<Particle>,
     seed: u32,
@@ -57,6 +62,10 @@ impl VizState {
             beat: 0.0,
             cooldown: 0.0,
             energy: 0.0,
+            avg_energy: 0.0,
+            punch: 0.0,
+            punch_wait: 0.0,
+            hits: 0,
             t: 0.0,
             particles: vec![],
             seed: 12345,
@@ -114,7 +123,31 @@ impl VizState {
             self.cooldown = 0.16;
         }
         self.beat = (self.beat - dt * 3.2).max(0.0);
+        self.punch = (self.punch - dt * 3.6).max(0.0);
+        self.punch_wait -= dt;
+        let kick = self.bass > self.avg_bass * 1.12 + 0.03 && self.bass > 0.25;
+        let stab = self.energy > self.avg_energy * 1.12 + 0.02 && self.energy > 0.12;
+        if (kick || stab) && self.punch_wait <= 0.0 {
+            self.punch = if kick { 1.0 } else { 0.7 };
+            self.punch_wait = 0.14;
+            self.hits = self.hits.wrapping_add(1);
+        }
+        self.avg_energy += (self.energy - self.avg_energy) * 0.08;
     }
+}
+
+/// What the master output sounds like on this frame, for effects that follow the track.
+pub struct Heard {
+    /// 1 on a hit, fading after it
+    pub punch: f32,
+    pub bass: f32,
+    /// counts the hits, so each one can look different
+    pub hits: u32,
+}
+
+pub fn hear(ctx: &egui::Context, st: &mut VizState, shared: &Shared, sr: f32) -> Heard {
+    master_bands(ctx, st, shared, sr);
+    Heard { punch: st.punch, bass: st.bass, hits: st.hits }
 }
 
 /// In-place iterative radix-2 FFT.
@@ -193,6 +226,41 @@ fn hash(i: u32) -> f32 {
 
 fn alpha(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0) as u8)
+}
+
+/// The columns of the Master card, low notes on the left, each 0..=1.
+pub fn master_bands(ctx: &egui::Context, st: &mut VizState, shared: &Shared, sr: f32) -> [f32; 16] {
+    let (now, dt) = ctx.input(|i| (i.time, i.stable_dt.clamp(0.001, 0.1)));
+    let id = egui::Id::new("master_bands_sample_time");
+    let last = ctx.data(|d| d.get_temp::<f64>(id)).unwrap_or(-1.0);
+    if now - last >= 1.0 / 60.0 {
+        st.analyze(&shared.wave_snapshot(FFT_N), sr, dt);
+        ctx.data_mut(|d| d.insert_temp(id, now));
+    }
+    std::array::from_fn(|column| {
+        let width = BANDS / 16;
+        st.bands[column * width..(column + 1) * width].iter().fold(0.0f32, |top, &band| top.max(band))
+    })
+}
+
+/// Compact live spectrum using the same FFT and audio snapshot as the full visualizer.
+pub fn dock_spectrum(ui: &mut Ui, st: &mut VizState, shared: &Shared, sr: f32, width: f32) {
+    let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.1);
+    let now = ui.input(|i| i.time);
+    let id = egui::Id::new("album_spectrum_sample_time");
+    let last = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(-1.0);
+    if now - last >= 1.0 / 30.0 {
+        st.analyze(&shared.wave_snapshot(FFT_N), sr, dt);
+        ui.data_mut(|d| d.insert_temp(id, now));
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(width.max(24.0), 30.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 7.0, INSET());
+    let gap = rect.width() / BANDS as f32;
+    for (i, &v) in st.bands.iter().enumerate() {
+        let height = (v * (rect.height() - 6.0)).max(1.0);
+        let bar = Rect::from_center_size(pos2(rect.left() + (i as f32 + 0.5) * gap, rect.center().y), vec2((gap - 2.0).max(1.0), height));
+        ui.painter().rect_filled(bar, 1.0, TEAL());
+    }
 }
 
 pub fn show(ui: &mut Ui, st: &mut VizState, shared: &Shared, sr: f32, title: &str, bpm: f32, playing: bool) {

@@ -1,4 +1,4 @@
-//! Project Manager: the project data model, default project, save/load (.synthesia JSON), WAV sample loading.
+//! Project Manager: the project data model, default project, save/load (Winteria .wd JSON), WAV sample loading.
 use crate::arrangement::{Arrangement, Clip};
 use crate::instruments::{AnalogParams, Bass808Params, SynthParams, WavetableParams};
 use crate::mixer::{default_channels, Channel, NUM_INSERTS, NUM_STRIPS};
@@ -10,10 +10,35 @@ use std::sync::Arc;
 
 pub const FILE_VERSION: u32 = 2;
 
-/// Decoded mono sample (shared, immutable).
+/// Decoded sample (shared, immutable).
 pub struct SampleData {
     pub rate: u32,
+    /// the middle of a stereo sound: (left + right) / 2
     pub mono: Vec<f32>,
+    /// (left - right) / 2; None: the sound is the same on both sides
+    pub side: Option<Vec<f32>>,
+}
+
+impl SampleData {
+    /// From frames of `channels` values; a file with the same sound on both sides becomes a mono one.
+    pub fn from_frames(rate: u32, channels: usize, data: &[f32]) -> SampleData {
+        let frames = || data.chunks_exact(channels.max(1));
+        let side = (channels == 2 && frames().any(|f| (f[0] - f[1]).abs() > 1e-5)).then(|| frames().map(|f| (f[0] - f[1]) * 0.5).collect());
+        SampleData { rate, mono: frames().map(|f| f.iter().sum::<f32>() / channels.max(1) as f32).collect(), side }
+    }
+
+    /// Writes the sound as it is into a new 32-bit float WAV.
+    pub fn write(&self, path: &Path) -> Result<(), String> {
+        let spec = hound::WavSpec { channels: if self.side.is_some() { 2 } else { 1 }, sample_rate: self.rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let mut writer = hound::WavWriter::create(path, spec).map_err(|e| e.to_string())?;
+        for (i, &middle) in self.mono.iter().enumerate() {
+            match &self.side {
+                Some(side) => for value in [middle + side[i], middle - side[i]] { writer.write_sample(value).map_err(|e| e.to_string())?; },
+                None => writer.write_sample(middle).map_err(|e| e.to_string())?,
+            }
+        }
+        writer.finalize().map_err(|e| e.to_string())
+    }
 }
 
 /// FL-style "precomputed effects" and playback range of a channel's sample. They are applied to the loaded sound itself
@@ -48,34 +73,42 @@ impl SampleFx {
         let a = (self.start.clamp(0.0, 1.0) * n as f32) as usize;
         let b = ((self.end.clamp(0.0, 1.0) * n as f32) as usize).min(n);
         let (a, b) = if b > a + 1 { (a, b) } else { (a.min(n.saturating_sub(2)), (a + 2).min(n)) };
-        let mut v: Vec<f32> = src.mono[a..b].to_vec();
-        if self.remove_dc && !v.is_empty() {
-            let mean = v.iter().sum::<f32>() / v.len() as f32;
-            for x in v.iter_mut() {
-                *x -= mean;
-            }
-        }
-        if self.reverse {
-            v.reverse();
-        }
-        let len = v.len();
-        let fi = (self.fade_in.clamp(0.0, 1.0) * len as f32) as usize;
-        for i in 0..fi.min(len) {
-            v[i] *= i as f32 / fi as f32;
-        }
-        let fo = (self.fade_out.clamp(0.0, 1.0) * len as f32) as usize;
-        for i in 0..fo.min(len) {
-            v[len - 1 - i] *= i as f32 / fo as f32;
-        }
-        if self.normalize {
-            let peak = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-            if peak > 1e-6 {
+        let process = |channel: &[f32]| {
+            let mut v: Vec<f32> = channel[a..b].to_vec();
+            if self.remove_dc && !v.is_empty() {
+                let mean = v.iter().sum::<f32>() / v.len() as f32;
                 for x in v.iter_mut() {
+                    *x -= mean;
+                }
+            }
+            if self.reverse {
+                v.reverse();
+            }
+            let len = v.len();
+            let fi = (self.fade_in.clamp(0.0, 1.0) * len as f32) as usize;
+            for i in 0..fi.min(len) {
+                v[i] *= i as f32 / fi as f32;
+            }
+            let fo = (self.fade_out.clamp(0.0, 1.0) * len as f32) as usize;
+            for i in 0..fo.min(len) {
+                v[len - 1 - i] *= i as f32 / fo as f32;
+            }
+            v
+        };
+        let mut v = process(&src.mono);
+        let mut side = src.side.as_deref().map(process);
+        if self.normalize {
+            let peak = match &side {
+                Some(side) => v.iter().zip(side).fold(0.0f32, |m, (x, s)| m.max(x.abs() + s.abs())),
+                None => v.iter().fold(0.0f32, |m, x| m.max(x.abs())),
+            };
+            if peak > 1e-6 {
+                for x in v.iter_mut().chain(side.iter_mut().flatten()) {
                     *x /= peak;
                 }
             }
         }
-        SampleData { rate: src.rate, mono: v }
+        SampleData { rate: src.rate, mono: v, side }
     }
 }
 
@@ -100,10 +133,26 @@ impl PartialEq for SampleRef {
 }
 
 pub fn load_wav(path: &Path) -> Result<SampleData, String> {
-    let mut r = hound::WavReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(target_arch = "wasm32")]
+    if let Some(bytes) = crate::web::sample_bytes(path) {
+        return decode_wav(std::io::Cursor::new(bytes));
+    }
+    let input = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    decode_wav(std::io::BufReader::new(input))
+}
+
+pub(crate) fn decode_wav(input: impl std::io::Read) -> Result<SampleData, String> {
+    // long enough for a whole vocal take or a finished song
+    decode_wav_with_limit(input, Some(600))
+}
+
+fn decode_wav_with_limit(input: impl std::io::Read, seconds: Option<usize>) -> Result<SampleData, String> {
+    let mut r = hound::WavReader::new(input).map_err(|e| format!("invalid WAV: {e}"))?;
     let spec = r.spec();
     let ch = spec.channels.max(1) as usize;
-    let max_samples = (spec.sample_rate as usize).saturating_mul(60).saturating_mul(ch);
+    let max_samples = seconds.map_or(usize::MAX, |seconds| {
+        (spec.sample_rate as usize).saturating_mul(seconds).saturating_mul(ch)
+    });
     let raw: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => r.samples::<f32>().take(max_samples).collect::<Result<Vec<_>, _>>().map_err(|e| format!("invalid WAV data: {e}"))?,
         hound::SampleFormat::Int => {
@@ -114,12 +163,11 @@ pub fn load_wav(path: &Path) -> Result<SampleData, String> {
     if raw.iter().any(|v| !v.is_finite()) {
         return Err("invalid WAV data: non-finite sample".into());
     }
-    let mut mono: Vec<f32> = raw.chunks(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect();
-    mono.truncate(spec.sample_rate as usize * 60);
-    if mono.len() < 2 {
+    let sample = SampleData::from_frames(spec.sample_rate, ch, &raw);
+    if sample.mono.len() < 2 {
         return Err("sample is empty".into());
     }
-    Ok(SampleData { rate: spec.sample_rate, mono })
+    Ok(sample)
 }
 
 /// Relative sample paths belong to the project, with a basename fallback for
@@ -134,7 +182,39 @@ fn resolve_sample_path(dir: &Path, stored: &str) -> PathBuf {
     if beside.is_file() {
         return beside;
     }
+    if !path.is_file() {
+        if let Some(found) = find_in_library(Path::new("samples"), stored) {
+            return found;
+        }
+    }
     path.to_path_buf()
+}
+
+/// A sample whose original folder is gone, looked up in the program's own library. The file name and at least its
+/// parent folder must match: packs reuse names such as "HIHAT (2).wav" for different sounds. A tie finds nothing.
+fn find_in_library(root: &Path, stored: &str) -> Option<PathBuf> {
+    fn walk(dir: &Path, wanted: &[String], tail: &mut Vec<String>, best: &mut (usize, Option<PathBuf>)) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            tail.push(entry.file_name().to_string_lossy().to_lowercase());
+            if kind.is_dir() && tail.len() < 8 {
+                walk(&entry.path(), wanted, tail, best);
+            } else if kind.is_file() {
+                let score = tail.iter().rev().zip(wanted.iter().rev()).take_while(|(a, b)| a == b).count();
+                if score > best.0 {
+                    *best = (score, Some(entry.path()));
+                } else if score == best.0 {
+                    best.1 = None;
+                }
+            }
+            tail.pop();
+        }
+    }
+    let wanted: Vec<String> = stored.split(['/', '\\']).filter(|part| !part.is_empty()).map(str::to_lowercase).collect();
+    let mut best = (1, None);
+    walk(root, &wanted, &mut vec![], &mut best);
+    best.1
 }
 
 /// Master bus: glue compressor and a two-band tone control, in front of the limiter.
@@ -160,6 +240,63 @@ impl Default for MasterFx {
 pub struct Scene {
     pub name: String,
     pub arrangement: Arrangement,
+    /// the main arrangement: patterns are sent into it to build the song
+    #[serde(default)]
+    pub main: bool,
+}
+
+/// Puts `source` after the end of `target`, from the next whole bar.
+fn append_arrangement(target: &mut Arrangement, source: &Arrangement) -> Result<u32, String> {
+    let end = target.clips.iter().map(|clip| clip.end_tick())
+        .chain(target.tracks.iter().flat_map(|track| track.fx_automation.iter().map(|clip| clip.end())))
+        .max().unwrap_or(0);
+    let bar = end.div_ceil(TICKS_PER_BAR);
+    let shift = bar * TICKS_PER_BAR;
+    let mut taken = vec![false; target.tracks.len()];
+    for (lane, track) in source.tracks.iter().enumerate() {
+        if !source.clips.iter().any(|clip| clip.lane == lane) {
+            continue;
+        }
+        let same = |other: &crate::arrangement::ArrTrack| {
+            other.name == track.name && other.kind == track.kind && other.instrument == track.instrument
+                && other.output == track.output && other.transpose == track.transpose
+                && other.sampler == track.sampler && other.snd == track.snd
+                && !other.playlist_locked && other.auto_vol.is_empty() && track.auto_vol.is_empty()
+        };
+        let found = target.tracks.iter().enumerate().position(|(at, other)| !taken.get(at).copied().unwrap_or(true) && same(other));
+        let mut automation = track.fx_automation.clone();
+        for clip in &mut automation {
+            clip.start = clip.start.saturating_add(shift);
+        }
+        let at = match found {
+            Some(at) => {
+                target.tracks[at].fx_automation.extend(automation);
+                at
+            }
+            None => {
+                if target.tracks.len() >= crate::session::MAX_LANES {
+                    return Err(format!("В аранжировке не хватает дорожек (максимум {})", crate::session::MAX_LANES));
+                }
+                let mut copy = track.clone();
+                copy.group = 0;
+                copy.fx_automation = automation;
+                for point in &mut copy.auto_vol {
+                    point.tick = point.tick.saturating_add(shift);
+                }
+                target.tracks.push(copy);
+                taken.push(false);
+                target.tracks.len() - 1
+            }
+        };
+        taken[at] = true;
+        for clip in source.clips.iter().filter(|clip| clip.lane == lane) {
+            let mut copy = *clip;
+            copy.lane = at;
+            copy.start = copy.start.saturating_add(shift);
+            target.clips.push(copy);
+        }
+    }
+    Ok(bar)
 }
 
 /// One note the user played, remembered for Retrospective Record: seconds since the program started, length in seconds.
@@ -171,10 +308,29 @@ pub struct RetroNote {
     pub vel: u8,
 }
 
+/// A sticky note. `lane == None`: lies free in the Notes menu; `lane` only: on the track; `lane` + `start`: on the clip that starts there.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sticky {
+    pub text: String,
+    pub color: u8,
+    #[serde(default)]
+    pub lane: Option<usize>,
+    #[serde(default)]
+    pub start: Option<u32>,
+}
+
+pub const STICKY_COLORS: [(u8, u8, u8); 6] = [(255, 226, 110), (255, 160, 190), (150, 225, 140), (130, 200, 255), (255, 175, 110), (200, 170, 255)];
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Project {
     pub name: String,
+    /// sticky notes: free, glued to a track (`lane`) or to a clip (`lane` + `start`)
+    #[serde(default)]
+    pub stickies: Vec<Sticky>,
+    /// the free-text notepad of the project
+    #[serde(default)]
+    pub notepad: String,
     /// Patterns: each one is its own arrangement (tracks + clips). The ACTIVE one lives in `arrangement`; the others are stored here.
     pub scenes: Vec<Scene>,
     pub active_scene: usize,
@@ -182,6 +338,8 @@ pub struct Project {
     pub swing: f32,
     pub metronome: bool,
     pub master_volume: f32,
+    /// master "Punch" (psychoacoustic bass, mono low end, soft clip): 0 = off, 0.6 = on, 1 = max
+    pub punch: f32,
     /// automation of the master level (multiplier of `master_volume`)
     pub master_auto: Vec<crate::arrangement::AutoPoint>,
     /// per insert: how far (0..1) the sidechain sources push its level down on every hit
@@ -192,6 +350,9 @@ pub struct Project {
     pub loop_start: u32,
     /// Song mode loops only the range loop_start..loop_start+loop_bars when on; off = the whole arrangement plays to its end
     pub loop_on: bool,
+    /// exact (start, end) of the loop in ticks, when it is finer than bars; see `loop_range`
+    #[serde(default)]
+    pub loop_ticks: (u32, u32),
     pub current_pattern: usize,
     pub patterns: Vec<Pattern>,
     pub arrangement: Arrangement,
@@ -224,17 +385,21 @@ impl Default for Project {
     fn default() -> Self {
         Project {
             name: "Untitled".into(),
-            scenes: vec![Scene { name: "Pattern 1".into(), arrangement: Arrangement::default() }],
+            scenes: vec![Scene { name: "Pattern 1".into(), arrangement: Arrangement::default(), main: false }],
             active_scene: 0,
             bpm: 140.0,
             swing: 0.0,
             metronome: false,
             master_volume: 0.65,
+            punch: 0.6,
+            stickies: Vec::new(),
+            notepad: String::new(),
             master_auto: Vec::new(),
             duck: vec![0.0; crate::mixer::NUM_INSERTS],
             song_mode: false,
             loop_bars: 8,
             loop_start: 0,
+            loop_ticks: (0, 0),
             loop_on: false,
             current_pattern: 0,
             patterns: vec![Pattern::new("Pattern 1", 32)],
@@ -269,6 +434,15 @@ struct FileWrapper {
 }
 
 impl Project {
+    /// Track-local effect automation needs a mixer insert dedicated to that track.
+    pub fn track_automation_insert(&self, lane: usize) -> Option<usize> {
+        let insert = self.arrangement.tracks.get(lane)?.output.filter(|&out| out < crate::mixer::NUM_INSERTS)?;
+        let shared = self.arrangement.tracks.iter().enumerate()
+            .any(|(index, track)| index != lane && track.output == Some(insert))
+            || self.channels.iter().take(crate::mixer::NUM_CH).any(|channel| channel.output == Some(insert));
+        (!shared).then_some(insert)
+    }
+
     /// A ready-to-play trap beat so that Play makes sound immediately.
     pub fn demo() -> Self {
         let mut p = Project { name: "Demo Trap".into(), ..Default::default() };
@@ -354,8 +528,8 @@ impl Project {
     /// a new, empty pattern with the starter tracks
     pub fn new_scene(&mut self) {
         self.stash_scene();
-        let n = self.scenes.len() + 1;
-        self.scenes.push(Scene { name: format!("Pattern {n}"), arrangement: Arrangement { tracks: Arrangement::starter_tracks(), clips: vec![], groups: vec![] } });
+        let n = self.pattern_count() + 1;
+        self.scenes.push(Scene { name: format!("Pattern {n}"), arrangement: Arrangement { tracks: Arrangement::starter_tracks(), clips: vec![], groups: vec![] }, main: false });
         self.activate_scene(self.scenes.len() - 1);
     }
 
@@ -381,17 +555,162 @@ impl Project {
         }
         let name = format!("{} copy", self.scenes[self.active_scene].name);
         self.stash_scene();
-        self.scenes.push(Scene { name, arrangement: arr });
+        self.scenes.push(Scene { name, arrangement: arr, main: false });
         self.activate_scene(self.scenes.len() - 1);
     }
 
+    /// Patterns of the project, without the main arrangement.
+    pub fn pattern_count(&self) -> usize {
+        self.scenes.iter().filter(|scene| !scene.main).count()
+    }
+
+    pub fn main_scene(&self) -> Option<usize> {
+        self.scenes.iter().position(|scene| scene.main)
+    }
+
+    /// Opens the main arrangement; a project gets an empty one the first time.
+    pub fn open_main(&mut self) {
+        let index = self.ensure_main();
+        self.switch_scene(index);
+    }
+
+    fn ensure_main(&mut self) -> usize {
+        self.main_scene().unwrap_or_else(|| {
+            // at the end, so that the patterns keep their places
+            self.scenes.push(Scene { name: "Аранжировка".into(), arrangement: Arrangement::default(), main: true });
+            self.scenes.len() - 1
+        })
+    }
+
+    /// Copies what a pattern plays to the end of the main arrangement and returns the bar (from 0) it starts at.
+    /// A track with the same name and sound takes the clips, otherwise the track is copied too. The clips keep
+    /// playing the pattern's own notes, so a change of a note is heard in both places.
+    pub fn send_to_arrangement(&mut self, index: usize) -> Result<u32, String> {
+        if self.scenes.get(index).map_or(true, |scene| scene.main) {
+            return Err("Это не паттерн".into());
+        }
+        let active = self.active_scene;
+        self.stash_scene();
+        let source = self.scenes[index].arrangement.clone();
+        let result = if source.clips.is_empty() {
+            Err("В паттерне нет клипов".into())
+        } else {
+            let main = self.ensure_main();
+            let mut target = self.scenes[main].arrangement.clone();
+            append_arrangement(&mut target, &source).map(|bar| {
+                self.scenes[main].arrangement = target;
+                bar
+            })
+        };
+        self.activate_scene(active);
+        result
+    }
+
     pub fn delete_scene(&mut self) {
-        if self.scenes.len() <= 1 {
+        if self.scenes[self.active_scene].main || self.pattern_count() <= 1 {
             return;
         }
         self.scenes.remove(self.active_scene);
         let n = self.active_scene.min(self.scenes.len() - 1);
         self.activate_scene(n);
+    }
+
+    /// Length in ticks that the rest of an audio clip's sound needs at `pitch`, from the clip's start to the end of the file.
+    fn sound_ticks(&self, clip: &Clip, pitch: i8) -> Option<f64> {
+        let data = self.audio_pool.get(clip.pattern)?.data.as_deref()?;
+        let tempo = if clip.warp > 0.0 { clip.warp } else { self.bpm }.max(20.0) as f64;
+        let skipped = clip.offset as f64 / PPQ as f64 * 60.0 / tempo;
+        let seconds = (data.mono.len() as f64 / data.rate.max(1) as f64 - skipped).max(0.0);
+        // a clip that keeps its tempo lasts as many beats as its sound has, at any pitch and tempo
+        if clip.keep { return Some(seconds * tempo / 60.0 * PPQ as f64); }
+        let semis = self.arrangement.tracks.get(clip.lane).map_or(0, |track| track.transpose) + pitch as i32;
+        Some(seconds / 2f64.powf(semis as f64 / 12.0) * self.bpm.max(20.0) as f64 / 60.0 * PPQ as f64)
+    }
+
+    /// `len`, or less where the next clip of the track is in the way.
+    fn free_length(&self, index: usize, len: u32) -> u32 {
+        let clip = self.arrangement.clips[index];
+        self.arrangement.clips.iter().enumerate().filter(|(other, next)| *other != index && next.lane == clip.lane && next.start > clip.start)
+            .map(|(_, next)| next.start - clip.start).fold(len, u32::min)
+    }
+
+    /// New pitch of a clip. A lower audio clip also plays slower, so it gets longer: otherwise its end would be cut off.
+    /// A higher one keeps its length. A single hit that was cut short on purpose stays short.
+    pub fn set_clip_pitch(&mut self, index: usize, pitch: i8) {
+        /// the clip before its pitch was first touched, and how the last change left it: turning a knob there and back
+        /// must end with the length it started with
+        static TOUCHED: std::sync::Mutex<Option<(Clip, Clip)>> = std::sync::Mutex::new(None);
+        let Some(clip) = self.arrangement.clips.get(index).copied() else { return };
+        if clip.pitch == pitch { return; }
+        self.arrangement.clips[index].pitch = pitch;
+        if !clip.audio || clip.keep { return; }
+        let mut touched = TOUCHED.lock().unwrap_or_else(|broken| broken.into_inner());
+        let first = touched.filter(|(_, last)| *last == clip).map_or(clip, |(first, _)| first);
+        let Some(whole) = self.sound_ticks(&first, first.pitch) else { return };
+        let mut len = first.len;
+        if first.len >= TICKS_PER_BAR || whole <= first.len as f64 {
+            // the same part of the sound as before, at its new speed
+            let heard = whole.min(first.len as f64) * 2f64.powf((first.pitch as f64 - pitch as f64) / 12.0);
+            len = len.max((heard - 0.01).ceil() as u32);
+        }
+        self.arrangement.clips[index].len = self.free_length(index, len).max(1);
+        *touched = Some((first, self.arrangement.clips[index]));
+    }
+
+    /// Seconds of the sound that pass while one second of the song does. With a kept tempo the pitch has no part in it.
+    pub fn clip_speed(&self, clip: &Clip) -> f64 {
+        if clip.keep { return if clip.warp > 0.0 { self.bpm.max(20.0) as f64 / clip.warp as f64 } else { 1.0 }; }
+        let track = self.arrangement.tracks.get(clip.lane).map_or(0, |track| track.transpose);
+        2f64.powf((track + clip.pitch as i32) as f64 / 12.0)
+    }
+
+    /// How far a clip gets in its content (in ticks of `offset`) during one tick of the song.
+    pub fn content_per_tick(&self, clip: &Clip) -> f64 {
+        if !clip.audio || clip.keep { return 1.0; }
+        let tempo = if clip.warp > 0.0 { clip.warp as f64 / self.bpm.max(20.0) as f64 } else { 1.0 };
+        tempo * self.clip_speed(clip)
+    }
+
+    /// Switches a clip between "pitch and speed move together" and "the tempo stays"; it goes on playing the same part of its sound.
+    pub fn set_clip_keep(&mut self, index: usize, keep: bool) {
+        self.stamp_warp();
+        let Some(clip) = self.arrangement.clips.get(index).copied().filter(|clip| clip.audio && clip.keep != keep) else { return };
+        let heard = clip.len as f64 * self.clip_speed(&clip);
+        let speed = self.clip_speed(&Clip { keep, ..clip });
+        self.arrangement.clips[index].keep = keep;
+        self.arrangement.clips[index].len = self.free_length(index, (heard / speed).round().max(1.0) as u32);
+    }
+
+    /// Says which tempo the sound of a clip was made at. From now on it follows the tempo of the project.
+    pub fn set_clip_tempo(&mut self, index: usize, tempo: f32) {
+        self.set_clip_keep(index, true);
+        let Some(clip) = self.arrangement.clips.get(index).copied().filter(|clip| clip.audio) else { return };
+        let tempo = tempo.clamp(20.0, 400.0);
+        let ratio = tempo as f64 / clip.warp.max(1.0) as f64;
+        self.arrangement.clips[index].warp = tempo;
+        self.arrangement.clips[index].offset = (clip.offset as f64 * ratio).round() as u32;
+        self.arrangement.clips[index].len = self.free_length(index, (clip.len as f64 * ratio).round().max(1.0) as u32);
+    }
+
+    /// Makes a clip `len` ticks long with the same part of its sound in it: the sound gets slower or faster, its pitch stays.
+    pub fn stretch_clip(&mut self, index: usize, len: u32) -> Result<(), String> {
+        self.stamp_warp();
+        let clip = self.arrangement.clips.get(index).copied().filter(|clip| clip.audio).ok_or("Клипа больше нет")?;
+        let edited = Clip { len: len.max(1), ..clip };
+        if !self.arrangement.can_place(&edited, Some(index)) { return Err("Не хватает места: сначала подвинь следующий клип".into()); }
+        let speed = clip.len as f64 * self.clip_speed(&clip) / edited.len as f64;
+        if !(0.125..=8.0).contains(&speed) { return Err("Слишком сильно: звук растягивается и сжимается не больше чем в 8 раз".into()); }
+        let tempo = self.bpm.max(20.0) as f64 / speed;
+        self.arrangement.clips[index] = Clip { keep: true, warp: tempo as f32, offset: (clip.offset as f64 * tempo / clip.warp.max(1.0) as f64).round() as u32,
+            fade_in: clip.fade_in.min(len), fade_out: clip.fade_out.min(len), ..edited };
+        Ok(())
+    }
+
+    /// The length at which an audio clip plays its sound to the end; None when it already does or there is no room.
+    pub fn whole_sound_length(&self, index: usize) -> Option<u32> {
+        let clip = self.arrangement.clips.get(index).filter(|clip| clip.audio)?;
+        let len = self.free_length(index, (self.sound_ticks(clip, clip.pitch)? - 0.01).ceil() as u32);
+        (len > clip.len).then_some(len)
     }
 
     /// Audio clips that have not met a tempo yet take the current one as the tempo they are laid out at.
@@ -409,7 +728,7 @@ impl Project {
         }
         // projects from before "patterns own their tracks" have no scene list: the arrangement becomes the first pattern
         if self.scenes.is_empty() {
-            self.scenes.push(Scene { name: "Pattern 1".into(), arrangement: Arrangement::default() });
+            self.scenes.push(Scene { name: "Pattern 1".into(), arrangement: Arrangement::default(), main: false });
             self.active_scene = 0;
         }
         self.active_scene = self.active_scene.min(self.scenes.len() - 1);
@@ -423,10 +742,7 @@ impl Project {
             self.patterns.push(Pattern::new("Pattern 1", 16));
         }
         for p in &mut self.patterns {
-            p.length_steps = match p.length_steps {
-                16 | 32 | 64 | 128 | 256 => p.length_steps,
-                _ => 16,
-            };
+            p.length_steps = if p.length_steps == 0 { 16 } else { p.length_steps.min(MAX_STEPS as u32) };
             p.drums.resize(NUM_DRUMS, vec![]);
             for l in &mut p.drums {
                 l.resize(MAX_STEPS, Step::default());
@@ -880,9 +1196,34 @@ impl Project {
         self.current_pattern = d.min(self.patterns.len() - 1);
     }
 
+    /// The loop in ticks: (start, end). The exact range counts only while `loop_start` and `loop_bars` are the bars it lies in,
+    /// so code (and older versions of the program) that sets just the bars still gets those bars.
+    pub fn loop_range(&self) -> (u32, u32) {
+        use crate::sequencer::TICKS_PER_BAR;
+        let (start, end) = self.loop_ticks;
+        let bars = self.loop_bars.max(1);
+        if end > start && start / TICKS_PER_BAR == self.loop_start && end.div_ceil(TICKS_PER_BAR) == self.loop_start.saturating_add(bars) {
+            return (start, end);
+        }
+        (self.loop_start.saturating_mul(TICKS_PER_BAR), self.loop_start.saturating_add(bars).saturating_mul(TICKS_PER_BAR))
+    }
+
+    /// Loop the ticks `start..end`; the bars around them are kept for everything that works in bars.
+    pub fn set_loop_range(&mut self, start: u32, end: u32) {
+        use crate::sequencer::TICKS_PER_BAR;
+        let end = end.max(start + 1).min((start / TICKS_PER_BAR + 256) * TICKS_PER_BAR);
+        self.loop_on = true;
+        self.loop_ticks = (start, end);
+        self.loop_start = start / TICKS_PER_BAR;
+        self.loop_bars = end.div_ceil(TICKS_PER_BAR) - self.loop_start;
+    }
+
     /// Index of `path` in the audio pool, adding it if needed.
     pub fn pool_index(&mut self, name: &str, path: &str, data: Arc<SampleData>) -> usize {
         if let Some(i) = self.audio_pool.iter().position(|s| s.path == path) {
+            if self.audio_pool[i].data.is_none() {
+                self.audio_pool[i].data = Some(data);
+            }
             return i;
         }
         self.audio_pool.push(SampleRef { name: name.to_string(), path: path.to_string(), data: Some(data) });
@@ -890,8 +1231,15 @@ impl Project {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let w = FileWrapper { app: "SYNTHESIA".into(), version: FILE_VERSION, project: self.clone() };
+        let legacy_extension = path.extension().is_some_and(|ext|
+            ext.eq_ignore_ascii_case("synthesia") || ext.eq_ignore_ascii_case("vpd"));
+        let app = if legacy_extension { "SYNTHESIA" } else { "WINTERIA" };
+        let w = FileWrapper { app: app.into(), version: FILE_VERSION, project: self.clone() };
         let json = serde_json::to_string_pretty(&w).map_err(|e| e.to_string())?;
+        #[cfg(target_arch = "wasm32")]
+        return crate::web::save_project(path, &json);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         // write beside the file and swap it in: a crash or a full disk in the middle never destroys the old project
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
@@ -901,14 +1249,18 @@ impl Project {
             let _ = std::fs::remove_file(&tmp);
             format!("{}: {e}", path.display())
         })
+        }
     }
 
     /// Returns the project and a list of warnings (e.g. missing sample files).
     pub fn load(path: &Path) -> Result<(Project, Vec<String>), String> {
+        #[cfg(target_arch = "wasm32")]
+        let text = crate::web::read_project(path)?;
+        #[cfg(not(target_arch = "wasm32"))]
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let w: FileWrapper = serde_json::from_str(&text).map_err(|e| format!("invalid project file: {e}"))?;
-        if w.app != "SYNTHESIA" {
-            return Err("not a SYNTHESIA project".into());
+        if !matches!(w.app.as_str(), "WINTERIA" | "SYNTHESIA") {
+            return Err("not a Winteria project".into());
         }
         if w.version > FILE_VERSION {
             return Err(format!("project version {} is newer than supported {}", w.version, FILE_VERSION));
@@ -982,7 +1334,15 @@ impl Project {
         }
         for r in p.audio_pool.iter_mut() {
             let cand = resolve_sample_path(&dir, &r.path);
-            match load_wav(&cand) {
+            let stored = Path::new(&r.path);
+            let bounced = stored.parent() == Some(Path::new("bounces"));
+            let audio = if bounced {
+                std::fs::File::open(&cand).map_err(|error| error.to_string())
+                    .and_then(|file| decode_wav_with_limit(std::io::BufReader::new(file), None))
+            } else {
+                load_wav(&cand)
+            };
+            match audio {
                 Ok(d) => r.data = Some(Arc::new(d)),
                 Err(e) => {
                     warnings.push(format!("audio '{}' not loaded: {e}", r.name));
@@ -997,6 +1357,33 @@ impl Project {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn folders_of_midi_and_audio_tracks_survive_reorder_delete_and_save() {
+        use crate::arrangement::TrackKind;
+        let mut p = Project::default();
+        p.arrangement.add_track(TrackKind::Midi);
+        p.arrangement.add_track(TrackKind::Midi);
+        p.arrangement.add_track(TrackKind::Audio);
+        p.arrangement.add_track(TrackKind::Midi);
+        let audio = p.arrangement.tracks[2].name.clone();
+        p.arrangement.group_playlist_track(2, Some(0), None);
+        let folder = p.arrangement.tracks[0].group;
+        assert!(folder != 0 && p.arrangement.tracks[2].group == folder);
+        // the new MIDI track moves above the audio one, the folder goes with its members
+        p.group_tracks();
+        assert_eq!(p.arrangement.group_size(folder), 2);
+        assert!(p.arrangement.tracks.iter().any(|t| t.name == audio && t.group == folder));
+        let json = serde_json::to_string(&p.arrangement).unwrap();
+        let back: crate::arrangement::Arrangement = serde_json::from_str(&json).unwrap();
+        assert!(back == p.arrangement);
+        // the folder stays while one member is left and goes with the last one
+        p.arrangement.remove_track(0);
+        assert_eq!(p.arrangement.group_size(folder), 1);
+        let last = p.arrangement.tracks.iter().position(|t| t.group == folder).unwrap();
+        p.arrangement.ungroup_playlist_track(last);
+        assert!(p.arrangement.groups.is_empty());
+    }
+
     use super::*;
 
     #[test]
@@ -1020,10 +1407,15 @@ mod tests {
         p.swing = 0.3;
         p.synth.lp_cutoff = 1234.0;
         p.bass.glide_ms = 77.0;
-        let path = std::env::temp_dir().join("synthesia_roundtrip_test.synthesia");
+        let path = std::env::temp_dir().join("winteria_roundtrip_test.wd");
         p.save(&path).unwrap();
         let (q, warns) = Project::load(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""app": "WINTERIA""#));
+        std::fs::write(&path, text.replacen(r#""app": "WINTERIA""#, r#""app": "SYNTHESIA""#, 1)).unwrap();
+        let (legacy, _) = Project::load(&path).unwrap();
         let _ = std::fs::remove_file(&path);
+        assert!(p == legacy);
         assert!(warns.is_empty());
         assert!(p == q, "loaded project differs from saved project");
     }
@@ -1359,5 +1751,31 @@ mod midi_clip_tests {
         let _ = std::fs::remove_file(&path);
         assert!(q.patterns[lane_pat].clip_only);
         assert!(!q.patterns[0].clip_only);
+    }
+}
+
+#[cfg(test)]
+mod main_arrangement_tests {
+    use super::*;
+    use crate::arrangement::Clip;
+
+    #[test]
+    fn a_pattern_is_appended_to_the_main_arrangement() {
+        let mut p = Project::default();
+        p.arrangement.tracks = Arrangement::starter_tracks();
+        assert!(p.send_to_arrangement(0).is_err(), "an empty pattern is not sent");
+        assert!(p.main_scene().is_none());
+        p.arrangement.clips = vec![Clip::bars(0, 1, 1, 2, false)];
+        assert_eq!(p.send_to_arrangement(0), Ok(0));
+        assert_eq!(p.send_to_arrangement(0), Ok(3));
+        assert_eq!(p.active_scene, 0);
+        assert_eq!(p.arrangement.clips.len(), 1, "the pattern itself does not change");
+        p.open_main();
+        assert_eq!(p.arrangement.tracks.len(), 1, "the same track takes both");
+        let starts: Vec<u32> = p.arrangement.clips.iter().map(|c| c.start).collect();
+        assert_eq!(starts, vec![TICKS_PER_BAR, 4 * TICKS_PER_BAR]);
+        assert_eq!(p.pattern_count(), 1);
+        p.delete_scene();
+        assert!(p.main_scene().is_some(), "the main arrangement is not deleted as a pattern");
     }
 }

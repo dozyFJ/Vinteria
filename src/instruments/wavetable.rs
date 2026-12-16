@@ -450,7 +450,7 @@ mod preset_tests {
 
     #[test]
     fn every_new_preset_makes_a_clean_audible_note() {
-        for name in ["Drawbar Organ", "Rock Organ", "Flute", "Pan Flute", "Accordion", "Clarinet", "Brass Lead", "Warm Lead", "Square Lead", "Epic Lead", "Choir Pad", "String Ensemble", "Electric Piano", "Donk", "Hardbass Donk", "Hard Sub", "Reese Bass", "Screech Lead", "Donk Funk", "Funk Bass", "Funk Stab", "Drift House Stab", "Deep House Chord"] {
+        for name in ["Drawbar Organ", "Rock Organ", "Flute", "Pan Flute", "Accordion", "Clarinet", "Brass Lead", "Warm Lead", "Square Lead", "Epic Lead", "Choir Pad", "String Ensemble", "Electric Piano", "Donk", "Hardbass Donk", "Hard Sub", "Reese Bass", "Screech Lead", "Donk Funk", "Funk Bass", "Funk Stab", "Drift House Stab", "Deep House Chord", "Sunset Pad", "Dream Pad", "Dark Drone", "Pop Pluck", "Trap Pluck", "Future Lead", "Wobble Bass", "Sub Floor", "Airy Bell", "Ambient Keys"] {
             let p = WavetableParams::preset(name);
             let mut s = WtSynth::new();
             s.note_on(60, 0.8, u64::MAX);
@@ -506,7 +506,7 @@ mod bench_tests {
                 }
             }
             let n = 48000 * 2;
-            let t0 = std::time::Instant::now();
+            let t0 = web_time::Instant::now();
             let mut acc = 0.0f32;
             for _ in 0..n {
                 for s in synths.iter_mut() {

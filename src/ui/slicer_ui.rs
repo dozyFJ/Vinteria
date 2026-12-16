@@ -62,8 +62,8 @@ pub fn show(ui: &mut Ui, p: &mut SamplerParams, bpm: f32) -> Option<Vec<(u32, u3
 
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("SLICER").color(TEAL()).strong().size(15.0));
-        if ui.checkbox(&mut p.slice_mode, "Slice mode").on_hover_text("Each key plays one slice of the sample (from the root key up) instead of the whole sample transposed").changed() && p.slice_mode && p.slices.is_empty() {
+        ui.label(egui::RichText::new(super::lang::par("SLICER")).color(TEAL()).strong().size(15.0));
+        if ui.checkbox(&mut p.slice_mode, super::lang::par("Slice mode")).on_hover_text("Each key plays one slice of the sample (from the root key up) instead of the whole sample transposed").changed() && p.slice_mode && p.slices.is_empty() {
             p.slices = vec![0];
         }
         ui.label(egui::RichText::new(format!("{:.2} s, {} slices", secs, p.slices.len())).color(DIM()).size(11.0));
@@ -72,7 +72,7 @@ pub fn show(ui: &mut Ui, p: &mut SamplerParams, bpm: f32) -> Option<Vec<(u32, u3
     // ---- auto slicing
     let beat_frames = sd.rate as f64 * 60.0 / bpm.max(20.0) as f64;
     ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("Auto:").color(DIM()).size(11.0));
+        ui.label(egui::RichText::new(super::lang::par("Auto:")).color(DIM()).size(11.0));
         for n in [4usize, 8, 16, 32] {
             if ui.small_button(format!("{n} equal")).on_hover_text("Cut the sample into equal pieces").clicked() {
                 p.slices = grid_slices(len, n);
@@ -89,13 +89,13 @@ pub fn show(ui: &mut Ui, p: &mut SamplerParams, bpm: f32) -> Option<Vec<(u32, u3
     ui.horizontal(|ui| {
         let sens_id = egui::Id::new("slicer_sens");
         let mut sens: f32 = ui.data(|d| d.get_temp(sens_id)).unwrap_or(0.5);
-        if ui.button("Detect hits").on_hover_text("Cut at the beginning of every drum hit / note it finds").clicked() {
+        if ui.button(super::lang::par("Detect hits")).on_hover_text("Cut at the beginning of every drum hit / note it finds").clicked() {
             p.slices = detect_onsets(&sd.mono, sd.rate, sens);
             p.slice_mode = true;
         }
         ui.add(egui::Slider::new(&mut sens, 0.0..=1.0).text("sensitivity").show_value(false));
         ui.data_mut(|d| d.insert_temp(sens_id, sens));
-        if ui.button("Clear").on_hover_text("Back to one slice").clicked() {
+        if ui.button(super::lang::par("Clear")).on_hover_text("Back to one slice").clicked() {
             p.slices = vec![0];
         }
     });
@@ -210,11 +210,11 @@ pub fn show(ui: &mut Ui, p: &mut SamplerParams, bpm: f32) -> Option<Vec<(u32, u3
 
     // ---- chop to the piano roll
     ui.horizontal(|ui| {
-        if span < 0.999 && ui.small_button("Show all").clicked() {
+        if span < 0.999 && ui.small_button(super::lang::par("Show all")).clicked() {
             ui.data_mut(|d| d.insert_temp(view_id, (0.0f32, 1.0f32)));
         }
         let has = p.slices.len() > 1 || p.slice_mode;
-        if ui.add_enabled(has, egui::Button::new("Chop to piano roll")).on_hover_text("Writes the slices as notes in the original order and timing (at the project tempo), on the keys from the root note up. Replaces the sampler notes of this pattern.").clicked() {
+        if ui.add_enabled(has, egui::Button::new(super::lang::par("Chop to piano roll"))).on_hover_text("Writes the slices as notes in the original order and timing (at the project tempo), on the keys from the root note up. Replaces the sampler notes of this pattern.").clicked() {
             let ticks_per_frame = bpm.max(20.0) as f64 / 60.0 * PPQ as f64 / sd.rate.max(1) as f64;
             let notes: Vec<(u32, u32, u8)> = p
                 .slices

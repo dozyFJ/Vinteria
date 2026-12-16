@@ -2,6 +2,7 @@
 /target/
 /release/
 /updates/
+/artifacts/
 *.log
 
 # Local preferences, project history and account data
@@ -10,6 +11,10 @@
 /library_*.txt
 /recent_projects.txt
 /theme.txt
+/monitor.json
+/desktop_layout.txt
+/piano_widgets.json
+/mobile-theme.txt
 /update_url.txt
 /google_oauth.json
 /google_profile.json

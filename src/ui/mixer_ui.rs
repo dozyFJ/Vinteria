@@ -7,24 +7,24 @@ use egui::{vec2, Ui};
 
 pub fn show(ui: &mut Ui, project: &mut Project, meters: &[[f32; 2]; NUM_STRIPS + 1], gr_db: f32) {
     section_label(ui, "MIXER");
-    // like FL: the effect slots of the chosen insert and the master bus stay visible in a column on the right
-    egui::SidePanel::right("mixer_side").resizable(true).default_width(330.0).min_width(260.0).max_width(520.0).frame(egui::Frame::none().fill(PANEL().linear_multiply(1.0)).inner_margin(egui::Margin::symmetric(8.0, 6.0))).show_inside(ui, |ui| {
+    // FX chain panel on the left (moved from right)
+    egui::SidePanel::left("mixer_side").resizable(true).default_width(330.0).min_width(260.0).max_width(520.0).frame(egui::Frame::none().fill(PANEL().linear_multiply(1.0)).inner_margin(egui::Margin::symmetric(8.0, 6.0))).show_inside(ui, |ui| {
         egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("mix_side_scroll").show(ui, |ui| {
             fx_rack(ui, project, true);
             ui.add_space(8.0);
             master_bus(ui, project, gr_db);
         });
     });
-    // like FL: the Master strip on the left, then the inserts as tall strips side by side
+    // Horizontal strips from top to bottom (like piano roll)
     egui::ScrollArea::both().auto_shrink([false, false]).id_salt("mix_scroll").show(ui, |ui| {
-        // the strips share the width of the page: nine equal columns, the Master first
-        let sw = ((ui.available_width() - 40.0) / (NUM_INSERTS as f32 + 1.0) - 12.0).clamp(70.0, 150.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            master_strip(ui, project, meters[NUM_STRIPS], sw);
-            ui.add_space(10.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            // Master strip first (horizontal)
+            strip_row(ui, project, NUM_STRIPS, meters[NUM_STRIPS]);
+            ui.add_space(6.0);
+            // Insert strips below
             for c in NUM_CH..NUM_STRIPS {
-                strip(ui, project, c, meters[c], sw);
+                strip_row(ui, project, c, meters[c]);
             }
         });
     });
@@ -177,37 +177,52 @@ pub fn show_column(ui: &mut Ui, project: &mut Project, meters: &[[f32; 2]; NUM_S
     }
 }
 
-/// One insert as a horizontal row: number, name, level meter, fader, pan, delay send, M / S.
+/// One channel as a horizontal row: name, level meter, fader, pan, delay send, M / S.
 fn strip_row(ui: &mut Ui, project: &mut Project, c: usize, m: [f32; 2]) {
-    let i = c - NUM_CH;
+    let is_master = c == NUM_STRIPS;
+    let i = c.wrapping_sub(NUM_CH);
     let sel_id = egui::Id::new("mix_fx_sel");
-    let selected = ui.data(|d| d.get_temp::<usize>(sel_id)).unwrap_or(0) == i;
+    let selected = !is_master && ui.data(|d| d.get_temp::<usize>(sel_id)).unwrap_or(0) == i;
+    let col = if is_master { TEAL_HI() } else { LANE_COLORS[c] };
     egui::Frame::none().fill(PANEL2()).rounding(2.0).inner_margin(egui::Margin::symmetric(8.0, 4.0)).stroke(egui::Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { TEAL() } else { PANEL3() })).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            let ch = &mut project.channels[c];
-            let r = ui.add_sized([30.0, 22.0], egui::Button::new(egui::RichText::new(format!("{}", i + 1)).strong().color(if selected { egui::Color32::WHITE } else { TEAL_HI() })).fill(if selected { TEAL().linear_multiply(0.5) } else { PANEL3() }));
-            if r.on_hover_text("Select this insert (its effects are shown on the right)").clicked() {
-                ui.data_mut(|d| d.insert_temp(sel_id, i));
+            // Name / Number - clone name first to avoid borrow issues
+            let name = if is_master { "MASTER".to_string() } else { project.channels[c].name.clone() };
+            if is_master {
+                ui.add_sized([70.0, 22.0], egui::Label::new(egui::RichText::new(name).strong().color(col).size(12.0)));
+            } else {
+                let r = ui.add_sized([30.0, 22.0], egui::Button::new(egui::RichText::new(format!("{}", i + 1)).strong().color(if selected { egui::Color32::WHITE } else { col })).fill(if selected { TEAL().linear_multiply(0.5) } else { PANEL3() }));
+                if r.on_hover_text("Select this insert (its effects are shown on the left)").clicked() {
+                    ui.data_mut(|d| d.insert_temp(sel_id, i));
+                }
+                ui.add(egui::TextEdit::singleline(&mut project.channels[c].name).desired_width(70.0).font(egui::FontId::proportional(12.0)));
             }
-            ui.add(egui::TextEdit::singleline(&mut ch.name).desired_width(72.0).font(egui::FontId::proportional(12.0)));
-            // horizontal level meter
+            // Horizontal level meter
             let (rect, _) = ui.allocate_exact_size(vec2(110.0, 16.0), egui::Sense::hover());
             ui.painter().rect_filled(rect, 2.0, INSET());
             for (k, v) in m.iter().enumerate() {
                 let frac = ((db(*v) + 60.0) / 60.0).clamp(0.0, 1.0);
                 let y0 = rect.top() + 2.0 + k as f32 * 6.0;
-                let col = if frac > 0.92 { RED } else if frac > 0.78 { AMBER } else { GREEN };
-                ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left() + 1.0, y0), vec2((rect.width() - 2.0) * frac, 5.0)), 1.0, col);
+                let col_meter = if frac > 0.92 { RED } else if frac > 0.78 { AMBER } else { GREEN };
+                ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left() + 1.0, y0), vec2((rect.width() - 2.0) * frac, 5.0)), 1.0, col_meter);
             }
-            ui.spacing_mut().slider_width = 130.0;
-            ui.add(egui::Slider::new(&mut ch.volume, 0.0..=1.5).show_value(false)).on_hover_text("Volume");
-            ui.label(egui::RichText::new(format!("{:+.1} dB", db(ch.volume))).monospace().size(10.0).color(DIM()));
-            ui.spacing_mut().slider_width = 60.0;
-            ui.add(egui::Slider::new(&mut ch.pan, -1.0..=1.0).show_value(false)).on_hover_text("Pan");
-            ui.add(egui::Slider::new(&mut ch.delay_send, 0.0..=1.0).show_value(false)).on_hover_text("Delay send");
-            ui.toggle_value(&mut ch.mute, "M");
-            ui.toggle_value(&mut ch.solo, "S");
+            // Volume fader - handle separately for master vs channels
+            if is_master {
+                ui.spacing_mut().slider_width = 130.0;
+                ui.add(egui::Slider::new(&mut project.master_volume, 0.0..=1.2).show_value(false)).on_hover_text("Volume");
+                ui.label(egui::RichText::new(format!("{:+.1} dB", db(project.master_volume))).monospace().size(10.0).color(DIM()));
+            } else {
+                ui.spacing_mut().slider_width = 130.0;
+                ui.add(egui::Slider::new(&mut project.channels[c].volume, 0.0..=1.5).show_value(false)).on_hover_text("Volume");
+                ui.label(egui::RichText::new(format!("{:+.1} dB", db(project.channels[c].volume))).monospace().size(10.0).color(DIM()));
+                // Pan, delay send, mute/solo
+                ui.spacing_mut().slider_width = 60.0;
+                ui.add(egui::Slider::new(&mut project.channels[c].pan, -1.0..=1.0).show_value(false)).on_hover_text("Pan");
+                ui.add(egui::Slider::new(&mut project.channels[c].delay_send, 0.0..=1.0).show_value(false)).on_hover_text("Delay send");
+                ui.toggle_value(&mut project.channels[c].mute, "M");
+                ui.toggle_value(&mut project.channels[c].solo, "S");
+            }
         });
     });
 }
@@ -273,7 +288,7 @@ pub fn output_picker_w(ui: &mut Ui, id: impl std::hash::Hash, output: &mut Optio
         for i in 0..NUM_INSERTS {
             ui.selectable_value(output, Some(i), crate::mixer::output_label(Some(i)));
         }
-    }).response.on_hover_text("Output: send this sound to the master or to a mixer insert");
+    }).response.on_hover_text(super::ru("Output: send this sound to the master or to a mixer insert"));
 }
 
 fn master(ui: &mut Ui, project: &mut Project, m: [f32; 2]) {

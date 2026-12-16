@@ -1,4 +1,5 @@
 //! Instrument editors: Poly Synth, 808 Bass, Wavetable (Serum-style), Analog (Diva-style).
+use super::lang::{par, rr, state_button};
 use super::theme::*;
 use super::widgets::*;
 use crate::instruments::wavetable::{lookup, tables};
@@ -21,7 +22,7 @@ impl Inst {
         match self {
             Inst::Poly => "Poly Synth",
             Inst::Bass => "808 Bass",
-            Inst::Wavetable => "Vinteria Synth",
+            Inst::Wavetable => "Winteria Synth",
             Inst::Analog => "Analog",
             Inst::Sampler => "808 Sampler",
         }
@@ -56,7 +57,106 @@ impl Inst {
     }
 }
 
+/// Phone layout flag, set by `show_mobile` while the engine panels draw.
+fn is_mobile(ui: &Ui) -> bool {
+    ui.data(|d| d.get_temp::<bool>(egui::Id::new("inst_mobile_layout"))).unwrap_or(false)
+}
+
+/// A row of controls: wraps onto the next line on a phone.
+fn row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    if is_mobile(ui) { ui.horizontal_wrapped(add) } else { ui.horizontal(add) }
+}
+
+/// A row of boxes aligned at the top; on a phone the boxes stack one under another.
+fn row_top<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    if is_mobile(ui) {
+        // boxes stack: frames take the rest of a row, so they would squeeze instead of wrapping
+        ui.vertical(add)
+    } else {
+        ui.horizontal_top(add)
+    }
+}
+
+/// A fixed panel width, no wider than the screen on a phone.
+fn fit_w(ui: &Ui, w: f32) -> f32 {
+    if is_mobile(ui) { w.min(ui.available_width().max(120.0)) } else { w }
+}
+
+/// The instrument editor on a phone: "Sounds" (the preset library) and "Edit" (the engine), one at a time.
+pub fn show_mobile(ui: &mut Ui, project: &mut Project, inst: &mut Inst, lane: usize) -> Option<Track> {
+    let tab_id = egui::Id::new("inst_mobile_tab");
+    let mut tab = ui.data(|d| d.get_temp::<u8>(tab_id)).unwrap_or(1);
+    ui.horizontal(|ui| {
+        // exactly the row: a wider one would push the window out by a few pixels on every frame
+        let w = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+        for (i, label) in [(0u8, "Sounds"), (1u8, "Edit")] {
+            let album = landscape_ocean();
+            let clicked = if album {
+                ui.add_sized([w, 32.0], state_button(if i == 0 { "Пресеты" } else { "Настройка" }, tab == i)).clicked()
+            } else { ui.add_sized([w, 40.0], egui::SelectableLabel::new(tab == i, egui::RichText::new(label).size(15.0))).clicked() };
+            if clicked {
+                tab = i;
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(tab_id, tab));
+    ui.add_space(6.0);
+    swap_lane_params(project, lane);
+    let mut picked = None;
+    if tab == 0 {
+        let cat_id = egui::Id::new("preset_cat");
+        let cur_id = egui::Id::new("preset_current");
+        let mut cat: usize = ui.data(|d| d.get_temp::<usize>(cat_id)).unwrap_or(0);
+        let current: String = ui.data(|d| d.get_temp::<String>(cur_id)).unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for (i, c) in CATS.iter().enumerate() {
+                if ui.add(egui::SelectableLabel::new(cat == i, egui::RichText::new(par(c)).size(13.0))).clicked() {
+                    cat = i;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().id_salt("preset_list_mobile").auto_shrink([false, false]).show(ui, |ui| {
+            for p in PRESETS.iter().filter(|p| cat == 0 || p.cat == CATS[cat]) {
+                let on = current == p.name;
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if landscape_ocean() { 36.0 } else { 44.0 }), Sense::click());
+                let pt = ui.painter();
+                let fill = if landscape_ocean() { if on || resp.hovered() { PANEL3() } else { PANEL2() } } else if on { TEAL().linear_multiply(0.35) } else { PANEL3() };
+                pt.rect_filled(rect.shrink2(vec2(0.0, 2.0)), 8.0, fill);
+                if on && !landscape_ocean() { pt.rect_stroke(rect.shrink2(vec2(0.0, 2.0)), 8.0, Stroke::new(1.0, TEAL())); }
+                pt.text(rect.left_center() + vec2(12.0, 0.0), egui::Align2::LEFT_CENTER, p.name, egui::FontId::proportional(15.0), TEXT());
+                pt.text(rect.right_center() - vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, format!("{} · {}", par(p.cat), p.engine.name()), egui::FontId::proportional(11.0), DIM());
+                if resp.clicked() {
+                    apply_preset(project, p);
+                    *inst = Inst::from_track(p.engine);
+                    picked = Some(p.engine);
+                    ui.data_mut(|d| d.insert_temp(cur_id, p.name.to_string()));
+                }
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(cat_id, cat));
+    } else {
+        ui.data_mut(|d| d.insert_temp(egui::Id::new("inst_mobile_layout"), true));
+        egui::ScrollArea::vertical().id_salt("inst_scroll_mobile").auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            match *inst {
+                Inst::Poly => synth_panel(ui, project),
+                Inst::Bass => bass_panel(ui, project),
+                Inst::Wavetable => wavetable_panel(ui, project),
+                Inst::Analog => analog_panel(ui, project),
+                Inst::Sampler => sampler_panel(ui, project, lane),
+            }
+        });
+        ui.data_mut(|d| d.remove::<bool>(egui::Id::new("inst_mobile_layout")));
+    }
+    swap_lane_params(project, lane);
+    picked
+}
+
 fn frame() -> egui::Frame {
+    // the album window is a panel already: a frame inside it would be a box in a box
+    if landscape_ocean() { return egui::Frame::none().inner_margin(egui::Margin::symmetric(4.0, 6.0)); }
     egui::Frame::none().fill(PANEL2()).rounding(card()).inner_margin(14.0).stroke(Stroke::new(border_w(), border()))
 }
 
@@ -116,6 +216,54 @@ const PRESETS: &[Preset] = &[
     Preset { cat: "Strings", name: "PWM Strings", engine: Track::Analog, key: "PWM Strings" },
     Preset { cat: "Bell", name: "Bell", engine: Track::Synth, key: "Bell" },
     Preset { cat: "Bell", name: "Init Wavetable", engine: Track::Wavetable, key: "Init" },
+    Preset { cat: "Bass", name: "Velvet Sub", engine: Track::Synth, key: "Velvet Sub" },
+    Preset { cat: "Bass", name: "Rubber Bass", engine: Track::Synth, key: "Rubber Bass" },
+    Preset { cat: "Bass", name: "Twin Saw Bass", engine: Track::Synth, key: "Twin Saw Bass" },
+    Preset { cat: "Lead", name: "Pulse Runner", engine: Track::Synth, key: "Pulse Runner" },
+    Preset { cat: "Lead", name: "Octave Signal", engine: Track::Synth, key: "Octave Signal" },
+    Preset { cat: "Pad", name: "Polar Haze", engine: Track::Synth, key: "Polar Haze" },
+    Preset { cat: "Pad", name: "Tidal Pad", engine: Track::Synth, key: "Tidal Pad" },
+    Preset { cat: "Keys", name: "Late Night Keys", engine: Track::Synth, key: "Late Night Keys" },
+    Preset { cat: "Keys", name: "Soft Organ", engine: Track::Synth, key: "Soft Organ" },
+    Preset { cat: "Pluck", name: "Glass Pluck", engine: Track::Synth, key: "Glass Pluck" },
+    Preset { cat: "House", name: "Club Stab", engine: Track::Synth, key: "Club Stab" },
+    Preset { cat: "Bell", name: "Ice Chime", engine: Track::Synth, key: "Ice Chime" },
+    Preset { cat: "Pluck", name: "Glass Current", engine: Track::Wavetable, key: "Glass Current" },
+    Preset { cat: "Pad", name: "Aurora Choir", engine: Track::Wavetable, key: "Aurora Choir" },
+    Preset { cat: "Bell", name: "Drift Cowbell", engine: Track::Wavetable, key: "Drift Cowbell" },
+    Preset { cat: "Bass", name: "Neon Reese", engine: Track::Wavetable, key: "Neon Reese" },
+    Preset { cat: "Lead", name: "Orbital Lead", engine: Track::Wavetable, key: "Orbital Lead" },
+    Preset { cat: "House", name: "Afterhours Chord", engine: Track::Wavetable, key: "Afterhours Chord" },
+    Preset { cat: "Keys", name: "Tape Keys", engine: Track::Analog, key: "Tape Keys" },
+    Preset { cat: "House", name: "Basement Acid", engine: Track::Analog, key: "Basement Acid" },
+    Preset { cat: "Lead", name: "Silk Brass", engine: Track::Analog, key: "Silk Brass" },
+    Preset { cat: "Strings", name: "Velvet Strings", engine: Track::Analog, key: "Velvet Strings" },
+    Preset { cat: "Pluck", name: "Circuit Pulse", engine: Track::Analog, key: "Circuit Pulse" },
+    Preset { cat: "Bass", name: "Low Orbit", engine: Track::Analog, key: "Low Orbit" },
+    Preset { cat: "Bass", name: "808 Drift", engine: Track::Bass808, key: "808 Drift" },
+    Preset { cat: "Bass", name: "808 Soft Floor", engine: Track::Bass808, key: "808 Soft Floor" },
+    Preset { cat: "Bass", name: "808 Short Knock", engine: Track::Bass808, key: "808 Short Knock" },
+    Preset { cat: "Bass", name: "808 Tape Long", engine: Track::Bass808, key: "808 Tape Long" },
+    Preset { cat: "Bass", name: "808 Brick", engine: Track::Bass808, key: "808 Brick" },
+    Preset { cat: "Bass", name: "808 Glide Bow", engine: Track::Bass808, key: "808 Glide Bow" },
+    Preset { cat: "Pad", name: "Sunset Pad", engine: Track::Wavetable, key: "Sunset Pad" },
+    Preset { cat: "Pad", name: "Dream Pad", engine: Track::Wavetable, key: "Dream Pad" },
+    Preset { cat: "Pad", name: "Dark Drone", engine: Track::Wavetable, key: "Dark Drone" },
+    Preset { cat: "Pluck", name: "Pop Pluck", engine: Track::Wavetable, key: "Pop Pluck" },
+    Preset { cat: "Pluck", name: "Trap Pluck", engine: Track::Wavetable, key: "Trap Pluck" },
+    Preset { cat: "Lead", name: "Future Lead", engine: Track::Wavetable, key: "Future Lead" },
+    Preset { cat: "Bass", name: "Wobble Bass", engine: Track::Wavetable, key: "Wobble Bass" },
+    Preset { cat: "Bass", name: "Sub Floor", engine: Track::Wavetable, key: "Sub Floor" },
+    Preset { cat: "Bell", name: "Airy Bell", engine: Track::Wavetable, key: "Airy Bell" },
+    Preset { cat: "Keys", name: "Ambient Keys", engine: Track::Wavetable, key: "Ambient Keys" },
+    Preset { cat: "Pad", name: "Warm Pad", engine: Track::Analog, key: "Warm Pad" },
+    Preset { cat: "Lead", name: "Analog Brass", engine: Track::Analog, key: "Analog Brass" },
+    Preset { cat: "House", name: "Acid Squelch", engine: Track::Analog, key: "Acid Squelch" },
+    Preset { cat: "Bass", name: "Pulse Bass", engine: Track::Analog, key: "Pulse Bass" },
+    Preset { cat: "Lead", name: "Retro Lead", engine: Track::Analog, key: "Retro Lead" },
+    Preset { cat: "Strings", name: "Poly Strings", engine: Track::Analog, key: "Poly Strings" },
+    Preset { cat: "Pluck", name: "Rubber Pluck", engine: Track::Analog, key: "Rubber Pluck" },
+    Preset { cat: "House", name: "Dub Chord", engine: Track::Analog, key: "Dub Chord" },
 ];
 
 /// Names of the presets that belong to one instrument (for the Channel Rack menu).
@@ -163,12 +311,74 @@ fn apply_preset(project: &mut Project, p: &Preset) {
         Track::Synth => project.synth = SynthParams::preset(p.key),
         Track::Wavetable => project.wt = WavetableParams::preset(p.key),
         Track::Analog => project.analog = AnalogParams::preset(p.key),
-        Track::Bass808 => {
-            let dirty = p.key == "808 Dirty";
-            project.bass = Bass808Params { drive: if dirty { 8.0 } else { 3.0 }, glide_ms: 40.0, decay: 1.2, sustain: 0.5, release: 0.2, pitch_drop: 8.0, tone: if dirty { 3500.0 } else { 2400.0 }, volume: 0.9, ..Bass808Params::default() };
-        }
+        Track::Bass808 => project.bass = Bass808Params::preset(p.key),
         _ => {}
     }
+}
+
+/// Render a short dry audition independently of song playback and track effects.
+pub(super) fn preset_preview(track: Track, name: &str) -> Option<crate::project::SampleData> {
+    use crate::instruments::{analog::AnalogSynth, bass808::Bass808, synth::Synth, wavetable::WtSynth};
+
+    let preset = PRESETS.iter().find(|p| p.engine == track && p.name == name)?;
+    let pitch = match (track, preset.cat) {
+        (Track::Bass808, _) => 36,
+        (_, "Bass" | "Hardbass") => 43,
+        (_, "Bell") => 72,
+        _ => 60,
+    };
+    let hold_frames = match preset.cat {
+        "Pad" | "Strings" => 19_200,
+        "Bell" | "Pluck" => 6_000,
+        _ => 11_520,
+    };
+    const RATE: u32 = 24_000;
+    let total_frames = hold_frames + 12_000;
+    let mut mono = Vec::with_capacity(total_frames);
+    macro_rules! render_voice {
+        ($voice:ident, $params:expr, $release:expr) => {{
+            let params = $params;
+            for frame in 0..total_frames {
+                if frame == hold_frames {
+                    $release;
+                }
+                mono.push($voice.render_sample(&params, RATE as f32));
+            }
+        }};
+    }
+    let velocity = 0.79;
+    match track {
+        Track::Wavetable => {
+            let mut voice = WtSynth::new();
+            voice.note_on(pitch, velocity, u64::MAX);
+            render_voice!(voice, WavetableParams::preset(preset.key), voice.note_off(pitch));
+        }
+        Track::Analog => {
+            let mut voice = AnalogSynth::new();
+            voice.note_on(pitch, velocity, u64::MAX);
+            render_voice!(voice, AnalogParams::preset(preset.key), voice.note_off(pitch));
+        }
+        Track::Synth => {
+            let mut voice = Synth::new();
+            voice.note_on(pitch, velocity, u64::MAX);
+            render_voice!(voice, SynthParams::preset(preset.key), voice.note_off(pitch));
+        }
+        Track::Bass808 => {
+            let mut voice = Bass808::new();
+            voice.note_on(pitch, velocity, false, u64::MAX);
+            render_voice!(voice, Bass808Params::preset(preset.key), voice.note_off());
+        }
+        _ => return None,
+    }
+
+    let peak = mono.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+    let gain = (0.23 / peak.max(0.001)).clamp(0.0, 3.0);
+    let frames = mono.len();
+    for (i, sample) in mono.iter_mut().enumerate() {
+        let fade = ((frames - 1 - i) as f32 / 960.0).min(1.0);
+        *sample *= gain * fade;
+    }
+    Some(crate::project::SampleData { rate: RATE, mono, side: None })
 }
 
 /// Shows the preset library on top of the engine editor. Returns the engine the user switched the track to, if any.
@@ -254,22 +464,22 @@ fn sampler_panel(ui: &mut Ui, project: &mut Project, lane: usize) {
     let p = if own { &mut project.arrangement.tracks[lane].sampler } else { &mut project.sampler };
     let mut chop = None;
     frame().show(ui, |ui| {
-        ui.set_width(640.0);
+        ui.set_width(fit_w(ui, 640.0));
         ui.vertical(|ui| {
             ui.label(egui::RichText::new("808 SAMPLER").color(TEAL()).strong().size(15.0));
             match &p.sample {
-                Some(s) => ui.label(format!("Sample: {}", s.name)),
-                None => ui.label("No sound yet: drop a WAV (a loop or a bounced track) from the Browser onto this track (or onto the Devices panel)."),
+                Some(s) => ui.label(if landscape_ocean() { format!("Звук: {}", s.name) } else { format!("Sample: {}", s.name) }),
+                None => ui.label(par("No sound yet: drop a WAV (a loop or a bounced track) from the Browser onto this track (or onto the Devices panel).")),
             };
-            ui.horizontal(|ui| {
-                ui.label(if p.slice_mode { "First slice key" } else { "Root note" });
+            row(ui, |ui| {
+                ui.label(par(if p.slice_mode { "First slice key" } else { "Root note" }));
                 ui.add(egui::DragValue::new(&mut p.root).range(0..=127));
                 ui.label(crate::piano_roll::note_name(p.root));
             });
-            ui.add(egui::Slider::new(&mut p.volume, 0.0..=1.5).text("Volume"));
-            ui.add(egui::Slider::new(&mut p.release, 0.01..=1.5).text("Release (s)"));
+            ui.add(egui::Slider::new(&mut p.volume, 0.0..=1.5).text(par("Volume")));
+            ui.add(egui::Slider::new(&mut p.release, 0.01..=1.5).text(par("Release (s)")));
             chop = super::slicer_ui::show(ui, p, bpm);
-            if ui.button("Remove sample").clicked() {
+            if ui.button(par("Remove sample")).clicked() {
                 p.sample = None;
                 p.slices = vec![0];
                 p.slice_mode = false;
@@ -284,24 +494,29 @@ fn sampler_panel(ui: &mut Ui, project: &mut Project, lane: usize) {
 fn synth_panel(ui: &mut Ui, project: &mut Project) {
     let p = &mut project.synth;
     frame().show(ui, |ui| {
-        ui.set_width(460.0);
+        ui.set_width(fit_w(ui, 460.0));
         ui.vertical(|ui| {
-            ui.horizontal(|ui| {
+            row(ui, |ui| {
                 ui.label(egui::RichText::new("POLY SYNTH").color(TEAL()).strong().size(15.0));
-                ui.label(egui::RichText::new("16 voices").color(DIM()));
-                for name in ["Init", "Pluck", "Pad", "Lead", "Bell"] {
-                    if ui.small_button(name).clicked() {
-                        *p = SynthParams::preset(name);
-                    }
-                }
+                ui.label(egui::RichText::new(par("16 voices")).color(DIM()));
+                ui.menu_button(par("Presets"), |ui| {
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        for preset in PRESETS.iter().filter(|preset| preset.engine == Track::Synth) {
+                            if ui.button(preset.name).clicked() {
+                                *p = SynthParams::preset(preset.key);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
             });
             section_label(ui, "OSCILLATOR");
-            ui.horizontal(|ui| {
+            row(ui, |ui| {
                 for (w, n) in [(Wave::Saw, "Saw"), (Wave::Square, "Square"), (Wave::Sine, "Sine"), (Wave::Triangle, "Triangle")] {
-                    ui.selectable_value(&mut p.wave, w, n);
+                    ui.selectable_value(&mut p.wave, w, par(n));
                 }
             });
-            ui.horizontal(|ui| {
+            row(ui, |ui| {
                 lin_knob(ui, "Semitone", &mut p.semitones, -24.0, 24.0, "");
                 lin_knob(ui, "Fine", &mut p.fine, -100.0, 100.0, "c");
                 lin_knob(ui, "Osc2 detune", &mut p.osc2_detune, 0.0, 1200.0, "c");
@@ -309,26 +524,26 @@ fn synth_panel(ui: &mut Ui, project: &mut Project) {
                 lin_knob(ui, "Volume", &mut p.volume, 0.0, 1.5, "");
             });
             section_label(ui, "AMP ENVELOPE (ADSR)");
-            ui.horizontal(|ui| {
+            row(ui, |ui| {
                 time_knob(ui, "Attack", &mut p.attack, 0.001, 4.0);
                 time_knob(ui, "Decay", &mut p.decay, 0.005, 4.0);
                 lin_knob(ui, "Sustain", &mut p.sustain, 0.0, 1.0, "");
                 time_knob(ui, "Release", &mut p.release, 0.005, 6.0);
             });
             section_label(ui, "FILTERS");
-            ui.horizontal(|ui| {
+            row(ui, |ui| {
                 log_knob(ui, "LP cutoff", &mut p.lp_cutoff, 40.0, 18000.0);
                 lin_knob(ui, "Resonance", &mut p.lp_res, 0.0, 0.95, "");
                 log_knob(ui, "HP cutoff", &mut p.hp_cutoff, 20.0, 5000.0);
             });
             section_label(ui, "LFO");
-            ui.horizontal(|ui| {
+            row(ui, |ui| {
                 lin_knob(ui, "Rate", &mut p.lfo_rate, 0.05, 20.0, "Hz");
                 lin_knob(ui, "Depth", &mut p.lfo_depth, 0.0, 1.0, "");
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("Target").size(10.0).color(DIM()));
+                    ui.label(egui::RichText::new(par("Target")).size(11.0).color(DIM()));
                     for (t, n) in [(LfoTarget::Pitch, "Pitch"), (LfoTarget::Cutoff, "Cutoff"), (LfoTarget::Amp, "Amp")] {
-                        ui.selectable_value(&mut p.lfo_target, t, n);
+                        ui.selectable_value(&mut p.lfo_target, t, par(n));
                     }
                 });
             });
@@ -339,35 +554,43 @@ fn synth_panel(ui: &mut Ui, project: &mut Project) {
 fn bass_panel(ui: &mut Ui, project: &mut Project) {
     let p = &mut project.bass;
     frame().show(ui, |ui| {
-        ui.set_width(400.0);
+        ui.set_width(fit_w(ui, 400.0));
         ui.vertical(|ui| {
-            ui.horizontal(|ui| {
+            row(ui, |ui| {
                 ui.label(egui::RichText::new("808 BASS").color(TEAL()).strong().size(15.0));
-                ui.label(egui::RichText::new("mono - glide - saturation").color(DIM()));
-                if ui.small_button("Reset").clicked() {
+                ui.label(egui::RichText::new(par("mono - glide - saturation")).color(DIM()));
+                ui.menu_button(par("Presets"), |ui| {
+                    for name in presets_of(Track::Bass808) {
+                        if ui.button(name).clicked() {
+                            *p = Bass808Params::preset(name);
+                            ui.close_menu();
+                        }
+                    }
+                });
+                if ui.small_button(par("Reset")).clicked() {
                     *p = Default::default();
                 }
             });
             section_label(ui, "ENVELOPE");
-            ui.horizontal(|ui| {
+            row(ui, |ui| {
                 time_knob(ui, "Attack", &mut p.attack, 0.001, 0.5);
                 time_knob(ui, "Decay", &mut p.decay, 0.02, 4.0);
                 lin_knob(ui, "Sustain", &mut p.sustain, 0.0, 1.0, "");
                 time_knob(ui, "Release", &mut p.release, 0.01, 3.0);
             });
             section_label(ui, "PITCH");
-            ui.horizontal(|ui| {
+            row(ui, |ui| {
                 knob(ui, "Glide", &mut p.glide_ms, 1.0, 600.0, true, |x| format!("{x:.0}ms"));
                 lin_knob(ui, "Pitch drop", &mut p.pitch_drop, 0.0, 36.0, "st");
                 knob(ui, "Drop time", &mut p.pitch_time_ms, 5.0, 400.0, true, |x| format!("{x:.0}ms"));
             });
             section_label(ui, "TONE");
-            ui.horizontal(|ui| {
+            row(ui, |ui| {
                 lin_knob(ui, "Saturation", &mut p.drive, 1.0, 20.0, "x");
                 log_knob(ui, "Tone LP", &mut p.tone, 120.0, 12000.0);
                 lin_knob(ui, "Volume", &mut p.volume, 0.0, 1.5, "");
             });
-            ui.label(egui::RichText::new("Slides: in the Piano Roll enable 'Slide' for the 808 track (or double-click a note).").color(DIM()).size(11.0));
+            ui.label(egui::RichText::new(par("Slides: in the Piano Roll enable 'Slide' for the 808 track (or double-click a note).")).color(DIM()).size(11.0));
         });
     });
 }
@@ -447,7 +670,7 @@ fn osc_block(ui: &mut Ui, title: &str, id: &str, table: &mut usize, pos: &mut f3
             }
         });
         wave_view(ui, *table, *pos, vec2(200.0, 70.0));
-        ui.horizontal(|ui| {
+        row(ui, |ui| {
             lin_knob(ui, "WT pos", pos, 0.0, 1.0, "");
             lin_knob(ui, "Pitch", oct, -24.0, 24.0, "st");
             lin_knob(ui, "Level", level, 0.0, 1.0, "");
@@ -457,9 +680,9 @@ fn osc_block(ui: &mut Ui, title: &str, id: &str, table: &mut usize, pos: &mut f3
 
 /// A dark, titled group box of the Morphine-style layout.
 fn mbox(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::none().fill(INSET()).rounding(6.0).inner_margin(egui::Margin::symmetric(8.0, 6.0)).stroke(Stroke::new(border_w(), border())).show(ui, |ui| {
+    egui::Frame::none().fill(INSET()).rounding(if landscape_ocean() { rr(8.0) } else { 6.0 }).inner_margin(egui::Margin::symmetric(8.0, 6.0)).stroke(if landscape_ocean() { Stroke::NONE } else { Stroke::new(border_w(), border()) }).show(ui, |ui| {
         ui.vertical(|ui| {
-            ui.label(egui::RichText::new(title).size(10.0).strong().color(TEAL_HI()));
+            ui.label(egui::RichText::new(par(title)).size(if landscape_ocean() { 12.0 } else { 10.0 }).strong().color(TEAL_HI()));
             add(ui);
         });
     });
@@ -474,28 +697,33 @@ fn wavetable_panel(ui: &mut Ui, project: &mut Project) {
     let name_id = egui::Id::new("wt_program");
     let mut prog: String = ui.data(|d| d.get_temp::<String>(name_id)).unwrap_or_else(|| "Init".to_string());
     let p = &mut project.wt;
-    egui::Frame::none().fill(PANEL2()).rounding(card()).inner_margin(12.0).stroke(Stroke::new(border_w(), border())).show(ui, |ui| {
+    let outer = if landscape_ocean() { frame() } else { egui::Frame::none().fill(PANEL2()).rounding(card()).inner_margin(12.0).stroke(Stroke::new(border_w(), border())) };
+    outer.show(ui, |ui| {
         // the synth fills the window: the middle grows, the right column keeps its width and sits flush right
-        let total_w = ui.available_width().max(640.0);
-        ui.set_width(total_w);
-        let center_w = (total_w - 24.0 - 150.0 - 24.0 - 16.0).max(300.0);
+        let mobile = is_mobile(ui);
+        let total_w = if mobile { ui.available_width() } else { ui.available_width().max(640.0) };
+        ui.set_width(fit_w(ui, total_w));
+        // on a phone the display takes the full width and the side boxes wrap under it
+        let center_w = if mobile { total_w - 16.0 } else { (total_w - 24.0 - 150.0 - 24.0 - 16.0).max(300.0) };
         ui.vertical(|ui| {
             // ---- top bar: program, logo, master envelope, master
-            ui.horizontal_top(|ui| {
+            row_top(ui, |ui| {
                 mbox(ui, "PROGRAM NAME", |ui| {
-                    ui.horizontal(|ui| {
+                    row(ui, |ui| {
                         ui.label(egui::RichText::new(prog.clone()).strong().size(13.0));
-                        ui.menu_button("OPTIONS", |ui| {
-                            for name in ["Init", "Growl Bass", "Vowel Pad", "Metal Pluck", "Super Saw"] {
-                                if ui.button(name).clicked() {
-                                    *p = WavetableParams::preset(name);
-                                    prog = name.to_string();
-                                    ui.close_menu();
+                        ui.menu_button(par("OPTIONS"), |ui| {
+                            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                                for preset in PRESETS.iter().filter(|preset| preset.engine == Track::Wavetable) {
+                                    if ui.button(preset.name).clicked() {
+                                        *p = WavetableParams::preset(preset.key);
+                                        prog = preset.name.to_string();
+                                        ui.close_menu();
+                                    }
                                 }
-                            }
+                            });
                         });
                     });
-                    ui.horizontal(|ui| {
+                    row(ui, |ui| {
                         let mut u = p.unison as f32;
                         if knob(ui, "POLY", &mut u, 1.0, 7.0, false, |x| format!("{}", x.round() as i32)) {
                             p.unison = u.round().clamp(1.0, 7.0) as u8;
@@ -506,15 +734,15 @@ fn wavetable_panel(ui: &mut Ui, project: &mut Project) {
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
                     // a fixed-width logo block: the name must not push the master boxes out of the panel
-                    ui.set_width(150.0);
+                    ui.set_width(fit_w(ui, 150.0));
                     ui.add_space(10.0);
-                    ui.label(egui::RichText::new("Vinteria Daw").size(24.0).strong().color(TEAL()));
-                    ui.label(egui::RichText::new("VINTERIA WAVETABLE").size(10.0).color(DIM()));
+                    ui.label(egui::RichText::new("Winteria DAW").size(24.0).strong().color(TEAL()));
+                    ui.label(egui::RichText::new("WINTERIA WAVETABLE").size(10.0).color(DIM()));
                 });
                 ui.add_space(8.0);
                 mbox(ui, "MASTER ENVELOPE", |ui| {
                     env_shape(ui, p.attack, p.decay, p.sustain, p.release, 280.0);
-                    ui.horizontal(|ui| {
+                    row(ui, |ui| {
                         time_knob(ui, "ATTACK", &mut p.attack, 0.001, 4.0);
                         time_knob(ui, "DECAY", &mut p.decay, 0.005, 4.0);
                         lin_knob(ui, "SUSTAIN", &mut p.sustain, 0.0, 1.0, "");
@@ -527,10 +755,10 @@ fn wavetable_panel(ui: &mut Ui, project: &mut Project) {
             });
             ui.add_space(6.0);
             // ---- page buttons | display | filter and unison
-            ui.horizontal_top(|ui| {
+            row_top(ui, |ui| {
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
-                    ui.set_width(center_w);
+                    ui.set_width(fit_w(ui, center_w));
                     match tab {
                         2 | 3 => {
                             let (table, pos, oct, level, id, title) = if tab == 2 {
@@ -546,7 +774,7 @@ fn wavetable_panel(ui: &mut Ui, project: &mut Project) {
                                     }
                                 });
                                 wave_view(ui, *table, *pos, vec2(center_w - 20.0, 150.0));
-                                ui.horizontal(|ui| {
+                                row(ui, |ui| {
                                     lin_knob(ui, "WT POS", pos, 0.0, 1.0, "");
                                     lin_knob(ui, "PITCH", oct, -24.0, 24.0, "st");
                                     lin_knob(ui, "LEVEL", level, 0.0, 1.0, "");
@@ -555,7 +783,7 @@ fn wavetable_panel(ui: &mut Ui, project: &mut Project) {
                         }
                         1 => {
                             mbox(ui, "MORPH / MIX", |ui| {
-                                ui.horizontal(|ui| {
+                                row(ui, |ui| {
                                     ui.vertical(|ui| {
                                         ui.label(egui::RichText::new("A").size(10.0).color(DIM()));
                                         wave_view(ui, p.table_a, p.pos_a, vec2((center_w - 40.0) / 2.0, 90.0));
@@ -565,7 +793,7 @@ fn wavetable_panel(ui: &mut Ui, project: &mut Project) {
                                         wave_view(ui, p.table_b, p.pos_b, vec2((center_w - 40.0) / 2.0, 90.0));
                                     });
                                 });
-                                ui.horizontal(|ui| {
+                                row(ui, |ui| {
                                     lin_knob(ui, "A LEVEL", &mut p.level_a, 0.0, 1.0, "");
                                     lin_knob(ui, "B LEVEL", &mut p.level_b, 0.0, 1.0, "");
                                     lin_knob(ui, "SUB", &mut p.sub, 0.0, 1.0, "");
@@ -576,7 +804,7 @@ fn wavetable_panel(ui: &mut Ui, project: &mut Project) {
                         }
                         _ => {
                             mbox(ui, "MODULATION ENVELOPE", |ui| {
-                                ui.horizontal(|ui| {
+                                row(ui, |ui| {
                                     time_knob(ui, "ATTACK", &mut p.f_attack, 0.001, 4.0);
                                     time_knob(ui, "DECAY", &mut p.f_decay, 0.005, 4.0);
                                     lin_knob(ui, "SUSTAIN", &mut p.f_sustain, 0.0, 1.0, "");
@@ -585,12 +813,12 @@ fn wavetable_panel(ui: &mut Ui, project: &mut Project) {
                             });
                             ui.add_space(4.0);
                             mbox(ui, "LFO", |ui| {
-                                ui.horizontal(|ui| {
+                                row(ui, |ui| {
                                     lin_knob(ui, "RATE", &mut p.lfo_rate, 0.05, 20.0, "Hz");
                                     lin_knob(ui, "DEPTH", &mut p.lfo_depth, 0.0, 1.0, "");
                                     ui.vertical(|ui| {
                                         for (t, n) in [(WtTarget::Position, "WT pos"), (WtTarget::Cutoff, "Cutoff"), (WtTarget::Pitch, "Pitch"), (WtTarget::Amp, "Amp")] {
-                                            ui.selectable_value(&mut p.lfo_target, t, n);
+                                            ui.selectable_value(&mut p.lfo_target, t, par(n));
                                         }
                                     });
                                 });
@@ -600,9 +828,9 @@ fn wavetable_panel(ui: &mut Ui, project: &mut Project) {
                 });
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
-                    ui.set_width(150.0);
+                    ui.set_width(fit_w(ui, 150.0));
                     mbox(ui, "UNISON", |ui| {
-                        ui.horizontal(|ui| {
+                        row(ui, |ui| {
                             let mut u = p.unison as f32;
                             if knob(ui, "VOICES", &mut u, 1.0, 7.0, false, |x| format!("{}", x.round() as i32)) {
                                 p.unison = u.round().clamp(1.0, 7.0) as u8;
@@ -612,12 +840,12 @@ fn wavetable_panel(ui: &mut Ui, project: &mut Project) {
                     });
                     ui.add_space(4.0);
                     mbox(ui, "FILTER", |ui| {
-                        ui.horizontal(|ui| {
+                        row(ui, |ui| {
                             for (t, n) in [(FilterType::Lp, "LP"), (FilterType::Hp, "HP"), (FilterType::Bp, "BP")] {
-                                ui.selectable_value(&mut p.filter, t, n);
+                                ui.selectable_value(&mut p.filter, t, par(n));
                             }
                         });
-                        ui.horizontal(|ui| {
+                        row(ui, |ui| {
                             log_knob(ui, "CUTOFF", &mut p.cutoff, 40.0, 18000.0);
                             lin_knob(ui, "RES", &mut p.res, 0.0, 0.95, "");
                         });
@@ -628,11 +856,11 @@ fn wavetable_panel(ui: &mut Ui, project: &mut Project) {
             });
             ui.add_space(6.0);
             // pages of the synth: a bar of buttons along the bottom
-            ui.horizontal(|ui| {
+            row(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (i, n) in ["MODULATION", "MORPH / MIX", "GENERATOR A", "GENERATOR B"].into_iter().enumerate() {
                     let on = tab == i;
-                    let r = ui.add_sized([120.0, 26.0], egui::Button::new(egui::RichText::new(n).size(10.5).strong().color(if on { egui::Color32::WHITE } else { DIM() })).fill(if on { TEAL().linear_multiply(0.55) } else { PANEL3() }).stroke(Stroke::new(1.0, if on { TEAL() } else { MID() })));
+                    let r = if landscape_ocean() { ui.add_sized([126.0, 30.0], state_button(par(n), on)) } else { ui.add_sized([120.0, 26.0], egui::Button::new(egui::RichText::new(n).size(10.5).strong().color(if on { egui::Color32::WHITE } else { DIM() })).fill(if on { TEAL().linear_multiply(0.55) } else { PANEL3() }).stroke(Stroke::new(1.0, if on { TEAL() } else { MID() }))) };
                     if r.clicked() {
                         tab = i;
                     }
@@ -650,7 +878,7 @@ fn wave_pick(ui: &mut Ui, title: &str, w: &mut AnalogWave) {
     ui.vertical(|ui| {
         ui.label(egui::RichText::new(title).size(10.0).color(DIM()));
         for (v, n) in [(AnalogWave::Saw, "Saw"), (AnalogWave::Pulse, "Pulse"), (AnalogWave::Tri, "Tri"), (AnalogWave::Sine, "Sine")] {
-            ui.selectable_value(w, v, n);
+            ui.selectable_value(w, v, par(n));
         }
     });
 }
@@ -658,22 +886,25 @@ fn wave_pick(ui: &mut Ui, title: &str, w: &mut AnalogWave) {
 fn analog_panel(ui: &mut Ui, project: &mut Project) {
     let p = &mut project.analog;
     frame().show(ui, |ui| {
-        ui.set_width(760.0);
+        ui.set_width(fit_w(ui, 760.0));
         ui.vertical(|ui| {
-            ui.horizontal(|ui| {
+            row(ui, |ui| {
                 ui.label(egui::RichText::new("ANALOG").color(TEAL()).strong().size(15.0));
-                ui.label(egui::RichText::new("Diva-style: 2 VCOs with PWM / sync / drift, 24 dB ladder filter").color(DIM()));
+                ui.label(egui::RichText::new(par("Diva-style: 2 VCOs with PWM / sync / drift, 24 dB ladder filter")).color(DIM()));
             });
-            ui.horizontal(|ui| {
-                ui.label("Presets:");
-                for name in ["Init", "Moog Bass", "PWM Strings", "Sync Lead", "Soft Keys"] {
-                    if ui.small_button(name).clicked() {
-                        *p = AnalogParams::preset(name);
+            row(ui, |ui| {
+                ui.label(par("Presets:"));
+                ui.menu_button(par("Program"), |ui| {
+                    for name in std::iter::once("Init").chain(presets_of(Track::Analog)) {
+                        if ui.button(name).clicked() {
+                            *p = AnalogParams::preset(name);
+                            ui.close_menu();
+                        }
                     }
-                }
+                });
             });
             section_label(ui, "OSCILLATORS");
-            ui.horizontal_top(|ui| {
+            row_top(ui, |ui| {
                 wave_pick(ui, "VCO 1", &mut p.wave1);
                 lin_knob(ui, "Semi", &mut p.semi1, -24.0, 24.0, "");
                 ui.add_space(10.0);
@@ -681,7 +912,7 @@ fn analog_panel(ui: &mut Ui, project: &mut Project) {
                 lin_knob(ui, "Semi", &mut p.semi2, -24.0, 24.0, "");
                 lin_knob(ui, "Detune", &mut p.detune2, -50.0, 50.0, "c");
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("Sync").size(10.0).color(DIM()));
+                    ui.label(egui::RichText::new(par("Sync")).size(10.0).color(DIM()));
                     ui.toggle_value(&mut p.sync, "VCO1 > 2").on_hover_text("Hard-sync VCO 2 to VCO 1");
                 });
                 ui.add_space(10.0);
@@ -691,17 +922,17 @@ fn analog_panel(ui: &mut Ui, project: &mut Project) {
                 lin_knob(ui, "Noise", &mut p.noise, 0.0, 1.0, "");
             });
             section_label(ui, "FILTER (LADDER 24 dB)");
-            ui.horizontal(|ui| {
+            row(ui, |ui| {
                 log_knob(ui, "Cutoff", &mut p.cutoff, 40.0, 16000.0);
                 lin_knob(ui, "Res", &mut p.res, 0.0, 1.0, "");
                 lin_knob(ui, "Drive", &mut p.drive, 1.0, 8.0, "x");
                 lin_knob(ui, "Env amt", &mut p.env_amt, -4.0, 4.0, "oct");
                 lin_knob(ui, "Key track", &mut p.keytrack, 0.0, 1.0, "");
             });
-            ui.horizontal_top(|ui| {
+            row_top(ui, |ui| {
                 ui.vertical(|ui| {
                     section_label(ui, "AMP ENV");
-                    ui.horizontal(|ui| {
+                    row(ui, |ui| {
                         time_knob(ui, "A", &mut p.attack, 0.001, 4.0);
                         time_knob(ui, "D", &mut p.decay, 0.005, 4.0);
                         lin_knob(ui, "S", &mut p.sustain, 0.0, 1.0, "");
@@ -711,7 +942,7 @@ fn analog_panel(ui: &mut Ui, project: &mut Project) {
                 ui.add_space(14.0);
                 ui.vertical(|ui| {
                     section_label(ui, "FILTER ENV");
-                    ui.horizontal(|ui| {
+                    row(ui, |ui| {
                         time_knob(ui, "A", &mut p.f_attack, 0.001, 4.0);
                         time_knob(ui, "D", &mut p.f_decay, 0.005, 4.0);
                         lin_knob(ui, "S", &mut p.f_sustain, 0.0, 1.0, "");
@@ -720,17 +951,17 @@ fn analog_panel(ui: &mut Ui, project: &mut Project) {
                 });
             });
             section_label(ui, "LFO / ANALOG");
-            ui.horizontal_top(|ui| {
+            row_top(ui, |ui| {
                 lin_knob(ui, "Rate", &mut p.lfo_rate, 0.05, 20.0, "Hz");
                 lin_knob(ui, "Depth", &mut p.lfo_depth, 0.0, 1.0, "");
                 ui.vertical(|ui| {
                     for (s, n) in [(LfoShape::Sine, "Sine"), (LfoShape::Tri, "Tri"), (LfoShape::Square, "Square")] {
-                        ui.selectable_value(&mut p.lfo_shape, s, n);
+                        ui.selectable_value(&mut p.lfo_shape, s, par(n));
                     }
                 });
                 ui.vertical(|ui| {
                     for (t, n) in [(AnTarget::Pitch, "Pitch"), (AnTarget::Pwm, "PWM"), (AnTarget::Cutoff, "Cutoff")] {
-                        ui.selectable_value(&mut p.lfo_target, t, n);
+                        ui.selectable_value(&mut p.lfo_target, t, par(n));
                     }
                 });
                 ui.add_space(10.0);
