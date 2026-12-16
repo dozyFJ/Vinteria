@@ -113,6 +113,37 @@ fn day_section(time: std::time::SystemTime, today: std::time::SystemTime) -> &'s
     else { "Раньше" }
 }
 
+/// How the gallery cuts the recent projects into groups: by the day (0), by tempo (1), by length (2) or by how many tracks are used (3).
+const GROUPINGS: [&str; 4] = ["Дни", "Темп", "Длина", "Размер"];
+
+/// The group of a project from what its picture knows of it: (order, title). Not read yet: the last group.
+fn group_of(mode: u8, path: &Path) -> (usize, &'static str) {
+    let thumb = thumbs().lock().ok().and_then(|state| state.ready.get(path).and_then(|entry| entry.1.clone()));
+    let Some(thumb) = thumb else { return (9, "Читаю проекты…") };
+    match mode {
+        1 => match thumb.bpm {
+            bpm if bpm < 90.0 => (0, "Медленные · до 90 BPM"),
+            bpm if bpm < 120.0 => (1, "Спокойные · 90–119 BPM"),
+            bpm if bpm < 150.0 => (2, "Бодрые · 120–149 BPM"),
+            _ => (3, "Быстрые · 150+ BPM"),
+        },
+        2 => match thumb.bars {
+            0 => (0, "Пустые"),
+            1..=2 => (1, "Лупы · 1–2 такта"),
+            3..=8 => (2, "Зарисовки · 3–8 тактов"),
+            9..=32 => (3, "Треки · 9–32 такта"),
+            _ => (4, "Длинные · больше 32 тактов"),
+        },
+        _ => match thumb.rows {
+            0 => (0, "Пустые"),
+            1..=2 => (1, "Наброски · 1–2 дорожки"),
+            3..=5 => (2, "Малые · 3–5 дорожек"),
+            6..=10 => (3, "Средние · 6–10 дорожек"),
+            _ => (4, "Большие · 11+ дорожек"),
+        },
+    }
+}
+
 /// The line over one section of the gallery: its name, how many projects, a hairline to the edge.
 fn day_header(ui: &mut Ui, width: f32, title: &str, count: usize) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
@@ -126,8 +157,16 @@ fn day_header(ui: &mut Ui, width: f32, title: &str, count: usize) {
 // ── pinned and liked projects, albums ──
 
 /// Projects the user pinned or liked and the albums, kept beside the list of recent projects.
-#[derive(Default)]
-struct Marks { pins: Vec<PathBuf>, likes: Vec<PathBuf>, albums: Vec<Album> }
+#[derive(Default, Clone)]
+struct Marks { pins: Vec<PathBuf>, likes: Vec<PathBuf>, albums: Vec<Album>, folders: Vec<Folder> }
+
+/// A folder of the gallery: it holds projects and other folders; a project lies in one folder at most.
+#[derive(Clone, Default)]
+struct Folder { name: String, parent: Option<usize>, projects: Vec<PathBuf> }
+
+/// A project card on its way to a folder.
+#[derive(Clone)]
+struct ProjectDrag(PathBuf);
 
 /// A named set of tracks; a track lies in one album at most.
 #[derive(Clone, Default)]
@@ -155,6 +194,55 @@ impl Marks {
         if let Some(album) = self.albums.get_mut(to) { album.tracks.push(path.to_path_buf()); }
     }
 
+    fn folder_of(&self, path: &Path) -> Option<usize> {
+        self.folders.iter().position(|folder| folder.projects.iter().any(|project| project == path))
+    }
+
+    fn children(&self, parent: Option<usize>) -> Vec<usize> {
+        (0..self.folders.len()).filter(|&index| self.folders[index].parent == parent).collect()
+    }
+
+    /// The folder and everything inside it.
+    fn subtree(&self, root: usize) -> Vec<usize> {
+        let mut found = vec![root];
+        let mut at = 0;
+        while at < found.len() {
+            let next = self.children(Some(found[at]));
+            for child in next { if !found.contains(&child) { found.push(child); } }
+            at += 1;
+        }
+        found
+    }
+
+    /// Projects of the folder and of the folders inside it.
+    fn folder_projects(&self, root: usize) -> Vec<PathBuf> {
+        self.subtree(root).into_iter().flat_map(|index| self.folders[index].projects.clone()).collect()
+    }
+
+    /// Puts a project into a folder (`None` takes it out of every folder).
+    fn move_to_folder(&mut self, path: &Path, folder: Option<usize>) {
+        for folder in &mut self.folders { folder.projects.retain(|project| project != path); }
+        if let Some(folder) = folder.and_then(|index| self.folders.get_mut(index)) { folder.projects.push(path.to_path_buf()); }
+    }
+
+    fn add_folder(&mut self, parent: Option<usize>) -> usize {
+        let name = (1..).map(|number| format!("Папка {number}")).find(|name| !self.folders.iter().any(|folder| &folder.name == name)).unwrap_or_default();
+        self.folders.push(Folder { name, parent: parent.filter(|&index| index < self.folders.len()), projects: Vec::new() });
+        self.folders.len() - 1
+    }
+
+    /// Removes the folder and the folders inside it; their projects go back to the gallery.
+    fn delete_folder(&mut self, index: usize) {
+        if index >= self.folders.len() { return; }
+        let gone = self.subtree(index);
+        let remap: Vec<Option<usize>> = (0..self.folders.len()).scan(0usize, |kept, old| {
+            Some(if gone.contains(&old) { None } else { *kept += 1; Some(*kept - 1) })
+        }).collect();
+        let old = std::mem::take(&mut self.folders);
+        self.folders = old.into_iter().enumerate().filter(|(at, _)| remap[*at].is_some())
+            .map(|(_, mut folder)| { folder.parent = folder.parent.and_then(|parent| remap[parent]); folder }).collect();
+    }
+
     fn parse(text: &str) -> Marks {
         let mut marks = Marks::default();
         for line in text.lines() {
@@ -163,9 +251,16 @@ impl Marks {
                 Some(("like", path)) => marks.likes.push(path.into()),
                 Some(("album", name)) => marks.albums.push(Album { name: name.to_owned(), tracks: Vec::new() }),
                 Some(("track", path)) => if let Some(album) = marks.albums.last_mut() { album.tracks.push(path.into()); },
+                Some(("folder", rest)) => {
+                    let (name, parent) = rest.rsplit_once('\t').unwrap_or((rest, "-"));
+                    marks.folders.push(Folder { name: name.to_owned(), parent: parent.parse().ok(), projects: Vec::new() });
+                }
+                Some(("fproj", path)) => if let Some(folder) = marks.folders.last_mut() { folder.projects.push(path.into()); },
                 _ => {}
             }
         }
+        let count = marks.folders.len();
+        for (at, folder) in marks.folders.iter_mut().enumerate() { folder.parent = folder.parent.filter(|&parent| parent < count && parent != at); }
         // the gallery always offers one album to send a track to
         if marks.albums.is_empty() { marks.albums.push(Album { name: "Альбом".into(), tracks: Vec::new() }); }
         marks
@@ -174,7 +269,8 @@ impl Marks {
     fn text(&self) -> String {
         let lines = |kind: &str, list: &[PathBuf]| list.iter().map(|path| format!("{kind}\t{}\n", path.display())).collect::<String>();
         let albums = self.albums.iter().map(|album| format!("album\t{}\n{}", album.name, lines("track", &album.tracks))).collect::<String>();
-        lines("pin", &self.pins) + &lines("like", &self.likes) + &albums
+        let folders = self.folders.iter().map(|folder| format!("folder\t{}\t{}\n{}", folder.name, folder.parent.map_or("-".to_owned(), |parent| parent.to_string()), lines("fproj", &folder.projects))).collect::<String>();
+        lines("pin", &self.pins) + &lines("like", &self.likes) + &albums + &folders
     }
 
     fn save(&self) { let _ = std::fs::write(MARKS_FILE, self.text()); }
@@ -344,6 +440,11 @@ impl VinteriaApp {
 
         self.album_follow_preview(ctx);
         let projects = !matches!(self.m_sec, SEC_TEMPLATES | SEC_BACKUPS);
+        let folder_id = egui::Id::new(FOLDER_SELECTED);
+        let selected_folder = if projects { ctx.data(|d| d.get_temp::<usize>(folder_id)).filter(|&index| index != usize::MAX) } else { None };
+        let selected_folder = selected_folder.filter(|&index| marks().lock().is_ok_and(|marks| index < marks.folders.len()));
+        let group_id = egui::Id::new("album_home_grouping");
+        let mut grouping = ctx.data(|d| d.get_temp::<u8>(group_id)).unwrap_or(0).min(3);
         let tab_id = egui::Id::new("album_home_tab");
         let mut tab = ctx.data(|d| d.get_temp::<u8>(tab_id)).unwrap_or(0);
         if projects {
@@ -352,12 +453,45 @@ impl VinteriaApp {
                     mobile_visuals(ui);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        for (index, label) in [(0, "Недавние"), (1, "Закреплённые"), (2, "Избранные")] {
-                            if ui.add(state_button(label, tab == index).min_size(vec2(160.0, 36.0))).clicked() { tab = index; }
+                        if let Some(folder) = selected_folder {
+                            let name = marks().lock().ok().and_then(|marks| marks.folders.get(folder).map(|folder| folder.name.clone())).unwrap_or_default();
+                            draw_folder(ui.painter(), ui.cursor().left_center() + vec2(10.0, 0.0), p_accent());
+                            ui.add_space(26.0);
+                            ui.label(RichText::new(name).size(fs(18.0)).strong().color(ink()));
+                        } else {
+                            for (index, label) in [(0, "Недавние"), (1, "Закреплённые"), (2, "Избранные")] {
+                                if ui.add(state_button(label, tab == index).min_size(vec2(160.0, 36.0))).clicked() { tab = index; }
+                            }
+                        }
+                        if selected_folder.is_none() && tab == 0 {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_space(8.0);
+                                // the gallery reads the projects and sorts them into groups on its own
+                                for (index, label) in GROUPINGS.iter().enumerate().rev() {
+                                    if ui.add(state_button(*label, grouping as usize == index).min_size(vec2(74.0, 32.0)))
+                                        .on_hover_text(match index { 0 => "Группы по дням", 1 => "Группы по темпу: узнаётся из проекта", 2 => "Группы по длине: лупы, зарисовки, треки", _ => "Группы по размеру: сколько дорожек занято" }).clicked() {
+                                        grouping = index as u8;
+                                    }
+                                }
+                                ui.label(RichText::new("Группы").size(fs(12.0)).color(muted()));
+                            });
                         }
                     });
                 });
             ctx.data_mut(|d| d.insert_temp(tab_id, tab));
+            ctx.data_mut(|d| d.insert_temp(group_id, grouping));
+        }
+
+        // the folders stand on the left of the projects
+        let folder_acts = if projects { folder_panel(ctx, selected_folder) } else { Vec::new() };
+        if let Some(pl) = egui::DragAndDrop::payload::<ProjectDrag>(ctx) {
+            if let Some(point) = ctx.pointer_interact_pos() {
+                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("album_project_drag")));
+                let label: String = pl.0.file_stem().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().chars().take(18).collect();
+                let rect = Rect::from_min_size(point + vec2(12.0, -22.0), vec2(150.0, 28.0));
+                panel(&painter, rect, 9.0);
+                painter.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(fs(12.0)), ink());
+            }
         }
 
         let wanted = search.trim().to_lowercase();
@@ -381,17 +515,20 @@ impl VinteriaApp {
                 .map(|(index, (path, time, _))| Card { name: name_of(path), time: Some(*time), pick: Pick::Project(path.clone()), accent: index }).collect(),
         };
         // a search looks through every project; without one each tab shows its own
-        if projects && (wanted.is_empty() || tab != 0) {
+        if let Some(folder) = selected_folder.filter(|_| projects && wanted.is_empty()) {
+            let inside = marks().lock().map_or_else(|_| Vec::new(), |marks| marks.folder_projects(folder));
+            cards.retain(|card| matches!(&card.pick, Pick::Project(path) if inside.contains(path)));
+        } else if projects && (wanted.is_empty() || tab != 0) {
             if let Ok(marks) = marks().lock() {
                 cards.retain(|card| match &card.pick {
-                    Pick::Project(path) => match tab { 1 => marks.pins.contains(path), 2 => marks.likes.contains(path), _ => !marks.pins.contains(path) && marks.album_of(path).is_none() },
+                    Pick::Project(path) => match tab { 1 => marks.pins.contains(path), 2 => marks.likes.contains(path), _ => !marks.pins.contains(path) && marks.album_of(path).is_none() && marks.folder_of(path).is_none() },
                     _ => true,
                 });
             }
         }
         if !wanted.is_empty() { cards.retain(|card| card.name.to_lowercase().contains(&wanted)); }
         // the albums stand under the tabs, above the projects; a search looks through them as through everything else
-        let albums: Vec<(String, Vec<Card>)> = if projects && wanted.is_empty() {
+        let albums: Vec<(String, Vec<Card>)> = if projects && wanted.is_empty() && selected_folder.is_none() {
             let list = marks().lock().map_or_else(|_| Vec::new(), |marks| marks.albums.clone());
             list.into_iter().enumerate().map(|(album, entry)| {
                 let tracks = entry.tracks.into_iter().enumerate().filter_map(|(index, path)| {
@@ -421,6 +558,7 @@ impl VinteriaApp {
                 ui.colored_label(RED, &self.status);
             }
             let nothing = if !wanted.is_empty() { "Ничего не найдено" }
+                else if selected_folder.is_some() { "Папка пуста. Перетащи проект с карточки на неё слева" }
                 else if self.m_sec == SEC_BACKUPS { "Резервных копий пока нет" }
                 else if projects && tab == 1 { "Пока ничего не закреплено. Нажми на булавку на карточке" }
                 else if projects && tab == 2 { "Пока нет избранного. Нажми на сердечко на карточке" }
@@ -437,11 +575,24 @@ impl VinteriaApp {
             let height = (width * 0.80).round();
             // the recent ones are cut into sections by day; elsewhere the cards are one block
             let mut sections: Vec<(Option<&str>, Vec<&Card>)> = Vec::new();
-            if projects && tab == 0 && wanted.is_empty() {
+            if projects && tab == 0 && wanted.is_empty() && selected_folder.is_none() {
                 let now = std::time::SystemTime::now();
                 let today = now - std::time::Duration::from_secs(theme::since_midnight());
                 let mut newest: Vec<&Card> = cards.iter().collect();
                 newest.sort_by_key(|card| std::cmp::Reverse(card.time));
+                if grouping > 0 {
+                    let mut keyed: Vec<((usize, &'static str), &Card)> = newest.into_iter().map(|card| {
+                        (match &card.pick { Pick::Project(path) => group_of(grouping, path), _ => (9, "Читаю проекты…") }, card)
+                    }).collect();
+                    keyed.sort_by_key(|(key, _)| key.0);
+                    for (key, card) in keyed {
+                        match sections.last_mut() {
+                            Some(section) if section.0 == Some(key.1) => section.1.push(card),
+                            _ => sections.push((Some(key.1), vec![card])),
+                        }
+                    }
+                    newest = Vec::new();
+                }
                 for card in newest {
                     let title = Some(day_section(card.time.unwrap_or(now), today));
                     match sections.last_mut() {
@@ -491,7 +642,7 @@ impl VinteriaApp {
                         ui.add_space(GAP - ui.spacing().item_spacing.y);
                     }
                     // bento: in the first section the newest project is big, two more are wide
-                    let lead = section == 0;
+                    let lead = section == 0 && (grouping == 0 || selected_folder.is_some() || tab != 0 || !wanted.is_empty());
                     let spans: Vec<(usize, usize)> = (0..cards.len()).map(|index| match index {
                         0 if lead && projects && columns >= 3 => (2, 2),
                         1 | 7 if lead && projects && columns >= 4 => (2, 1),
@@ -513,6 +664,31 @@ impl VinteriaApp {
                     AlbumEdit::Delete => if index < marks.albums.len() && marks.albums.len() > 1 { marks.albums.remove(index); },
                 }
                 marks.save();
+            }
+        }
+        for act in folder_acts {
+            ctx.request_repaint();
+            match act {
+                FolderAct::Select(index) => ctx.data_mut(|d| d.insert_temp(folder_id, index.unwrap_or(usize::MAX))),
+                FolderAct::Add(parent) => if let Ok(mut marks) = marks().lock() {
+                    let index = marks.add_folder(parent);
+                    let name = marks.folders[index].name.clone();
+                    marks.save();
+                    ctx.data_mut(|d| { d.insert_temp(egui::Id::new("album_folder_rename"), (index, name)); });
+                },
+                FolderAct::Rename(index, name) => if let Ok(mut marks) = marks().lock() {
+                    if let Some(folder) = marks.folders.get_mut(index).filter(|_| !name.trim().is_empty()) { folder.name = name.trim().to_owned(); }
+                    marks.save();
+                },
+                FolderAct::Delete(index) => if let Ok(mut marks) = marks().lock() {
+                    marks.delete_folder(index);
+                    marks.save();
+                    ctx.data_mut(|d| d.insert_temp(folder_id, usize::MAX));
+                },
+                FolderAct::Drop(path, folder) => if let Ok(mut marks) = marks().lock() {
+                    marks.move_to_folder(&path, folder);
+                    marks.save();
+                },
             }
         }
         match action {
@@ -538,6 +714,166 @@ impl VinteriaApp {
             Pick::Template(index) => { self.load_template(*index); self.m_save_project_to_list(ctx) }
         };
         if ready { self.m_open_studio(SEC_PLAYLIST); }
+    }
+}
+
+// ── folders ──
+
+enum FolderAct { Select(Option<usize>), Add(Option<usize>), Rename(usize, String), Delete(usize), Drop(PathBuf, Option<usize>) }
+
+const FOLDER_SELECTED: &str = "album_home_folder";
+
+fn folder_open(ctx: &egui::Context, index: usize) -> bool { ctx.data(|d| d.get_temp::<bool>(egui::Id::new(("album_folder_open", index)))).unwrap_or(false) }
+
+fn visible_folders(marks: &Marks, ctx: &egui::Context, parent: Option<usize>, depth: usize, out: &mut Vec<(usize, usize)>) {
+    for index in marks.children(parent) {
+        out.push((index, depth));
+        if folder_open(ctx, index) && depth < 8 { visible_folders(marks, ctx, Some(index), depth + 1, out); }
+    }
+}
+
+/// A triangle: points right when closed, down when open.
+fn chevron(p: &egui::Painter, c: Pos2, open: bool, color: Color32) {
+    let points = if open { vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)] } else { vec![c + vec2(-2.0, -4.0), c + vec2(3.0, 0.0), c + vec2(-2.0, 4.0)] };
+    p.add(Shape::convex_polygon(points, color, Stroke::NONE));
+}
+
+fn draw_folder(p: &egui::Painter, c: Pos2, color: Color32) {
+    let body = Rect::from_center_size(c + vec2(0.0, 1.0), vec2(16.0, 11.0));
+    p.rect_filled(Rect::from_min_size(body.min - vec2(0.0, 2.5), vec2(7.0, 4.0)), rr(1.5), color);
+    p.rect_filled(body, rr(2.5), color);
+}
+
+/// The folders on the left of the gallery: drop a project on one, press it to see what is inside, right-click for more.
+fn folder_panel(ctx: &egui::Context, selected: Option<usize>) -> Vec<FolderAct> {
+    let snapshot = marks().lock().map(|marks| marks.clone()).unwrap_or_default();
+    let mut acts = Vec::new();
+    let rename_id = egui::Id::new("album_folder_rename");
+    egui::SidePanel::left("album_home_folders").exact_width(252.0).resizable(false).show_separator_line(false)
+        .frame(Frame::none().fill(bar_fill()).inner_margin(Margin { left: 12.0, right: 8.0, top: 14.0, bottom: 8.0 })).show(ctx, |ui| {
+            mobile_visuals(ui);
+            ui.horizontal(|ui| {
+                let (mark, _) = ui.allocate_exact_size(vec2(4.0, 16.0), Sense::hover());
+                ui.painter().rect_filled(mark, 2.0, p_accent());
+                ui.label(RichText::new("Папки").size(fs(15.0)).strong().color(ink()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new("+  Папка")).on_hover_text("Новая папка. Правая кнопка на папке: подпапка, имя, удалить").clicked() {
+                        acts.push(FolderAct::Add(selected));
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            let width = ui.available_width();
+            let drag = egui::DragAndDrop::has_payload_of_type::<ProjectDrag>(ui.ctx());
+            let mut row = |ui: &mut Ui, index: Option<usize>, depth: usize, label: &str, count: usize, has_children: bool| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
+                let on = selected == index;
+                let over = resp.dnd_hover_payload::<ProjectDrag>().is_some();
+                let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered() || over, 0.10);
+                let p = ui.painter();
+                p.rect_filled(rect, rr(8.0), tint(if on { tint(bar_fill(), p_accent(), 0.22) } else { bar_fill() }, selected_fill(), hover * 0.6));
+                if over { p.rect_stroke(rect, rr(8.0), Stroke::new(1.6, p_accent())); }
+                else if drag && index.is_some() { p.rect_stroke(rect, rr(8.0), Stroke::new(1.0, p_accent().gamma_multiply(0.35))); }
+                let left = rect.left() + 8.0 + depth as f32 * 14.0;
+                if has_children { chevron(p, pos2(left + 4.0, rect.center().y), index.is_some_and(|i| folder_open(ui.ctx(), i)), muted()); }
+                let color = if on { p_accent() } else { index.map_or(muted(), |i| tint(muted(), lane_col(i), 0.7)) };
+                match index { Some(_) => draw_folder(p, pos2(left + 20.0, rect.center().y), color), None => icon(p, Icon::Layout, pos2(left + 20.0, rect.center().y), color) }
+                let text = Rect::from_min_max(pos2(left + 36.0, rect.top()), pos2(rect.right() - 34.0, rect.bottom()));
+                let renaming = index.and_then(|i| ui.data(|d| d.get_temp::<(usize, String)>(rename_id)).filter(|(at, _)| *at == i));
+                if let (Some(i), Some((_, mut name))) = (index, renaming) {
+                    let edit = ui.put(text.shrink2(vec2(0.0, 3.0)), egui::TextEdit::singleline(&mut name).margin(Margin::symmetric(6.0, 3.0)));
+                    // the focus goes to the field once; pressing anywhere else (or Enter) keeps the name, Esc drops it
+                    let focus_id = egui::Id::new(("album_folder_rename_focus", i));
+                    if !ui.data(|d| d.get_temp::<bool>(focus_id)).unwrap_or(false) {
+                        edit.request_focus();
+                        ui.data_mut(|d| d.insert_temp(focus_id, true));
+                    }
+                    if edit.lost_focus() {
+                        if !ui.input(|input| input.key_pressed(egui::Key::Escape)) { acts.push(FolderAct::Rename(i, name.clone())); }
+                        ui.data_mut(|d| { d.remove::<(usize, String)>(rename_id); d.remove::<bool>(focus_id); });
+                    } else {
+                        ui.data_mut(|d| d.insert_temp(rename_id, (i, name)));
+                    }
+                } else {
+                    fit_label(&ui.painter().clone(), text, rect.center().y, label, if on { ink() } else { ink().gamma_multiply(0.9) }, fs(13.0));
+                    if index.is_some() { ui.painter().text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, count.to_string(), FontId::proportional(fs(11.0)), muted()); }
+                }
+                if let Some(dropped) = resp.dnd_release_payload::<ProjectDrag>() { acts.push(FolderAct::Drop(dropped.0.clone(), index)); }
+                if resp.clicked() {
+                    let chevron_hit = has_children && resp.interact_pointer_pos().is_some_and(|point| point.x < left + 14.0);
+                    if let Some(i) = index {
+                        let open = folder_open(ui.ctx(), i);
+                        // pressing a folder opens it; pressing the opened one folds it back
+                        ui.data_mut(|d| d.insert_temp(egui::Id::new(("album_folder_open", i)), if chevron_hit || on { !open } else { true }));
+                    }
+                    if !chevron_hit { acts.push(FolderAct::Select(index)); }
+                }
+                if let Some(i) = index {
+                    if resp.double_clicked() { ui.data_mut(|d| d.insert_temp(rename_id, (i, label.to_owned()))); }
+                    resp.context_menu(|ui| {
+                        if ui.button("Новая подпапка").clicked() {
+                            ui.data_mut(|d| d.insert_temp(egui::Id::new(("album_folder_open", i)), true));
+                            acts.push(FolderAct::Add(Some(i)));
+                            ui.close_menu();
+                        }
+                        if ui.button("Переименовать").clicked() { ui.data_mut(|d| d.insert_temp(rename_id, (i, label.to_owned()))); ui.close_menu(); }
+                        if ui.button("Удалить папку").on_hover_text("Проекты вернутся в галерею").clicked() { acts.push(FolderAct::Delete(i)); ui.close_menu(); }
+                    });
+                }
+            };
+            egui::ScrollArea::vertical().id_salt("album_folder_list").auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                row(ui, None, 0, "Все проекты", 0, false);
+                let mut list = Vec::new();
+                visible_folders(&snapshot, ui.ctx(), None, 0, &mut list);
+                if snapshot.folders.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Папок пока нет. Нажми «+ Папка», потом перетащи на неё проект с карточки").size(fs(12.0)).color(muted()));
+                }
+                for (index, depth) in list {
+                    let folder = &snapshot.folders[index];
+                    row(ui, Some(index), depth, &folder.name, snapshot.folder_projects(index).len(), !snapshot.children(Some(index)).is_empty());
+                    // the opened folder shows a bento of what lies in it
+                    if folder_open(ui.ctx(), index) {
+                        let items = snapshot.folders[index].projects.clone();
+                        let inset = 22.0 + depth as f32 * 14.0;
+                        let (area, _) = ui.allocate_exact_size(vec2(width - inset - 4.0, 62.0), Sense::hover());
+                        let area = area.translate(vec2(inset, 0.0)).intersect(Rect::from_min_size(area.min, vec2(width - 4.0, 62.0)));
+                        folder_bento(ui, area, &items, index);
+                        ui.add_space(4.0);
+                    }
+                }
+            });
+        });
+    acts
+}
+
+/// A little bento of the projects in a folder: one big tile and up to two small ones.
+fn folder_bento(ui: &mut Ui, area: Rect, items: &[PathBuf], folder: usize) {
+    let p = ui.painter_at(area);
+    if items.is_empty() {
+        p.rect_stroke(area, rr(8.0), Stroke::new(1.0, surface_edge()));
+        p.text(area.center(), Align2::CENTER_CENTER, "Перетащи сюда проект", FontId::proportional(fs(11.0)), muted());
+        return;
+    }
+    let gap = 4.0;
+    let big = if items.len() == 1 { area } else { Rect::from_min_max(area.min, pos2(area.left() + area.width() * 0.56, area.bottom())) };
+    let mut tiles = vec![big];
+    if items.len() >= 2 {
+        let right = Rect::from_min_max(pos2(big.right() + gap, area.top()), area.max);
+        if items.len() == 2 { tiles.push(right); } else {
+            let half = (right.height() - gap) / 2.0;
+            tiles.push(Rect::from_min_size(right.min, vec2(right.width(), half)));
+            tiles.push(Rect::from_min_size(right.min + vec2(0.0, half + gap), vec2(right.width(), half)));
+        }
+    }
+    for (at, (tile, path)) in tiles.iter().zip(items).enumerate() {
+        p.rect_filled(*tile, rr(7.0), tint(card_fill(), lane_col(folder + at * 2), 0.5));
+        let name = path.file_stem().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        if tile.width() > 50.0 { fit_label(&p, tile.shrink2(vec2(6.0, 0.0)), tile.center().y, &name, ink(), fs(11.0)); }
+    }
+    if items.len() > 3 {
+        p.text(area.right_bottom() - vec2(5.0, 4.0), Align2::RIGHT_BOTTOM, format!("+{}", items.len() - 3), FontId::proportional(fs(10.0)), ink());
     }
 }
 
@@ -652,7 +988,8 @@ fn clock(seconds: f32) -> String {
 
 fn project_card(ui: &mut Ui, rect: Rect, card: &Card) -> Option<Act> {
     let id = ui.id().with(("card", &card.name, card.accent));
-    let hit = ui.interact(rect, id, Sense::click());
+    let hit = ui.interact(rect, id, Sense::click_and_drag());
+    if let Pick::Project(path) = &card.pick { hit.dnd_set_drag_payload(ProjectDrag(path.clone())); }
     let mut act = None;
     let project = matches!(card.pick, Pick::Project(_));
     let listen = !matches!(card.pick, Pick::Template(_));
@@ -757,6 +1094,26 @@ fn project_card(ui: &mut Ui, rect: Rect, card: &Card) -> Option<Act> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_hold_projects_and_survive_deleting_one() {
+        let mut marks = Marks::default();
+        let (a, b) = (marks.add_folder(None), marks.add_folder(None));
+        let sub = marks.add_folder(Some(a));
+        let (one, two) = (PathBuf::from("one.wd"), PathBuf::from("two.wd"));
+        marks.move_to_folder(&one, Some(sub));
+        marks.move_to_folder(&two, Some(b));
+        assert_eq!(marks.folder_projects(a), vec![one.clone()]);
+        marks.move_to_folder(&one, Some(b));
+        assert!(marks.folder_projects(a).is_empty());
+        let again = Marks::parse(&marks.text());
+        assert_eq!(again.folders.len(), 3);
+        assert_eq!(again.folders[sub].parent, Some(a));
+        marks.delete_folder(a);
+        assert_eq!(marks.folders.len(), 1);
+        assert_eq!(marks.folders[0].projects.len(), 2);
+        assert_eq!(marks.folder_of(&one), Some(0));
+    }
 
     #[test]
     fn a_track_lies_in_one_album_and_survives_the_file() {
