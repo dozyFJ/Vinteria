@@ -408,7 +408,8 @@ impl VinteriaApp {
         let needed=["Барабаны","Микшер","Громкость"].map(width).iter().sum::<f32>()+right.spacing().item_spacing.x*4.0;
         // one look for the whole bar: icons on the left mean icons on the right
         let compact=ctx.data(|d|d.get_temp::<bool>(egui::Id::new("album_compact_tools"))).unwrap_or(false);
-        let wide=!compact && right.available_width()-needed>=tools;
+        // drums, mixer and volume are icons only; the names are in the hints
+        let wide=false && !compact && right.available_width()-needed>=tools;
         let automation=self.m_sec==SEC_PLAYLIST && self.arr.auto_edit;
         if header_tool(right,Icon::Automation,"Громкость","Draw volume automation",automation,wide)
             || toolbar_requested(ctx,"Draw volume automation") {self.m_toggle_automation(ctx);}
@@ -428,11 +429,24 @@ impl VinteriaApp {
     fn album_scene_tools(&mut self,ui:&mut Ui,ctx:&egui::Context) {
         let options_id=egui::Id::new("m_studio_menu_overlay");
         let options_open=ctx.data(|d|d.get_temp::<bool>(options_id))==Some(true);
-        if ui.add(state_button("Опции",options_open)).on_hover_text("Опции плейлиста · Ctrl+Alt+O").clicked() {
-            ctx.data_mut(|d| {if options_open {d.remove::<bool>(options_id);}else{d.insert_temp(options_id,true);}});
-        }
-        self.album_plugin_button(ui);
-        self.album_visual_button(ui);
+        // Options, Plugins and Visual live in one drop-down
+        let plugins_open=ctx.data(|d|d.get_temp::<bool>(egui::Id::new("m_plugin_picker_open")))==Some(true);
+        let lit=options_open || plugins_open || self.album_visual_on(ctx);
+        let menu=egui::Id::new("album_panels_menu");
+        let button=ui.add(state_button("Панели",lit)).on_hover_text("Опции плейлиста, плагины, визуал");
+        if button.clicked() {ui.memory_mut(|m|m.toggle_popup(menu));}
+        egui::popup::popup_below_widget(ui,menu,&button,egui::PopupCloseBehavior::CloseOnClickOutside,|ui| {
+            ui.set_min_width(170.0);
+            if ui.selectable_label(options_open,"Опции  ·  Ctrl+Alt+O").clicked() {
+                ctx.data_mut(|d| {if options_open {d.remove::<bool>(options_id);}else{d.insert_temp(options_id,true);}});
+                ui.memory_mut(|m|m.close_popup());
+            }
+            if ui.selectable_label(plugins_open,"Плагины").clicked() {
+                ctx.data_mut(|d|d.insert_temp(egui::Id::new("m_plugin_picker_open"),!plugins_open));
+                ui.memory_mut(|m|m.close_popup());
+            }
+            ui.menu_button("Визуал",|ui| self.album_visual_menu(ui));
+        });
         self.album_plugin_picker(ctx);
         self.album_notes_panel(ctx);
     }

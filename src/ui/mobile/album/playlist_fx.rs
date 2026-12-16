@@ -192,27 +192,24 @@ impl VinteriaApp {
         }
     }
 
-    /// The ticks under the "Визуал" button.
-    pub(in crate::ui::mobile) fn album_visual_button(&mut self, ui: &mut Ui) {
+    /// The ticks of the "Визуал" entry.
+    pub(in crate::ui::mobile) fn album_visual_menu(&mut self, ui: &mut Ui) {
         let mut visual = Visual::load(ui.ctx());
-        let button = ui.add(state_button("Визуал", visual.any())).on_hover_text("Что происходит в плейлисте, пока играет трек");
-        let menu = egui::Id::new("m_playlist_visual_menu");
-        if button.clicked() { ui.memory_mut(|m| m.toggle_popup(menu)); }
-        egui::popup::popup_below_widget(ui, menu, &button, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-            ui.set_min_width(190.0);
-            super::check(ui, &mut visual.glow, "Свет и волны");
-            super::check(ui, &mut visual.shake, "Тряска");
-            super::check(ui, &mut visual.flash, "Вспышки в удар");
-            super::check(ui, &mut visual.sparks, "Искры");
-            super::check(ui, &mut visual.pixels, "Пиксели в бит");
-            super::check(ui, &mut visual.waves, "Волны снизу");
-            ui.separator();
-            super::check(ui, &mut visual.follow, "Ехать за курсором");
-            ui.add_space(4.0);
-            ui.label(RichText::new("Сила").size(fs(11.0)).color(muted()));
-            let width = ui.available_width().min(182.0);
-            super::rail_slider(ui, &mut visual.strength, 0.0, 1.0, vec2(width, 20.0), p_accent(), false);
-        });
+        ui.set_min_width(190.0);
+        super::check(ui, &mut visual.glow, "Свет и волны");
+        super::check(ui, &mut visual.shake, "Тряска");
+        super::check(ui, &mut visual.flash, "Вспышки в удар");
+        super::check(ui, &mut visual.sparks, "Искры");
+        super::check(ui, &mut visual.pixels, "Пиксели в бит");
+        super::check(ui, &mut visual.waves, "Волны снизу");
+        ui.separator();
+        super::check(ui, &mut visual.follow, "Ехать за курсором");
+        ui.add_space(4.0);
+        ui.label(RichText::new("Сила").size(fs(11.0)).color(muted()));
+        let width = ui.available_width().min(182.0);
+        super::rail_slider(ui, &mut visual.strength, 0.0, 1.0, vec2(width, 20.0), p_accent(), false);
         visual.store(ui.ctx());
     }
+
+    pub(in crate::ui::mobile) fn album_visual_on(&self, ctx: &egui::Context) -> bool { Visual::load(ctx).any() }
 }
