@@ -69,7 +69,7 @@ impl VinteriaApp {
         if close { ctx.data_mut(|d| d.insert_temp(id, false)); }
     }
 
-    fn album_node_graph(&mut self, ui: &mut Ui) {
+    pub(in crate::ui::mobile) fn album_node_graph(&mut self, ui: &mut Ui) {
         let lanes = self.project.arrangement.tracks.len();
         let routes: Vec<Option<usize>> = (0..lanes).map(|lane| self.track_insert(lane)).collect();
         let chain_len = |chain: &[FxSlot]| chain.iter().filter(|slot| !slot.empty).count();

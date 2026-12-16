@@ -162,6 +162,9 @@ impl VinteriaApp {
             let section = self.m_sec;
             self.m_sec = SEC_PLAYLIST;
             if ctx.data(|d|d.get_temp::<bool>(egui::Id::new(ALBUM_SESSION))).unwrap_or(false) {
+                // as in FL: the tracks on the left and the scenes across on top, the mixer of the session along the bottom
+                egui::TopBottomPanel::bottom("album_session_mixer").exact_height(360.0).resizable(false)
+                    .show_separator_line(false).frame(Frame::none()).show_inside(ui,|ui| self.album_session_mixer(ui));
                 crate::ui::session_ui::show(ui,&mut self.project,&self.shared,&mut self.lib,&mut self.arr);
             } else {
                 self.album_playlist_alive(ui);
@@ -435,6 +438,24 @@ impl VinteriaApp {
         }
         right.add_space(8.0);
         self.album_view_switch(right,ctx);
+    }
+
+    /// The mixer under the session is the node mixer itself: the same project, so every wire is the same as in the main one.
+    fn album_session_mixer(&mut self,ui:&mut Ui) {
+        let top=ui.cursor().top();
+        ui.painter().hline(ui.clip_rect().x_range(),top,Stroke::new(1.0,surface_edge()));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let (mark,_)=ui.allocate_exact_size(vec2(4.0,16.0),Sense::hover());
+            ui.painter().rect_filled(mark,2.0,p_accent());
+            ui.label(RichText::new("Микшер · Ноды").size(fs(14.0)).color(ink()));
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(RichText::new("тот же микшер, что и в плейлисте: провода общие").size(fs(11.0)).color(muted())).selectable(false));
+        });
+        ui.add_space(4.0);
+        self.project.insert_fx.resize_with(NUM_INSERTS,Vec::new);
+        egui::ScrollArea::both().id_salt("album_session_node_scroll").auto_shrink([false,false]).drag_to_scroll(false)
+            .show(ui,|ui| self.album_node_graph(ui));
     }
 
     /// The slider of the two views: the Playlist (the song in time) and the Session (clips to launch, as in Ableton).

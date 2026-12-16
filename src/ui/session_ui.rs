@@ -231,9 +231,10 @@ fn session_card(ui: &mut Ui, project: &mut Project, shared: &Shared, arr: &mut s
     let col = lane_col(lane);
     {
         let p = ui.painter();
-        p.rect_filled(rect, card(), lerp_color(PANEL2(), col, 0.10));
-        p.rect_stroke(rect, card(), Stroke::new(if arr.sel_lane == lane { 2.0 } else { 1.0 }, if arr.sel_lane == lane { TEAL() } else { border() }));
-        p.rect_filled(Rect::from_min_size(rect.min + vec2(0.0, 4.0), vec2(4.0, rect.height() - 8.0)), 2.0, col);
+        // flat: a calm card, a mark of the track colour, a thin accent edge when it is the chosen one
+        p.rect_filled(rect, 8.0, if arr.sel_lane == lane { lerp_color(PANEL(), col, 0.12) } else { PANEL() });
+        if arr.sel_lane == lane { p.rect_stroke(rect, 8.0, Stroke::new(1.0, col.gamma_multiply(0.8))); }
+        p.rect_filled(Rect::from_min_size(rect.min + vec2(0.0, 8.0), vec2(4.0, rect.height() - 16.0)), 2.0, col);
         let tr = &project.arrangement.tracks[lane];
         let kind = if tr.kind == TrackKind::Audio { "AUDIO" } else { "MIDI" };
         let inst = tr.instrument.map(|t| format!("{kind}  {}", t.name())).unwrap_or_else(|| kind.to_string());
@@ -259,15 +260,6 @@ fn session_card(ui: &mut Ui, project: &mut Project, shared: &Shared, arr: &mut s
     if sresp.on_hover_text("Stop this track at the next bar").clicked() {
         shared.send(Cmd::StopLane { lane });
     }
-    // the volume slider lives inside the card
-    let vrect = Rect::from_min_max(rect.left_bottom() + vec2(12.0, -19.0), rect.right_bottom() + vec2(-12.0, -5.0));
-    let mut vol = project.arrangement.tracks[lane].volume;
-    let mut child = ui.child_ui(vrect, egui::Layout::left_to_right(egui::Align::Center), None);
-    child.spacing_mut().slider_width = vrect.width() - 46.0;
-    if child.add(egui::Slider::new(&mut vol, 0.0..=1.5).show_value(false)).on_hover_text("Track level").changed() {
-        project.arrangement.tracks[lane].volume = vol;
-    }
-    child.label(egui::RichText::new(format!("{:+.1}", db(vol))).monospace().size(9.5).color(DIM()));
 }
 
 fn pick_list(ui: &mut Ui, project: &mut Project, audio: bool, chosen: &mut Option<(usize, bool)>) {
