@@ -59,6 +59,8 @@ pub fn render(project: &Project, s: &ExportSettings) -> Vec<f32> {
     }
     super::stretch::prepare_now(&p);
     let mut e = Engine::new(s.sr());
+    e.offline_plugins();
+    let _plugins = crate::plugin_host::OfflineGuard::new();
     e.set_project(Arc::new(p));
     e.play();
     let spt = 60.0 / (project.bpm as f64 * PPQ as f64) * s.sr() as f64;
@@ -98,6 +100,8 @@ pub fn render_range(project: &Project, settings: &ExportSettings, start: u32, en
     project.loop_bars = end.div_ceil(TICKS_PER_BAR).saturating_add(1);
     super::stretch::prepare_now(&project);
     let mut engine = Engine::new(settings.sr());
+    engine.offline_plugins();
+    let _plugins = crate::plugin_host::OfflineGuard::new();
     engine.set_project(Arc::new(project));
     engine.play();
     let mut scratch = [0.0; 2048];

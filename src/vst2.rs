@@ -193,3 +193,117 @@ mod tests {
         assert_eq!(exports_of(Path::new("Cargo.toml")), None);
     }
 }
+
+// ---------------------------------------------------------------- "Обнаружить плагины": the whole computer
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+static DISCOVER_RUNNING: AtomicBool = AtomicBool::new(false);
+static DISCOVER_FILES: AtomicUsize = AtomicUsize::new(0);
+static DISCOVER_FOUND: AtomicUsize = AtomicUsize::new(0);
+static DISCOVER_RESULT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// where the whole-computer search is: running, files looked at, plugins found, the last result
+pub fn discover_state() -> (bool, usize, usize, Option<String>) {
+    (
+        DISCOVER_RUNNING.load(Ordering::Relaxed),
+        DISCOVER_FILES.load(Ordering::Relaxed),
+        DISCOVER_FOUND.load(Ordering::Relaxed),
+        DISCOVER_RESULT.lock().ok().and_then(|r| r.clone()),
+    )
+}
+
+/// folders that never hold plugins and take long to walk
+fn skip_dir(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if name.starts_with('$') || name.starts_with('.') {
+        return true;
+    }
+    matches!(
+        name.as_str(),
+        "windows" | "system volume information" | "recovery" | "perflogs" | "winsxs" | "node_modules" | "__pycache__"
+            | "target" | "package cache" | "windowsapps" | "temp" | "cache" | "caches" | "msys64" | "cygwin64" | "site-packages"
+    )
+}
+
+fn walk(dir: &Path, depth: u32, dirs: &mut Vec<PathBuf>) {
+    if depth > 12 {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    for entry in read.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if ext == "vst3" {
+            // a VST3 file or bundle: its folder goes on the list
+            DISCOVER_FOUND.fetch_add(1, Ordering::Relaxed);
+            dirs.push(dir.to_path_buf());
+            continue;
+        }
+        if kind.is_dir() {
+            if !skip_dir(&path) {
+                walk(&path, depth + 1, dirs);
+            }
+            continue;
+        }
+        if ext != "dll" {
+            continue;
+        }
+        DISCOVER_FILES.fetch_add(1, Ordering::Relaxed);
+        if exports_of(&path).is_some_and(|e| e.vst2) {
+            DISCOVER_FOUND.fetch_add(1, Ordering::Relaxed);
+            dirs.push(dir.to_path_buf());
+        }
+    }
+}
+
+/// Look for VST2 and VST3 plugins on every drive of the computer, in the background. The folders where they are
+/// join the plugin folders of the settings, so the browser and the picker list them.
+pub fn discover() {
+    if DISCOVER_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    DISCOVER_FILES.store(0, Ordering::Relaxed);
+    DISCOVER_FOUND.store(0, Ordering::Relaxed);
+    if let Ok(mut r) = DISCOVER_RESULT.lock() {
+        *r = None;
+    }
+    std::thread::spawn(|| {
+        let before = (crate::vst3::cached().len(), cached().len());
+        let mut dirs = Vec::new();
+        for letter in b'C'..=b'Z' {
+            let root = PathBuf::from(format!("{}:\\", letter as char));
+            if root.is_dir() {
+                walk(&root, 0, &mut dirs);
+            }
+        }
+        // only the folders the usual places do not cover already
+        let standard: Vec<String> = search_dirs().iter().map(|d| d.to_string_lossy().to_lowercase()).collect();
+        let mut list = crate::vst3::extra_dirs();
+        for dir in dirs {
+            let text = dir.to_string_lossy().into_owned();
+            let low = text.to_lowercase();
+            let covered = standard.iter().any(|s| low.starts_with(s.as_str())) || list.iter().any(|l| low.starts_with(&l.to_lowercase()));
+            if !covered {
+                list.push(text);
+            }
+        }
+        crate::vst3::set_extra_dirs(&list);
+        let after = (crate::vst3::cached().len(), cached().len());
+        let text = format!(
+            "Готово: VST3 {} (новых {}), VST2 {} (новых {})",
+            after.0,
+            after.0.saturating_sub(before.0),
+            after.1,
+            after.1.saturating_sub(before.1)
+        );
+        if let Ok(mut r) = DISCOVER_RESULT.lock() {
+            *r = Some(text);
+        }
+        DISCOVER_RUNNING.store(false, Ordering::SeqCst);
+    });
+}

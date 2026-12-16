@@ -379,6 +379,9 @@ pub struct Project {
     pub insert_fx: Vec<Vec<crate::fx::FxSlot>>,
     /// effect chain of the master bus (after the master volume, before the limiter)
     pub master_chain: Vec<crate::fx::FxSlot>,
+    /// VST3 / VST2 / CLAP effects on the finished mix, in order
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub master_plugins: Vec<crate::plugin_host::PluginRef>,
 }
 
 impl Default for Project {
@@ -422,6 +425,7 @@ impl Default for Project {
             drum_fx: vec![SampleFx::default(); NUM_DRUMS],
             insert_fx: vec![vec![]; crate::mixer::NUM_INSERTS],
             master_chain: vec![],
+            master_plugins: vec![],
         }
     }
 }

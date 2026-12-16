@@ -6368,6 +6368,8 @@ impl WinteriaApp {
         let mut effect = None;
         // an outside plugin clicked in the list: (format, file, name)
         let mut outside: Option<(&'static str, PathBuf, String)> = None;
+        // a VST clicked under Instruments: it becomes the instrument of the selected MIDI track
+        let mut outside_instrument: Option<PathBuf> = None;
         let outside_list = outside_plugins();
         let mut preview = ui.data(|d| d.get_temp::<PathBuf>(preview_id));
         let mut preview_toggle: Option<(PathBuf, bool)> = None;
@@ -6521,7 +6523,7 @@ impl WinteriaApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let found = |name: &str| name.to_lowercase().contains(&filter);
                 let count = match category {
-                    2 => Track::ALL.len(),
+                    2 => Track::ALL.len() + outside_list.len(),
                     3 => crate::fx::ALL.len() + outside_list.len(),
                     4 if idle => 0,
                     4 => files.len() + Track::ALL.iter().filter(|t| found(t.name())).count() + crate::fx::ALL.iter().filter(|k| found(k.name())).count() + outside_list.iter().filter(|(n, ..)| found(n)).count(),
@@ -6553,6 +6555,19 @@ impl WinteriaApp {
                                 desktop_preview.then(|| lane_col(Track::ALL.iter().position(|&other| other == track).unwrap_or(0)))).0.clicked()
                             {
                                 instrument = Some(track);
+                            }
+                        }
+                    }
+                    if category == 2 {
+                        let found: Vec<&(String, &'static str, PathBuf)> = outside_list.iter().filter(|(name, ..)| name.to_lowercase().contains(&filter)).collect();
+                        for (title, members) in grouped(&found, |(_, format, _)| if folders { format.to_string() } else { String::new() }) {
+                            if !title.is_empty() && !browser_folder(ui, 20 + category, &title, members.len()) { continue; }
+                            for (index, (name, format, path)) in members.into_iter().enumerate() {
+                                let label = if folders { name.clone() } else { format!("{name} · {format}") };
+                                if browser_list_row(ui, &label, None, path.clone(), desktop_preview.then(|| lane_col(index + 2))).0
+                                    .on_hover_text(format!("Нажми: инструмент выбранной MIDI-дорожки, откроется окно плагина\n{}", path.display())).clicked() {
+                                    outside_instrument = Some(path.clone());
+                                }
                             }
                         }
                     }
@@ -6760,6 +6775,21 @@ impl WinteriaApp {
         if let Some((format, path, name)) = outside {
             self.m_use_outside_plugin(format, &path, &name);
         }
+        if let Some(path) = outside_instrument {
+            self.m_use_plugin_instrument(ui.ctx(), &path);
+        }
+    }
+
+    /// A VST3 / VST2 becomes the instrument of the selected MIDI track (or of a new one); its window opens once it runs.
+    fn m_use_plugin_instrument(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        let Some(reference) = crate::plugin_host::PluginRef::new(path) else { return };
+        let id = reference.id;
+        let name = reference.name.clone();
+        let lane = crate::plugin_host::rack_ui::put_on_track(&mut self.project, self.arr.sel_lane, reference);
+        self.arr.sel_lane = lane;
+        self.status = format!("{name}: инструмент дорожки «{}», окно плагина откроется само", self.project.arrangement.tracks[lane].name);
+        self.arr.msg.clone_from(&self.status);
+        crate::plugin_host::open_when_running(ctx, id);
     }
 
     /// A VST3 goes onto the selected track as an insert effect; a VST2 is only reported (hosting it is not there yet).
