@@ -24,21 +24,56 @@ impl VinteriaApp {
         });
     }
 
-    /// "Запись экрана": the window with the sound of the DAW goes into a video file.
+    /// Screen recording, the recordings folder and the notes: one slider pill; its thumb slides to the one that is on.
     #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     pub(super) fn album_screen_controls(&mut self, ui: &mut Ui) {
         let on = self.screen_rec.is_some();
-        if studio_icon(ui, 40.0, Icon::Camera, on, if on { "Остановить запись экрана" } else { "Записать экран со звуком" }).clicked() {
-            if on {
+        let notes_id = egui::Id::new(super::notes::OPEN);
+        let notes_open = ui.data(|d| d.get_temp::<bool>(notes_id)).unwrap_or(false);
+        let count = self.project.stickies.len();
+        let (w, h) = (36.0, 40.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(w * 3.0 + 6.0, 44.0), Sense::hover());
+        let body = Rect::from_center_size(rect.center(), vec2(w * 3.0 + 6.0, h));
+        let p = ui.painter();
+        p.rect_filled(body, rr(10.0), theme::INSET().gamma_multiply(0.8));
+        p.rect_stroke(body, rr(10.0), Stroke::new(1.0, surface_edge()));
+        let cell = |i: usize| Rect::from_min_size(body.min + vec2(3.0 + w * i as f32, 3.0), vec2(w, h - 6.0));
+        // the thumb: on the camera while it records, on the notes while they are open
+        let target = if on { Some(0) } else if notes_open { Some(2) } else { None };
+        let slide_id = egui::Id::new("album_media_thumb");
+        let x = ui.ctx().animate_value_with_time(slide_id, target.unwrap_or(1) as f32, 0.14);
+        let shown = ui.ctx().animate_bool_with_time(slide_id.with("shown"), target.is_some(), 0.12);
+        if shown > 0.01 {
+            let thumb = Rect::from_min_size(body.min + vec2(3.0 + w * x, 3.0), vec2(w, h - 6.0));
+            ui.painter().rect_filled(thumb, rr(8.0), p_accent().gamma_multiply(shown));
+        }
+        let tips = [
+            if on { "Остановить запись экрана" } else { "Записать экран со звуком" }.to_owned(),
+            "Папка с записями экрана".to_owned(),
+            if count > 0 { format!("Заметки и стикеры · {count}") } else { "Заметки и стикеры".to_owned() },
+        ];
+        let symbols = [Icon::Camera, Icon::Folder, Icon::Note];
+        let mut clicked = None;
+        for i in 0..3 {
+            let hit = ui.interact(cell(i), egui::Id::new(("album_media", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let lit = (i == 0 && on) || (i == 2 && notes_open);
+            if hit.hovered() && !lit { ui.painter().rect_filled(cell(i), rr(8.0), Color32::WHITE.gamma_multiply(0.06)); }
+            icon(ui.painter(), symbols[i], cell(i).center(), if lit { on_accent() } else { ink() });
+            if hit.on_hover_text(toolbar_hint(ui, &tips[i])).clicked() { clicked = Some(i); }
+        }
+        match clicked {
+            Some(0) => if on {
                 self.screen_record_stop();
             } else {
                 match crate::screen_rec::ScreenRecorder::start(&self.shared, self.audio.sample_rate) {
                     Ok(recorder) => { self.screen_rec = Some(recorder); self.status = "Идёт запись экрана".into(); }
                     Err(error) => self.status = error,
                 }
-            }
+            },
+            Some(1) => crate::screen_rec::open_folder(),
+            Some(2) => ui.data_mut(|d| d.insert_temp(notes_id, !notes_open)),
+            _ => {}
         }
-        if studio_icon(ui, 34.0, Icon::Folder, false, "Папка с записями экрана").clicked() { crate::screen_rec::open_folder(); }
         if let Some(recorder) = &self.screen_rec {
             let seconds = recorder.seconds();
             ui.label(RichText::new(format!("● {:02}:{:02}", seconds / 60, seconds % 60)).monospace().size(fs(13.0)).color(RED));

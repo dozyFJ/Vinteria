@@ -3,7 +3,7 @@
 use super::*;
 use crate::project::{Sticky, STICKY_COLORS};
 
-const OPEN: &str = "m_notes_open";
+pub(super) const OPEN: &str = "m_notes_open";
 const TAB: &str = "m_notes_tab";
 const FOCUS: &str = "m_notes_focus";
 const TARGET: &str = "m_notes_target";

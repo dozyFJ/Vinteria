@@ -611,6 +611,7 @@ impl VinteriaApp {
                     self.m_dock_transport_buttons(ui,ctx);
                     #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
                     self.album_screen_controls(ui);
+                    #[cfg(any(target_os = "android", target_arch = "wasm32"))]
                     self.album_notes_button(ui);
                     ui.add_space(6.0);
                     self.m_studio_tempo(ui,68.0,true,false);
