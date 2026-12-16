@@ -29,6 +29,7 @@ pub fn extra_dirs() -> Vec<String> {
 pub fn set_extra_dirs(dirs: &[String]) {
     let _ = std::fs::write(DIRS_FILE, dirs.join("\n"));
     rescan();
+    crate::vst2::rescan();
 }
 
 /// The standard places where VST3 plugins live (Windows), then the folders the user added.
