@@ -730,6 +730,22 @@ fn clip_knobs(ui: &mut Ui, index: usize, project: &mut Project) {
     if let Some(v) = step_knob(ui, id("out"), "Затухание", clip.fade_out as f32, (0.0, max_fade), false, f32::round, percent) { clip.fade_out = v as u32; }
 }
 
+/// The knobs of an audio clip stand in their own narrow strip on the right of the clip editor.
+pub(super) fn album_clip_side(ui: &mut Ui, project: &mut Project, index: usize, bars: &mut f32) {
+    if index >= project.arrangement.clips.len() { return; }
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(RichText::new("Параметры").size(12.0).color(DIM()));
+        clip_knobs(ui, index, project);
+        // whole sixteenths in a short clip, quarters of a bar in a long one
+        let round = |v: f32| { let step = if v < 2.0 { 0.0625 } else { 0.25 }; ((v / step).round() * step).clamp(0.0625, 64.0) };
+        let exact = egui::Id::new(("album_clip_length", index));
+        let mut length = ui.data(|d| d.get_temp::<f32>(exact)).filter(|v| (round(*v) - *bars).abs() < 1e-4).unwrap_or(*bars);
+        if super::widgets::knob(ui, "Длина", &mut length, 0.0625, 64.0, true, |_| format!("{:.2} т.", *bars)) { *bars = round(length); }
+        ui.data_mut(|d| d.insert_temp(exact, length));
+    });
+}
+
 /// Audio clip editor of the PC album: one section with the wave, what can be done with the clip and its knobs.
 /// `bars` is the length asked for; true when the clip has to be stretched to it.
 pub(super) fn album_audio_clip(ui: &mut Ui, project: &mut Project, state: &mut ArrState, library: &mut Library,
@@ -764,17 +780,6 @@ pub(super) fn album_audio_clip(ui: &mut Ui, project: &mut Project, state: &mut A
                 .on_disabled_hover_text("Клип уже играет звук целиком, или дальше стоит другой клип").clicked() {
                 if let Some(len) = whole { project.arrangement.clips[index].len = len; }
             }
-        });
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            clip_knobs(ui, index, project);
-            // whole sixteenths in a short clip, quarters of a bar in a long one
-            let round = |v: f32| { let step = if v < 2.0 { 0.0625 } else { 0.25 }; ((v / step).round() * step).clamp(0.0625, 64.0) };
-            let exact = egui::Id::new(("album_clip_length", index));
-            let mut length = ui.data(|d| d.get_temp::<f32>(exact)).filter(|v| (round(*v) - *bars).abs() < 1e-4).unwrap_or(*bars);
-            if super::widgets::knob(ui, "Длина", &mut length, 0.0625, 64.0, true, |_| format!("{:.2} т.", *bars)) { *bars = round(length); }
-            ui.data_mut(|d| d.insert_temp(exact, length));
         });
         ui.separator();
         ui.horizontal_wrapped(|ui| {

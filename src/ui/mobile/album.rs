@@ -1341,29 +1341,44 @@ impl VinteriaApp {
     fn album_clip_page(&mut self,ui:&mut Ui,index:usize,height:f32) {
         let Some(clip)=self.project.arrangement.clips.get(index).copied()else{return;};
         let id=egui::Id::new("album_audio_context");
-        mobile_scroll(egui::ScrollArea::vertical()).id_salt("album_audio_controls").auto_shrink([false,true])
-            .max_height(height).show(ui,|ui| {
-            if self.album_clip_blocks(ui,&ui.ctx().clone(),index,true) {return;}
-            ui.add_space(6.0);
-            let Some(clip)=self.project.arrangement.clips.get(index).copied()else{return;};
-            // the length on the slider is forgotten when the clip gets another length elsewhere
-            let length_id=id.with("length");
-            let mut bars=ui.data(|d|d.get_temp::<(usize,u32,f32)>(length_id)).filter(|old|old.0==index && old.1==clip.len)
-                .map_or(clip.len as f32/TICKS_PER_BAR as f32,|old|old.2);
-            let playhead=Some(self.playhead_tick(ui.ctx()));
-            let clips=self.project.arrangement.clips.len();
-            let stretch=devices_ui::album_audio_clip(ui,&mut self.project,&mut self.arr,&mut self.lib,&self.shared,index,&mut bars,playhead);
-            ui.data_mut(|d|d.insert_temp(length_id,(index,clip.len,bars)));
-            // chopping the clip into pieces is its own step of the history
-            if self.project.arrangement.clips.len()>clips+1 { self.m_playlist_undo_step(); }
-            if stretch {
-                self.m_playlist_undo_step();
-                match self.project.stretch_clip(index,(bars*TICKS_PER_BAR as f32).round().max(1.0)as u32){
-                    Ok(())=>self.status="Звук растянут, высота прежняя. Файл не изменён".into(),
-                    Err(error)=>self.status=error,
-                }
-            }
+        // the length on the slider is forgotten when the clip gets another length elsewhere
+        let length_id=id.with("length");
+        let mut bars=ui.data(|d|d.get_temp::<(usize,u32,f32)>(length_id)).filter(|old|old.0==index && old.1==clip.len)
+            .map_or(clip.len as f32/TICKS_PER_BAR as f32,|old|old.2);
+        let side_w=74.0;
+        let mut stretch=false;
+        ui.horizontal_top(|ui| {
+            let main_w=(ui.available_width()-side_w-10.0).max(120.0);
+            ui.allocate_ui_with_layout(vec2(main_w,height),egui::Layout::top_down(egui::Align::Min),|ui| {
+                ui.set_width(main_w);
+                mobile_scroll(egui::ScrollArea::vertical()).id_salt("album_audio_controls").auto_shrink([false,true])
+                    .max_height(height).show(ui,|ui| {
+                    if self.album_clip_blocks(ui,&ui.ctx().clone(),index,true) {return;}
+                    ui.add_space(6.0);
+                    let Some(clip)=self.project.arrangement.clips.get(index).copied()else{return;};
+                    let playhead=Some(self.playhead_tick(ui.ctx()));
+                    let clips=self.project.arrangement.clips.len();
+                    stretch=devices_ui::album_audio_clip(ui,&mut self.project,&mut self.arr,&mut self.lib,&self.shared,index,&mut bars,playhead);
+                    // chopping the clip into pieces is its own step of the history
+                    if self.project.arrangement.clips.len()>clips+1 { self.m_playlist_undo_step(); }
+                    let _=clip;
+                });
+            });
+            // the knobs: a mini sidebar of their own
+            let (line,_)=ui.allocate_exact_size(vec2(1.0,height.min(420.0)),Sense::hover());
+            ui.painter().vline(line.center().x,line.y_range(),Stroke::new(1.0,surface_edge()));
+            ui.allocate_ui_with_layout(vec2(side_w,height),egui::Layout::top_down(egui::Align::Center),|ui| {
+                devices_ui::album_clip_side(ui,&mut self.project,index,&mut bars);
+            });
         });
+        ui.data_mut(|d|d.insert_temp(length_id,(index,clip.len,bars)));
+        if stretch {
+            self.m_playlist_undo_step();
+            match self.project.stretch_clip(index,(bars*TICKS_PER_BAR as f32).round().max(1.0)as u32){
+                Ok(())=>self.status="Звук растянут, высота прежняя. Файл не изменён".into(),
+                Err(error)=>self.status=error,
+            }
+        }
     }
 
     /// The mixer (left), the Piano Roll (right) and the Drum Rack are too wide to be open together: the one opened last replaces the others.
