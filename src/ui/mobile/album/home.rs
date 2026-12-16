@@ -833,13 +833,24 @@ fn folder_panel(ctx: &egui::Context, selected: Option<usize>) -> Vec<FolderAct> 
                 for (index, depth) in list {
                     let folder = &snapshot.folders[index];
                     row(ui, Some(index), depth, &folder.name, snapshot.folder_projects(index).len(), !snapshot.children(Some(index)).is_empty());
-                    // the opened folder shows a bento of what lies in it
+                    // the opened folder lists its projects right under it
                     if folder_open(ui.ctx(), index) {
-                        let items = snapshot.folders[index].projects.clone();
                         let inset = 22.0 + depth as f32 * 14.0;
-                        let (area, _) = ui.allocate_exact_size(vec2(width - inset - 4.0, 62.0), Sense::hover());
-                        let area = area.translate(vec2(inset, 0.0)).intersect(Rect::from_min_size(area.min, vec2(width - 4.0, 62.0)));
-                        folder_bento(ui, area, &items, index);
+                        let items = snapshot.folders[index].projects.clone();
+                        if items.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.add_space(inset + 6.0);
+                                ui.label(RichText::new("Пусто. Перетащи сюда проект").size(fs(11.0)).color(muted()));
+                            });
+                        }
+                        for path in items {
+                            let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let (rect, _) = ui.allocate_exact_size(vec2(width - inset - 4.0, 24.0), Sense::hover());
+                            let rect = rect.translate(vec2(inset, 0.0));
+                            let p = ui.painter_at(rect.intersect(ui.clip_rect()));
+                            p.circle_filled(pos2(rect.left() + 6.0, rect.center().y), 3.0, lane_col(index));
+                            fit_label(&p, Rect::from_min_max(pos2(rect.left() + 16.0, rect.top()), rect.max), rect.center().y, &name, ink(), fs(12.0));
+                        }
                         ui.add_space(4.0);
                     }
                 }
