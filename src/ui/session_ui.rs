@@ -1,5 +1,7 @@
-//! Session View (Ableton-style clip launcher): one column per track, one row per scene.
-//! Clicking a clip queues it to start on the next bar; scene buttons launch a whole row.
+//! Live Grid: clips, scenes and patterns launched in real time. One row per track, one column per scene.
+//! A click queues a clip for the next quantization step (1/16 .. 2 bars); a scene launches its column and stops the
+//! tracks that have nothing in it; the pattern pads play any pattern on the chosen track. Keys 1..9 launch scenes,
+//! Backspace stops everything.
 use super::browser::{dropped_wavs, pool_for, resolve_lane, DragItem};
 use super::library::Library;
 use super::theme::*;
@@ -9,7 +11,7 @@ use crate::audio_engine::{Cmd, QUEUED_STOP};
 use crate::arrangement::TrackKind;
 use crate::project::Project;
 use crate::sequencer::TICKS_PER_BAR;
-use crate::session::{code, MAX_LANES};
+use crate::session::{code, MAX_LANES, QUANTS};
 use egui::{pos2, vec2, Align2, FontId, Rect, Sense, Shape, Stroke, Ui};
 use std::sync::atomic::Ordering;
 
@@ -34,18 +36,36 @@ pub fn show(ui: &mut Ui, project: &mut Project, shared: &Shared, lib: &mut Libra
     let bar_pos = shared.position.load(Ordering::Relaxed) as f32 / TICKS_PER_BAR as f32;
     let blink = ((ui.input(|i| i.time) * 4.0) as i64 % 2) == 0;
 
+    // keys: 1..9 launch a scene, Backspace stops every clip (not while a text field has the keyboard)
+    if !ui.ctx().wants_keyboard_input() {
+        let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
+        let pressed = ui.input(|i| if i.modifiers.any() { None } else { keys.iter().position(|k| i.key_pressed(*k)) });
+        if let Some(scene) = pressed.filter(|&s| s < project.session.scenes) {
+            launch_scene(project, shared, scene);
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Backspace) && !i.modifiers.any()) {
+            shared.send(Cmd::StopAllClips);
+        }
+    }
     ui.horizontal(|ui| {
-        section_label(ui, "СЕССИЯ");
-        ui.label(egui::RichText::new("Клик по клипу запускает его на следующем такте. Правая кнопка: меню.").color(DIM()).size(12.0));
+        section_label(ui, "LIVE GRID");
+        ui.label(egui::RichText::new("Запуск клипов, сцен и паттернов вживую").color(DIM()).size(12.0));
         ui.separator();
+        ui.label(egui::RichText::new("Запуск по").color(DIM()).size(12.0));
+        for (ticks, label) in QUANTS {
+            if ui.selectable_label(project.session.quant == ticks, label).on_hover_text("Клип и сцена стартуют ровно на этой доле").clicked() {
+                project.session.quant = ticks;
+            }
+        }
+        ui.separator();
+        if ui.button("■ Стоп все").on_hover_text("Остановить все клипы · Backspace").clicked() {
+            shared.send(Cmd::StopAllClips);
+        }
         if ui.button("+ Сцена").clicked() {
             project.session.add_scene();
         }
         if ui.button("− Сцена").clicked() {
             project.session.remove_scene();
-        }
-        if ui.button("Стоп все").clicked() {
-            shared.send(Cmd::StopAllClips);
         }
         if ui.button("+ MIDI дорожка").clicked() && lanes < MAX_LANES {
             project.arrangement.add_track(TrackKind::Midi);
@@ -54,6 +74,8 @@ pub fn show(ui: &mut Ui, project: &mut Project, shared: &Shared, lib: &mut Libra
             project.arrangement.add_track(TrackKind::Audio);
         }
     });
+    ui.add_space(4.0);
+    pattern_pads(ui, project, shared, arr, playing);
     ui.add_space(4.0);
     let files = dropped_wavs(ui.ctx());
     let pointer = ui.ctx().input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
@@ -67,15 +89,21 @@ pub fn show(ui: &mut Ui, project: &mut Project, shared: &Shared, lib: &mut Libra
             for scene in 0..project.session.scenes {
                 let (srect, sresp) = ui.allocate_exact_size(vec2(CELL_W, 30.0), Sense::click());
                 let p = ui.painter();
-                let hot = sresp.hovered();
+                // a scene is lit while every one of its clips plays
+                let live = playing && {
+                    let mut it = project.session.clips.iter().filter(|c| c.scene == scene && c.lane < MAX_LANES).peekable();
+                    it.peek().is_some() && it.all(|c| shared.session_run[c.lane].load(Ordering::Relaxed) == c.code())
+                };
+                let hot = sresp.hovered() || live;
                 gradient_rect(p, srect, if hot { TEAL_HI() } else { PANEL3() }, if hot { TEAL() } else { PANEL2() });
                 p.rect_stroke(srect, 0.0, Stroke::new(1.0, if hot { TEAL() } else { LIGHT() }));
                 play_icon(p, srect.left_center() + vec2(14.0, 0.0), 6.0, if hot { egui::Color32::WHITE } else { TEXT() });
-                p.text(srect.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, format!("Сцена {}", scene + 1), FontId::proportional(13.0), if hot { egui::Color32::WHITE } else { TEXT() });
-                if sresp.on_hover_text("Запустить все клипы сцены").clicked() {
-                    for c in project.session.clips.iter().filter(|c| c.scene == scene) {
-                        shared.send(Cmd::LaunchClip { lane: c.lane, pattern: c.pattern, audio: c.audio });
-                    }
+                p.text(srect.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, format!("Сцена {}", scene + 1), FontId::proportional(13.0), if hot { ON_ACCENT() } else { TEXT() });
+                if scene < 9 {
+                    p.text(srect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, format!("{}", scene + 1), FontId::monospace(10.0), if hot { ON_ACCENT() } else { MID() });
+                }
+                if sresp.on_hover_text("Запустить сцену: её клипы играют, остальные дорожки замолкают").clicked() {
+                    launch_scene(project, shared, scene);
                 }
             }
         });
@@ -223,6 +251,67 @@ pub fn show(ui: &mut Ui, project: &mut Project, shared: &Shared, lib: &mut Libra
         }
     });
     let _ = code;
+}
+
+/// Launch a scene the Ableton way: its clips start, tracks with an empty slot in it stop.
+fn launch_scene(project: &Project, shared: &Shared, scene: usize) {
+    let lanes = project.arrangement.tracks.len().min(MAX_LANES);
+    for lane in 0..lanes {
+        match project.session.get(lane, scene) {
+            Some(c) => shared.send(Cmd::LaunchClip { lane, pattern: c.pattern, audio: c.audio }),
+            None => shared.send(Cmd::StopLane { lane }),
+        }
+    }
+}
+
+/// The pattern pads: every pattern of the Channel Rack as a pad that plays it live on the chosen MIDI track (the
+/// selected one, else the first MIDI track). Shift+click also puts it into that track's first empty slot.
+fn pattern_pads(ui: &mut Ui, project: &mut Project, shared: &Shared, arr: &mut super::arrangement_ui::ArrState, playing: bool) {
+    let lanes = project.arrangement.tracks.len().min(MAX_LANES);
+    let target = if arr.sel_lane < lanes && project.arrangement.kind(arr.sel_lane) == TrackKind::Midi {
+        Some(arr.sel_lane)
+    } else {
+        (0..lanes).find(|&l| project.arrangement.kind(l) == TrackKind::Midi)
+    };
+    let pads: Vec<usize> = (0..project.patterns.len()).filter(|&i| !project.patterns[i].clip_only).collect();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+        let title = match target {
+            Some(l) => format!("ПАТТЕРНЫ → {}", project.arrangement.tracks[l].name),
+            None => "ПАТТЕРНЫ (нужна MIDI-дорожка)".to_string(),
+        };
+        ui.add_sized(vec2(CARD_W, 28.0), egui::Label::new(egui::RichText::new(title).color(DIM()).size(11.0)).truncate());
+        let blink = ((ui.input(|i| i.time) * 4.0) as i64 % 2) == 0;
+        for &pi in &pads {
+            let (rect, resp) = ui.allocate_exact_size(vec2(96.0, 28.0), Sense::click());
+            let (run, queued) = target.map_or((0, 0), |l| (shared.session_run[l].load(Ordering::Relaxed), shared.session_queue[l].load(Ordering::Relaxed)));
+            let on = playing && run == code(pi, false);
+            let q = queued == code(pi, false);
+            let p = ui.painter();
+            let fill = if on { TEAL() } else if resp.hovered() { PANEL3() } else { PANEL2() };
+            p.rect_filled(rect, 6.0, fill);
+            p.rect_stroke(rect, 6.0, Stroke::new(if q && blink { 2.0 } else { 1.0 }, if q { CYAN() } else { border() }));
+            p.text(rect.center(), Align2::CENTER_CENTER, &project.patterns[pi].name, FontId::proportional(12.0), if on { ON_ACCENT() } else { TEXT() });
+            let resp = resp.on_hover_text("Играть на дорожке · Shift+клик: ещё и положить в свободную ячейку");
+            if let (true, Some(lane)) = (resp.clicked(), target) {
+                arr.sel_lane = lane;
+                project.current_pattern = pi;
+                if on {
+                    shared.send(Cmd::StopLane { lane });
+                } else {
+                    shared.send(Cmd::LaunchClip { lane, pattern: pi, audio: false });
+                }
+                if ui.input(|i| i.modifiers.shift) {
+                    if let Some(scene) = (0..project.session.scenes).find(|&s| project.session.get(lane, s).is_none()) {
+                        project.session.set(lane, scene, pi, false);
+                    }
+                }
+            }
+        }
+        if ui.add_sized(vec2(96.0, 28.0), egui::Button::new("+ Паттерн")).on_hover_text("Новый пустой паттерн").clicked() {
+            project.new_pattern();
+        }
+    });
 }
 
 /// The card of one track in the turned-over session: colour stripe, name, kind, mute, stop and the track's volume slider inside it.

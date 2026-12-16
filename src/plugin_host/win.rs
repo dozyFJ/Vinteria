@@ -100,6 +100,10 @@ impl Lib {
         Ok(Lib(h))
     }
 
+    pub fn handle(&self) -> isize {
+        self.0
+    }
+
     pub fn sym(&self, name: &str) -> Option<*mut c_void> {
         let mut n: Vec<u8> = name.bytes().collect();
         n.push(0);

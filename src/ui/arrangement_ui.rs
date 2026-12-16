@@ -469,6 +469,88 @@ pub fn repeat_clips(project: &mut Project, ids: &[usize], times: u32) -> usize {
     done
 }
 
+/// MIDI clips among `ids` that can be joined: two or more on one track, none with drum-machine steps.
+pub fn mergeable(project: &Project, ids: &[usize]) -> bool {
+    let midi: Vec<&Clip> = ids.iter().filter_map(|&i| project.arrangement.clips.get(i)).filter(|c| !c.audio).collect();
+    midi.iter().any(|c| midi.iter().filter(|o| o.lane == c.lane).count() >= 2)
+}
+
+/// Join the selected MIDI clips of each track into one clip (Ableton's Consolidate): it spans from the first to the
+/// last, and every note sounds where it sounded before — loops played out, cut-off parts left out, clip transpose
+/// and volume put into the notes. Gaps between the clips stay silent. Returns (clips made, message).
+pub fn merge_clips(project: &mut Project, ids: &[usize]) -> (usize, String) {
+    use crate::sequencer::{Pattern, TICKS_PER_STEP};
+    let mut lanes: Vec<usize> = ids.iter().filter_map(|&i| project.arrangement.clips.get(i)).filter(|c| !c.audio).map(|c| c.lane).collect();
+    lanes.sort_unstable();
+    lanes.dedup();
+    let mut made = 0;
+    let mut skipped_drums = false;
+    let mut remove: Vec<usize> = Vec::new();
+    let mut add: Vec<Clip> = Vec::new();
+    for lane in lanes {
+        let mut group: Vec<usize> = ids.iter().copied().filter(|&i| project.arrangement.clips.get(i).is_some_and(|c| !c.audio && c.lane == lane)).collect();
+        group.sort_unstable_by_key(|&i| project.arrangement.clips[i].start);
+        group.dedup();
+        if group.len() < 2 {
+            continue;
+        }
+        // drum-machine steps sit on a fixed 16-step grid: they cannot be laid out over a long clip
+        if group.iter().any(|&i| project.patterns.get(project.arrangement.clips[i].pattern).is_some_and(|p| p.drums.iter().flatten().any(|s| s.on))) {
+            skipped_drums = true;
+            continue;
+        }
+        let start = group.iter().map(|&i| project.arrangement.clips[i].start).min().unwrap_or(0);
+        let end = group.iter().map(|&i| project.arrangement.clips[i].end_tick()).max().unwrap_or(start);
+        let span = end.saturating_sub(start).max(1);
+        let n = project.patterns.iter().filter(|p| p.clip_only).count() + 1;
+        let mut pattern = Pattern::new(&format!("MIDI clip {n}"), span.div_ceil(TICKS_PER_STEP));
+        pattern.clip_only = true;
+        for &i in &group {
+            let c = project.arrangement.clips[i];
+            let Some(src) = project.patterns.get(c.pattern) else { continue };
+            let period = src.len_ticks().max(1);
+            let tone = has_tone(project, &c);
+            for note in &src.notes {
+                // where inside the clip this note sounds: every pass of the loop, from the clip's offset on
+                let mut at = (note.start % period + period - c.offset % period) % period;
+                while at < c.len {
+                    let mut m = *note;
+                    m.start = c.start - start + at;
+                    m.len = note.len.min(c.len - at).max(1);
+                    if tone {
+                        m.pitch = (i32::from(note.pitch) + i32::from(c.pitch)).clamp(0, 127) as u8;
+                    }
+                    if (c.gain - 1.0).abs() > 1e-3 {
+                        m.vel = (f32::from(note.vel) * c.gain.clamp(0.0, 2.0)).round().clamp(1.0, 127.0) as u8;
+                    }
+                    m.mute = note.mute || c.mute;
+                    pattern.notes.push(m);
+                    at += period;
+                }
+            }
+        }
+        pattern.notes.sort_by_key(|n| (n.start, n.pitch));
+        let pi = project.patterns.len();
+        project.patterns.push(pattern);
+        add.push(Clip::new(pi, lane, start, span, false));
+        remove.extend(group);
+        made += 1;
+    }
+    remove.sort_unstable();
+    remove.dedup();
+    for &i in remove.iter().rev() {
+        project.arrangement.clips.remove(i);
+    }
+    project.arrangement.clips.extend(add);
+    let msg = match (made, skipped_drums) {
+        (0, true) => "Клипы с шагами драм-машины не объединяются".to_owned(),
+        (0, false) => "Выдели два или больше MIDI-клипа на одной дорожке".to_owned(),
+        (n, true) => format!("Объединено: {n} клип(а); клипы с шагами драм-машины остались как были"),
+        (n, false) => format!("Объединено в {n} клип(а)"),
+    };
+    (made, msg)
+}
+
 /// Drum hits keep their own tuning: a clip that holds only drum steps (or plays the drum instrument) has no pitch to move.
 pub fn has_tone(project: &Project, c: &Clip) -> bool {
     if c.audio { return true; }

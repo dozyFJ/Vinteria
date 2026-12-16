@@ -214,7 +214,9 @@ impl WinteriaApp {
         let ctx = ui.ctx().clone();
         let select_id = egui::Id::new("m_playlist_select");
         let mut select = ctx.data(|d| d.get_temp::<bool>(select_id)).unwrap_or(false);
-        if !ctx.wants_keyboard_input() && !roll_ui::roll_has_focus(&ctx) && !self.m_clip_piano_open(&ctx) {
+        // in the Live Grid the digit keys launch scenes: the playlist tools keep off them
+        let grid=ctx.data(|d|d.get_temp::<bool>(egui::Id::new(ALBUM_SESSION))).unwrap_or(false);
+        if !grid && !ctx.wants_keyboard_input() && !roll_ui::roll_has_focus(&ctx) && !self.m_clip_piano_open(&ctx) {
             let mut clipboard = None;
             ctx.input_mut(|input| {
                 if input.consume_key(egui::Modifiers::NONE, egui::Key::Num1) { self.arr.tool = 0; select = false; self.arr.auto_edit = false; }
@@ -475,7 +477,7 @@ impl WinteriaApp {
         let thumb=Rect::from_min_size(rect.min+vec2(3.0+w*x,3.0),vec2(w,h-6.0));
         p.rect_filled(thumb,rr(8.0),p_accent());
         let mut pick=None;
-        for (i,(label,tip)) in [("Плейлист","Песня по времени · Tab"),("Сессия","Клипы для запуска, как в Ableton · Tab")].into_iter().enumerate() {
+        for (i,(label,tip)) in [("Плейлист","Песня по времени · Tab"),("Live Grid","Запуск клипов, сцен и паттернов вживую · Tab")].into_iter().enumerate() {
             let hit=ui.interact(cell(i),id.with(i),Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
             let on=(i==1)==session;
             ui.painter().text(cell(i).center(),Align2::CENTER_CENTER,label,FontId::proportional(fs(13.0)),if on {on_accent()} else {ink()});
@@ -773,6 +775,11 @@ impl WinteriaApp {
                 if column_tool(ui,symbol,caption,hint,false,true) {self.album_clip_tone(&selection,d);}
             }
         }
+        if free && arrangement_ui::mergeable(&self.project,&selection)
+            && column_tool(ui,Icon::SelectBox,"Объединить","Собрать выделенные MIDI-клипы дорожки в один · Ctrl+J",false,true) {
+            self.album_clips_merge();
+            return;
+        }
         if column_tool(ui,Icon::CloneClips,"Дубль","Clone clips",false,free) {self.album_clips_duplicate(ctx);}
         if column_tool(ui,Icon::Trash,"Удалить","Delete selected clip · Delete",false,free) {self.album_clips_delete(ctx);}
     }
@@ -814,6 +821,28 @@ impl WinteriaApp {
         if let Some(clip)=self.arr.sel_clip.and_then(|index|self.project.arrangement.clips.get(index)) {
             ctx.data_mut(|d|d.insert_temp(egui::Id::new("m_playlist_reveal_tick"),clip.start));
         }
+    }
+
+    /// the selected MIDI clips of a track become one clip
+    pub(in crate::ui) fn album_clips_merge(&mut self) {
+        let ids=self.arr.selection();
+        if !arrangement_ui::mergeable(&self.project,&ids) {
+            self.arr.msg="Выдели два или больше MIDI-клипа на одной дорожке".into();
+            return;
+        }
+        self.m_playlist_undo_step();
+        let (made,msg)=arrangement_ui::merge_clips(&mut self.project,&ids);
+        self.arr.sel.clear();
+        if made>0 {
+            let len=self.project.arrangement.clips.len();
+            for index in len-made..len {self.arr.sel.insert(index);}
+            self.arr.sel_clip=Some(len-1);
+            if let Some(clip)=self.project.arrangement.clips.last() {self.arr.sel_lane=clip.lane;self.project.current_pattern=clip.pattern;}
+        } else {
+            self.arr.sel_clip=None;
+        }
+        self.status=msg.clone();
+        self.arr.msg=msg;
     }
 
     fn album_clips_delete(&mut self,ctx:&egui::Context) {

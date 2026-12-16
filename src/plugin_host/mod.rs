@@ -469,7 +469,8 @@ impl EnginePlugs {
         if self.jobs.len() >= 2 && !self.pool_tried {
             self.pool_tried = true;
             let cores = std::thread::available_parallelism().map(|c| c.get()).unwrap_or(1);
-            if cores >= 2 {
+            // WINTERIA_NO_POOL: one thread plays every plugin (for tracking down driver trouble)
+            if cores >= 2 && crate::env_var("NO_POOL").is_none() {
                 self.pool = Some(pool::Pool::new((cores - 1).min(7)));
             }
         }
@@ -786,10 +787,11 @@ pub fn ui_sync(project: &mut crate::project::Project, sr: f64) -> bool {
     // settings into the project: often while an editor is open, otherwise when the plugin says it changed
     let pull = UI.with(|u| {
         let mut u = u.borrow_mut();
-        let due = u.last_pull.elapsed() > std::time::Duration::from_millis(1500);
+        // reading a big plugin's settings takes up to ~25 ms: not often, or the screen jerks (saving reads them anyway)
+        let due = u.last_pull.elapsed() > std::time::Duration::from_millis(5000);
         if due {
             u.last_pull = web_time::Instant::now();
-            u.pulls = (u.pulls + 1) % 6;
+            u.pulls = (u.pulls + 1) % 2;
         }
         (due, due && u.pulls == 0)
     });
@@ -812,6 +814,16 @@ pub fn ui_sync(project: &mut crate::project::Project, sr: f64) -> bool {
     }
     UI.with(|u| u.borrow_mut().graveyard.retain(|(t, _)| t.elapsed() < std::time::Duration::from_secs(2)));
     settings_only && !changed
+}
+
+/// Before a save: the running plugins' settings as they are this moment, into the project being written.
+pub fn fresh_states(project: &mut crate::project::Project) {
+    for i in running().iter() {
+        let state = b64_encode(&i.host.save_state());
+        if let Some(m) = ref_mut(project, i.id) {
+            m.state = state;
+        }
+    }
 }
 
 const OPEN_WHEN_RUNNING: &str = "plugin_open_when_running";

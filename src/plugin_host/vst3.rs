@@ -918,18 +918,7 @@ impl Vst3 {
             return Err("в папке .vst3 нет 64-битной версии плагина".into());
         }
         let lib = Lib::open(&module)?;
-        unsafe {
-            if let Some(init) = lib.sym("InitDll") {
-                let init: unsafe extern "system" fn() -> bool = std::mem::transmute(init);
-                init();
-            }
-        }
-        let get = lib.sym("GetPluginFactory").ok_or("это не VST3-плагин (нет GetPluginFactory)")?;
-        let get: unsafe extern "system" fn() -> Ptr = unsafe { std::mem::transmute(get) };
-        let factory = unsafe { get() };
-        if factory.is_null() {
-            return Err("плагин не отдал фабрику (возможно, не активирован)".into());
-        }
+        let factory = module_factory(&lib)?;
         unsafe {
             let f = vt::<FactoryV>(factory);
             let f2 = query(factory, &IID_PLUGIN_FACTORY2);
@@ -952,25 +941,25 @@ impl Vst3 {
             }
             release(f2);
             let Some((cid, name, mut instrument)) = pick else {
-                release(factory);
+                /* the factory stays for the life of the program */
                 return Err("в файле нет аудио-плагина".into());
             };
             let mut component: Ptr = std::ptr::null_mut();
             if (f.create_instance)(factory, &cid, &IID_COMPONENT, &mut component) != OK || component.is_null() {
-                release(factory);
+                /* the factory stays for the life of the program */
                 return Err("плагин не создался (возможно, не активирован или нет лицензии)".into());
             }
             let cv = vt::<ComponentV>(component);
             if (cv.initialize)(component, host_app()) != OK {
                 release(component);
-                release(factory);
+                /* the factory stays for the life of the program */
                 return Err("плагин не инициализировался".into());
             }
             let processor = query(component, &IID_AUDIO_PROCESSOR);
             if processor.is_null() {
                 (cv.terminate)(component);
                 release(component);
-                release(factory);
+                /* the factory stays for the life of the program */
                 return Err("у плагина нет аудио-процессора".into());
             }
             // the edit controller: the component itself, or a class of its own
@@ -990,7 +979,7 @@ impl Vst3 {
                     }
                 }
             }
-            release(factory);
+            /* the factory stays for the life of the program */
             let shared = Box::new(Shared { edits: Mutex::new(Vec::with_capacity(256)), dirty: AtomicBool::new(false), resize: AtomicU64::new(0) });
             let handler = Box::new(HostRef { vtbl: &HANDLER_V as *const HandlerV as *const c_void, shared: &*shared });
             let frame = Box::new(HostRef { vtbl: &FRAME_V as *const FrameV as *const c_void, shared: &*shared });
@@ -1380,4 +1369,30 @@ impl Drop for Vst3 {
         }
         let _ = (&self.handler, &self.frame);
     }
+}
+
+/// The plugin factory of a VST3 DLL: `InitDll` once and one factory per DLL for as long as the program runs. Calling
+/// `InitDll` again for every new instance, or letting the factory go, resets some plugins' inner state under the
+/// instances that still play (Xpand!2 crashed that way).
+fn module_factory(lib: &Lib) -> Result<Ptr, String> {
+    static FACTORIES: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    let key = lib.handle() as usize;
+    let mut list = FACTORIES.lock().map_err(|_| "список плагинов недоступен".to_string())?;
+    if let Some((_, f)) = list.iter().find(|(k, _)| *k == key) {
+        return Ok(*f as Ptr);
+    }
+    unsafe {
+        if let Some(init) = lib.sym("InitDll") {
+            let init: unsafe extern "system" fn() -> bool = std::mem::transmute(init);
+            init();
+        }
+    }
+    let get = lib.sym("GetPluginFactory").ok_or("это не VST3-плагин (нет GetPluginFactory)")?;
+    let get: unsafe extern "system" fn() -> Ptr = unsafe { std::mem::transmute(get) };
+    let factory = unsafe { get() };
+    if factory.is_null() {
+        return Err("плагин не отдал фабрику (возможно, не активирован)".into());
+    }
+    list.push((key, factory as usize));
+    Ok(factory)
 }

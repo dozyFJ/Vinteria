@@ -53,24 +53,29 @@ pub fn set_ocean_light(on: bool) {
     OCEAN_LIGHT.store(on, Ordering::Relaxed);
     save_prefs();
 }
-/// A colour of the album workspace: (dark, light) ocean.
-fn ocean(dark: u32, light: u32) -> Color32 { rgb(redden(if ocean_light() { greyed(light) } else { dark })) }
-/// The light look is grey, not white: a nearly white window glares. Pale surfaces and edges are turned
-/// down and lose part of their blue; inks and strong colours stay as they are.
+/// A colour of the album workspace: (dark, light). Dark is the ocean (or its red turn); light is neutral grey with
+/// orange accents, whatever palette the dark look has.
+fn ocean(dark: u32, light: u32) -> Color32 { rgb(if ocean_light() { greyed(light) } else { redden(dark) }) }
+/// The light look is grey, not white: a nearly white window glares. Pale surfaces and edges are turned down and
+/// lose almost all their blue (a neutral grey); inks and strong colours stay as they are.
 pub fn greyed(colour: u32) -> u32 {
     let part = |shift: u32| ((colour >> shift) & 0xFF) as f32;
     let (r, g, b) = (part(16), part(8), part(0));
     let luma = 0.299 * r + 0.587 * g + 0.114 * b;
     if luma < 130.0 {
-        return colour;
+        // dark inks: neutral too, so no blue text on the warm grey
+        let ink = |c: f32| ((c * 0.35 + luma * 0.65).round() as u32).min(255);
+        return (ink(r) << 16) | (ink(g) << 8) | ink(b);
     }
-    let dim = |c: f32| ((c * 0.18 + luma * 0.82) * 0.80).round() as u32;
+    let dim = |c: f32| ((c * 0.04 + luma * 0.96) * 0.78).round() as u32;
     (dim(r) << 16) | (dim(g) << 8) | dim(b)
 }
 /// Window title bar of the album workspace: fill, text, edge.
 pub fn title_bar() -> (u32, u32, u32) {
-    let (a, b, c) = if ocean_light() { (greyed(0xF4F7FA), 0x070E13, greyed(0xB4C4D1)) } else { (0x1F364A, 0xF0F7FB, 0x3E6480) };
-    (redden(a), redden(b), redden(c))
+    if ocean_light() {
+        return (greyed(0xF4F7FA), greyed(0x070E13), greyed(0xB4C4D1));
+    }
+    (redden(0x1F364A), redden(0xF0F7FB), redden(0x3E6480))
 }
 /// Text and marks on the accent colour.
 pub fn ON_ACCENT() -> Color32 { if ocean_light() { Color32::WHITE } else { INSET() } }
@@ -326,8 +331,15 @@ fn acc(slot: usize) -> Color32 {
         [(0xD6336C, 0xFF6FA0), (0x0E9FC4, 0x4FD8F5), (0xE59A00, 0xFFB020)],
         [(0xE0702A, 0xFF9A5C), (0x0E9FC4, 0x4FD8F5), (0x1FA97A, 0x3DDC97)],
     ];
+    // the album workspace: ocean accents in the dark look, orange ones in the light look
+    if landscape_ocean() {
+        const DARK: [u32; 3] = [0x4FD8F5, 0x3DDC97, 0xFFB020];
+        const LIGHT: [u32; 3] = [0xD9661F, 0xE8894A, 0xA8480F];
+        let slot = slot.min(2);
+        return rgb(if ocean_light() { LIGHT[slot] } else { redden(DARK[slot]) });
+    }
     if let Some(t) = aos() {
-        let base = rgb(redden(if ocean_light() { 0xD2691E } else if is_dark() { t.accent_dark } else { t.accent_light }));
+        let base = rgb(if is_dark() { t.accent_dark } else { t.accent_light });
         return match (slot, is_dark()) {
             (0, _) => base,
             (1, true) => lerp_rgb(base, Color32::WHITE, 0.30),

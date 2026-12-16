@@ -642,7 +642,8 @@ impl Engine {
         if self.session_on {
             let st = self.song_tick;
             self.tick_metronome(st);
-            if st % TICKS_PER_BAR == 0 {
+            // Live Grid: queued launches and stops wait for the chosen quantization (a bar by default)
+            if st % proj.session.quant.clamp(1, 4 * TICKS_PER_BAR) == 0 {
                 self.session_bar(&proj);
             }
             for lane in 0..MAX_LANES {
