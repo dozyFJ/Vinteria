@@ -40,6 +40,142 @@ use std::sync::Arc;
 
 /// Headless check of the real audio path: opens the default device, plays the demo for a few seconds
 /// and reports callback count and peak level.
+/// One phase of the stress test: `busy` threads spin while the engine plays `secs` seconds in blocks of 10 ms,
+/// paced like a sound card. A block that takes longer than 10 ms is a click the listener would hear.
+#[cfg(windows)]
+fn stress_phase(project: &Arc<project::Project>, busy: usize, secs: f64, sr: f32, frames: usize, pull_state: bool) -> String {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let budget = frames as f64 / sr as f64;
+    let stop = Arc::new(AtomicBool::new(false));
+    let spinners: Vec<_> = (0..busy)
+        .map(|k| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut x = 1.0001f64 + k as f64;
+                while !stop.load(Ordering::Relaxed) {
+                    for _ in 0..10_000 {
+                        x = (x * 1.000_000_1).sin() + 1.5;
+                    }
+                }
+                x
+            })
+        })
+        .collect();
+    let project = Arc::clone(project);
+    let render = std::thread::spawn(move || {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetThreadPriority(h: isize, p: i32) -> i32;
+            fn GetCurrentThread() -> isize;
+        }
+        unsafe { SetThreadPriority(GetCurrentThread(), 15) };
+        let mut engine = audio_engine::Engine::new(sr);
+        engine.set_project(project);
+        engine.apply(Cmd::Play);
+        let mut buf = vec![0.0f32; frames * 2];
+        let blocks = (secs / budget) as usize;
+        let mut times = Vec::with_capacity(blocks);
+        let mut peak = 0.0f32;
+        let start = std::time::Instant::now();
+        for b in 0..blocks {
+            let t = std::time::Instant::now();
+            engine.render(&mut buf);
+            times.push(t.elapsed().as_secs_f64());
+            peak = buf.iter().fold(peak, |m, x| m.max(x.abs()));
+            // wait for the "sound card" to want the next block
+            let due = start + std::time::Duration::from_secs_f64((b + 1) as f64 * budget);
+            if let Some(wait) = due.checked_duration_since(std::time::Instant::now()) {
+                std::thread::sleep(wait);
+            }
+        }
+        (times, peak)
+    });
+    // the UI thread meanwhile: plugin housekeeping and window messages, like the real program;
+    // with `pull_state` it also reads the plugins' settings over and over, as an open editor makes it do
+    let mut pulls = 0usize;
+    let mut pull_ms = 0.0f64;
+    while !render.is_finished() {
+        plugin_host::win::pump();
+        for i in plugin_host::running().iter() {
+            i.main_thread_tick();
+            if pull_state {
+                let t = std::time::Instant::now();
+                let _ = i.state_len();
+                pull_ms = pull_ms.max(t.elapsed().as_secs_f64() * 1000.0);
+                pulls += 1;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(if pull_state { 5 } else { 30 }));
+    }
+    let (mut times, peak) = render.join().unwrap_or_default();
+    stop.store(true, Ordering::Relaxed);
+    for s in spinners {
+        let _ = s.join();
+    }
+    if times.is_empty() {
+        return format!("нагрузка {busy}: движок не запустился");
+    }
+    let avg = times.iter().sum::<f64>() / times.len() as f64;
+    let late = times.iter().filter(|t| **t > budget).count();
+    times.sort_by(|a, b| a.total_cmp(b));
+    let p99 = times[(times.len() * 99 / 100).min(times.len() - 1)];
+    let max = times[times.len() - 1];
+    let pulled = if pull_state { format!(", настройки плагина прочитаны {pulls} раз (самое долгое {pull_ms:.1} мс)") } else { String::new() };
+    format!(
+        "{:.1} кГц, буфер {frames}, фоновых потоков {busy}: блоков {}, средняя загрузка {:.0}%, 99% блоков быстрее {:.1} мс, худший {:.1} мс (лимит {:.1} мс), опоздали {} ({:.2}%), пик {:.2}{pulled}",
+        sr / 1000.0,
+        times.len(),
+        avg / budget * 100.0,
+        p99 * 1000.0,
+        max * 1000.0,
+        budget * 1000.0,
+        late,
+        late as f64 / times.len() as f64 * 100.0,
+        peak
+    )
+}
+
+#[cfg(windows)]
+fn stress_test(path: &std::path::Path) -> String {
+    let (mut p, _) = match project::Project::load(path) {
+        Ok(v) => v,
+        Err(e) => return format!("не открылся проект: {e}"),
+    };
+    let start_plugins = |p: &mut project::Project, sr: f64| {
+        // start the project's plugins the way the program does, and give them time to load their sounds
+        for _ in 0..60 {
+            plugin_host::win::pump();
+            plugin_host::ui_sync(p, sr);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    start_plugins(&mut p, 48000.0);
+    let plugins: Vec<String> = plugin_host::running().iter().map(|i| format!("{} ({})", i.name, i.format.label())).collect();
+    let mut out = format!("проект {}: дорожек {}, плагины: {}\n", path.display(), p.arrangement.tracks.len(), if plugins.is_empty() { "нет".into() } else { plugins.join(", ") });
+    for m in plugin_host::take_messages() {
+        out.push_str(&format!("  {m}\n"));
+    }
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    out.push_str(&format!("потоков процессора: {cores}\n"));
+    let busy = cores - 1;
+    out.push_str(&format!("везде занято {busy} потока процессора посторонней работой, по 8 с на прогон\n"));
+    for sr in [44100.0f32, 48000.0] {
+        start_plugins(&mut p, sr as f64);
+        let project = Arc::new(p.clone());
+        for frames in [256usize, 512, 1024] {
+            out.push_str(&stress_phase(&project, busy, 8.0, sr, frames, false));
+            out.push('\n');
+            let _ = std::fs::write("stress_test.txt", &out);
+        }
+    }
+    // does reading a plugin's settings on the UI thread hold up the audio thread?
+    out.push_str("блокировки: интерфейс читает настройки плагинов каждые 5 мс во время игры\n");
+    let project = Arc::new(p.clone());
+    out.push_str(&stress_phase(&project, busy, 8.0, 48000.0, 512, true));
+    out.push('\n');
+    out
+}
+
 fn play_test() {
     let p = Arc::new(project::Project::demo());
     let shared = Shared::new(Arc::clone(&p));
@@ -368,6 +504,15 @@ pub fn desktop_main() -> eframe::Result<()> {
             report.push('\n');
             let _ = std::fs::write("plugin_test.txt", &report);
         }
+        return Ok(());
+    }
+    // `--stress <project.w3d>`: the audio engine with the project's plugins, in real time, while other threads load the CPU
+    #[cfg(windows)]
+    if let Some(pos) = std::env::args().position(|a| a == "--stress") {
+        let file = std::env::args().nth(pos + 1).unwrap_or_default();
+        let report = stress_test(std::path::Path::new(&file));
+        let _ = std::fs::write("stress_test.txt", &report);
+        println!("{report}");
         return Ok(());
     }
     if std::env::args().any(|a| a == "--play-test") {

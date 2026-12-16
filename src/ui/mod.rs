@@ -702,7 +702,9 @@ impl WinteriaApp {
         let _ = std::fs::write("session_restore.txt", text);
         let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--live=")).collect();
         if std::process::Command::new(orig).args(args).spawn().is_ok() {
-            std::process::exit(0);
+            // the work is saved: end at once. A normal exit unloads the plugins' DLLs while their threads and the
+            // audio thread still run, and that crashes inside the plugin
+            crate::plugin_host::quit_now();
         }
         let _ = std::fs::remove_file("session_restore.txt");
         self.live_origin = Some((orig.to_path_buf(), stamp));
@@ -2502,7 +2504,9 @@ impl eframe::App for WinteriaApp {
         #[cfg(windows)]
         {
             let id = egui::Id::new("last_frame_started");
-            let gap = std::time::Duration::from_millis(8);
+            // with VST plugins running the audio thread needs the processor more than the screen does: ~30 frames a second
+            let plugins = !crate::plugin_host::running().is_empty();
+            let gap = std::time::Duration::from_millis(if plugins { 33 } else { 8 });
             if let Some(wait) = ctx.data(|d| d.get_temp::<web_time::Instant>(id)).and_then(|at| gap.checked_sub(at.elapsed())) {
                 std::thread::sleep(wait);
             }
@@ -2528,6 +2532,18 @@ impl eframe::App for WinteriaApp {
         #[cfg(windows)]
         {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("plugin_device_rate"), self.audio.sample_rate));
+            // VST plugins need room: a 512 buffer (~10 ms) crackles with a heavy one, so it goes to 1024 once, when the song is stopped
+            let raised = egui::Id::new("plugin_buffer_raised");
+            if !crate::plugin_host::running().is_empty() && !self.playing() && !ctx.data(|d| d.get_temp::<bool>(raised).unwrap_or(false)) {
+                ctx.data_mut(|d| d.insert_temp(raised, true));
+                if self.buffer_sel != 0 && self.buffer_sel < 1024 {
+                    self.buffer_sel = 1024;
+                    let device = if self.dev_sel.is_empty() { self.audio.device_name.clone() } else { self.dev_sel.clone() };
+                    self.audio.open_pinned(&device, self.rate_sel, 1024);
+                    self.rate_sel = self.audio.sample_rate;
+                    self.status = "VST-плагины: буфер звука 1024 (~21 мс), чтобы не было треска. Поменять: Настройки → Звук и MIDI".into();
+                }
+            }
             if crate::plugin_host::ui_sync(&mut self.project, self.audio.sample_rate as f64) {
                 // a plugin's own settings moved on: saved with the song, but no Undo step
                 self.undo_skip = true;

@@ -1191,7 +1191,7 @@ impl WinteriaApp {
                         let rate=self.audio.sample_rate.max(1) as f32;
                         let label=|frames:u32| if frames==0 {"Авто".to_owned()} else {format!("{frames} · {:.0} мс",frames as f32/rate*1000.0)};
                         egui::ComboBox::from_id_salt("album_audio_buffer").width(half-8.0).selected_text(label(self.buffer_sel)).show_ui(ui,|ui| {
-                            for frames in [0u32,64,128,256,512,1024] {
+                            for frames in [0u32,64,128,256,512,1024,2048] {
                                 reopen|=ui.selectable_value(&mut self.buffer_sel,frames,label(frames)).clicked();
                             }
                         });
