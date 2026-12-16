@@ -64,7 +64,7 @@ pub fn greyed(colour: u32) -> u32 {
     if luma < 130.0 {
         return colour;
     }
-    let dim = |c: f32| ((c * 0.55 + luma * 0.45) * 0.72).round() as u32;
+    let dim = |c: f32| ((c * 0.18 + luma * 0.82) * 0.80).round() as u32;
     (dim(r) << 16) | (dim(g) << 8) | dim(b)
 }
 /// Window title bar of the album workspace: fill, text, edge.
@@ -327,7 +327,7 @@ fn acc(slot: usize) -> Color32 {
         [(0xE0702A, 0xFF9A5C), (0x0E9FC4, 0x4FD8F5), (0x1FA97A, 0x3DDC97)],
     ];
     if let Some(t) = aos() {
-        let base = rgb(redden(if ocean_light() { 0x003A5E } else if is_dark() { t.accent_dark } else { t.accent_light }));
+        let base = rgb(redden(if ocean_light() { 0xD2691E } else if is_dark() { t.accent_dark } else { t.accent_light }));
         return match (slot, is_dark()) {
             (0, _) => base,
             (1, true) => lerp_rgb(base, Color32::WHITE, 0.30),
