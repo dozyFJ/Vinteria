@@ -295,6 +295,8 @@ enum Icon {
     Menu,
     Settings,
     Pencil,
+    Brush,
+    Eraser,
     SelectBox,
     Hand,
     Scissors,
@@ -499,6 +501,18 @@ fn icon(p: &Painter, kind: Icon, c: Pos2, col: Color32) {
             let line: Vec<_> = pts.into_iter().map(|point| c + point).collect();
             p.add(Shape::closed_line(line, s));
             p.line_segment([c + vec2(2.0, -6.0), c + vec2(6.0, -2.0)], s);
+        }
+        Icon::Brush => {
+            // a handle and a head with bristles
+            p.line_segment([c + vec2(8.5, -8.5), c + vec2(-1.0, 1.0)], s);
+            let head: Vec<_> = [vec2(-1.0, 1.0), vec2(-3.5, 5.5), vec2(-8.5, 8.5), vec2(-6.5, 3.5), vec2(-3.0, -1.0)].into_iter().map(|point| c + point).collect();
+            p.add(Shape::closed_line(head, s));
+        }
+        Icon::Eraser => {
+            let body: Vec<_> = [vec2(-9.0, 3.0), vec2(-1.0, -7.0), vec2(8.0, 0.0), vec2(0.0, 8.0)].into_iter().map(|point| c + point).collect();
+            p.add(Shape::closed_line(body, s));
+            p.line_segment([c + vec2(-4.5, -2.0), c + vec2(3.5, 5.5)], s);
+            p.line_segment([c + vec2(-2.0, 8.5), c + vec2(9.0, 8.5)], s);
         }
         Icon::Settings => {
             p.circle_stroke(c, 6.0, s);
@@ -7630,6 +7644,12 @@ impl VinteriaApp {
                 if pinching || automation || locked || fade_drag.is_some() {
                     continue;
                 }
+                if tracks_on_left && self.arr.tool == 3 {
+                    // the eraser: what the pressed mouse passes over disappears
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                    if clip.hovered() && ui.input(|input| input.pointer.primary_down()) { delete_clip = Some(i); }
+                    continue;
+                }
                 if tracks_on_left && self.arr.tool == 1 {
                     if let Some(point) = clip.hover_pos() {
                         let snap = self.arr.snap.max(1);
@@ -7821,6 +7841,20 @@ impl VinteriaApp {
                             || lane == tracks
                             || self.project.arrangement.tracks[lane].kind == crate::arrangement::TrackKind::Midi
                     });
+                    // the brush: a drag along a track lays clips one after another on the grid
+                    let brush_id = egui::Id::new("album_brush_last");
+                    if tracks_on_left && self.arr.tool == 4 && !select_mode && !automation && lane < tracks && sample.is_none()
+                        && ui.input(|input| input.pointer.primary_down()) && ui.rect_contains_pointer(rect) {
+                        let start = tick / snap * snap;
+                        if ui.data(|d| d.get_temp::<(usize, u32)>(brush_id)) != Some((lane, start)) {
+                            ui.data_mut(|d| d.insert_temp(brush_id, (lane, start)));
+                            self.arr.sel_lane = lane;
+                            self.m_insert_playlist_clip(ui.ctx(), lane, start);
+                        }
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                    } else if !ui.input(|input| input.pointer.primary_down()) {
+                        ui.data_mut(|d| d.remove::<(usize, u32)>(brush_id));
+                    }
                     let effect = (lane < tracks).then(|| egui::DragAndDrop::payload::<crate::fx::FxKind>(ui.ctx())).flatten();
                     if ui.rect_contains_pointer(rect) && (sample.is_some() || effect.is_some()) {
                         let row = Rect::from_min_size(pos2(rect.left(), gy + index as f32 * lane_h), vec2(rect.width(), lane_h));

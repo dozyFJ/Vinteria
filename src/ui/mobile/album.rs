@@ -220,6 +220,8 @@ impl VinteriaApp {
                 if input.consume_key(egui::Modifiers::NONE, egui::Key::Num1) { self.arr.tool = 0; select = false; self.arr.auto_edit = false; }
                 if input.consume_key(egui::Modifiers::NONE, egui::Key::Num2) { self.arr.tool = 1; select = false; self.arr.auto_edit = false; }
                 if input.consume_key(egui::Modifiers::NONE, egui::Key::Num3) { self.arr.tool = 2; select = false; self.arr.auto_edit = false; }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::Num4) { self.arr.tool = 3; select = false; self.arr.auto_edit = false; }
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::Num5) { self.arr.tool = 4; select = false; self.arr.auto_edit = false; }
                 for (key, action) in [(egui::Key::C, 0), (egui::Key::X, 1), (egui::Key::V, 2)] {
                     if input.consume_key(egui::Modifiers::CTRL, key) { clipboard = Some(action); }
                 }
@@ -233,6 +235,8 @@ impl VinteriaApp {
                 (0, Icon::Pencil, "Рисовать", "Клавиша 1. Клик по пустому месту ставит клип, клип можно перетащить или растянуть за край"),
                 (1, Icon::Scissors, "Резать", "Клавиша 2. Клик по клипу режет его по сетке"),
                 (2, Icon::Hand, "Рука", "Клавиша 3. Двигать весь плейлист, клипы при этом не сдвинутся.\nВ любом режиме: зажми колёсико и веди мышь.\nShift + колесо — вбок, Ctrl + колесо — масштаб"),
+                (3, Icon::Eraser, "Ластик", "Клавиша 4. Зажми кнопку мыши и води по клипам: они стираются"),
+                (4, Icon::Brush, "Кисть", "Клавиша 5. Зажми кнопку мыши и води по дорожке: клипы ложатся один за другим по сетке"),
             ] {
                 if mode_button(ui, symbol, label, free && self.arr.tool == tool).on_hover_text(hint).clicked() {
                     self.arr.tool = tool; select = false; self.arr.auto_edit = false;
@@ -1559,7 +1563,8 @@ fn panel_title(ui:&mut Ui,title:&str) {
 
 /// Playlist mode: an icon and its name.
 fn mode_button(ui:&mut Ui,symbol:Icon,label:&str,on:bool)->Response {
-    let compact=ui.data(|d|d.get_temp::<bool>(egui::Id::new("album_compact_tools"))).unwrap_or(false);
+    // the tools are icons; their names are in the hints
+    let compact=true;
     let width=if compact {38.0} else {ui.painter().layout_no_wrap(label.to_owned(),egui::TextStyle::Button.resolve(ui.style()),ink()).size().x+50.0};
     let hit=ui.add(state_button("",on).min_size(vec2(width,ui.spacing().interact_size.y)));
     let color=ui.style().interact_selectable(&hit,on).text_color();
