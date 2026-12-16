@@ -6834,7 +6834,7 @@ impl VinteriaApp {
         let pitch = sampler.root;
         let duration = sampler.sample.as_ref().and_then(|sample| sample.data.as_ref()).map_or(TICKS_PER_STEP, |sample| {
             (sample.mono.len() as f64 / f64::from(sample.rate) * f64::from(self.project.bpm)
-                * f64::from(TICKS_PER_BAR) / 240.0).ceil().clamp(1.0, f64::from(TICKS_PER_BAR * 16)) as u32
+                * f64::from(TICKS_PER_BAR) / 240.0).ceil().clamp(f64::from(TICKS_PER_BAR / 4), f64::from(TICKS_PER_BAR * 16)) as u32
         });
         if arrangement_ui::new_midi_clip_at(&mut self.project, &mut self.arr, lane, start, duration) {
             if let Some(clip) = self.arr.sel_clip.and_then(|index| self.project.arrangement.clips.get(index)) {
@@ -7825,6 +7825,13 @@ impl VinteriaApp {
                     if ui.rect_contains_pointer(rect) && (sample.is_some() || effect.is_some()) {
                         let row = Rect::from_min_size(pos2(rect.left(), gy + index as f32 * lane_h), vec2(rect.width(), lane_h));
                         p.rect_stroke(row.shrink(1.0), rr(6.0), Stroke::new(1.5, p_accent()));
+                        // where the clip will land: a ghost on the snapped tick
+                        if sample.is_some() {
+                            let at = gx + (tick / snap * snap) as f32 / TICKS_PER_BAR as f32 * bar_w;
+                            let ghost = Rect::from_min_size(pos2(at, row.top() + 3.0), vec2((bar_w / 4.0).max(10.0), lane_h - 6.0)).intersect(rect);
+                            p.rect_filled(ghost, rr(4.0), p_accent().gamma_multiply(0.35));
+                            p.rect_stroke(ghost, rr(4.0), Stroke::new(1.4, p_accent()));
+                        }
                         if ui.input(|input| input.pointer.primary_released()) {
                             if sample.is_some() {
                                 dropped_item = egui::DragAndDrop::take_payload::<browser::DragItem>(ui.ctx())
