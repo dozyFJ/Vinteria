@@ -16,6 +16,7 @@ mod vst2;
 mod vst3;
 #[cfg(windows)]
 pub mod win;
+mod pool;
 pub mod rack_ui;
 
 /// the biggest block the engine asks a plugin for
@@ -125,6 +126,10 @@ pub(crate) trait Host: Send + Sync {
     }
     /// UI thread, every frame: plugins that asked for a main-thread callback get it here
     fn main_thread(&self) {}
+    /// UI thread: play at another sample rate without starting the plugin again (false: it has to be restarted)
+    fn set_sample_rate(&self, _sr: f64) -> bool {
+        false
+    }
     fn is_instrument(&self) -> bool;
     fn name(&self) -> String;
 }
@@ -135,7 +140,8 @@ pub struct Instance {
     pub name: String,
     pub format: Format,
     pub instrument: bool,
-    pub sr: f64,
+    /// sample rate it plays at (f64 bits): changes in place when the sound card changes
+    sr_bits: std::sync::atomic::AtomicU64,
     pub path: String,
     host: Box<dyn Host>,
     /// one thread at a time plays the plugin (the live player; an export waits)
@@ -147,6 +153,21 @@ pub struct Instance {
 }
 
 impl Instance {
+    pub fn sr(&self) -> f64 {
+        f64::from_bits(self.sr_bits.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// UI thread: the sound card plays at another rate; true when the plugin could follow without a restart
+    fn retune(&self, sr: f64) -> bool {
+        let Ok(_g) = self.busy.lock() else { return false };
+        if self.host.set_sample_rate(sr) {
+            self.sr_bits.store(sr.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn process(&self, inputs: [&[f32]; 2], outputs: [&mut [f32]; 2], events: &[MidiEv], t: &Transport) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let Ok(_g) = self.busy.try_lock() else { return false };
@@ -160,6 +181,16 @@ impl Instance {
             if loud > f32::from_bits(self.peak.load(Relaxed)) { self.peak.store(loud.to_bits(), Relaxed); }
         }
         ok
+    }
+
+    /// the plugin's main-thread housekeeping (for the stress test, which has no UI)
+    pub fn main_thread_tick(&self) {
+        self.host.main_thread();
+    }
+
+    /// read the plugin's settings now (what the program does while an editor is open), their size in bytes
+    pub fn state_len(&self) -> usize {
+        self.host.save_state().len()
     }
 
     /// blocks played, notes received, loudest output so far
@@ -188,6 +219,11 @@ thread_local! {
     static AUDIO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// the plugin helpers of the audio thread count as the audio thread
+pub(crate) fn mark_audio_thread() {
+    AUDIO_THREAD.with(|a| a.set(true));
+}
+
 pub fn is_audio_thread() -> bool {
     AUDIO_THREAD.with(|a| a.get())
 }
@@ -203,6 +239,52 @@ pub struct LanePlug {
     /// notes that sound: pitch and the tick they end at
     held: Vec<(u8, u64)>,
     out: [Vec<f32>; 2],
+    /// samples in a row the plugin was silent with no notes: after a while it is not played (Smart disable)
+    quiet: usize,
+    /// this block was played (not skipped)
+    played: bool,
+}
+
+/// an instrument silent this long with no notes held is skipped until the next note
+const QUIET_SECONDS: f64 = 2.0;
+/// below this (-90 dB) a plugin counts as silent
+const QUIET_LEVEL: f32 = 3.2e-5;
+
+/// what the helpers need to play one block of the plugin tracks
+struct BlockJobs {
+    lanes: *mut LanePlug,
+    jobs: *const usize,
+    zero: *const f32,
+    n: usize,
+    t: Transport,
+}
+
+/// play the plugin of track `jobs[k]` into its own output (each job touches only its own track)
+unsafe fn play_lane(ctx: *const (), k: usize) {
+    let c = &*(ctx as *const BlockJobs);
+    let l = &mut *c.lanes.add(*c.jobs.add(k));
+    let n = c.n;
+    let zero = std::slice::from_raw_parts(c.zero, n);
+    let Some(inst) = l.inst.as_ref() else { return };
+    let [ol, or] = &mut l.out;
+    let ok = inst.process([zero, zero], [&mut ol[..n], &mut or[..n]], &l.events, &c.t);
+    if !ok {
+        ol[..n].fill(0.0);
+        or[..n].fill(0.0);
+    }
+    let mut loud = 0.0f32;
+    for x in ol[..n].iter_mut().chain(or[..n].iter_mut()) {
+        if !x.is_finite() {
+            *x = 0.0;
+        }
+        loud = loud.max(x.abs());
+    }
+    if loud > QUIET_LEVEL || !l.events.is_empty() || !l.held.is_empty() {
+        l.quiet = 0;
+    } else {
+        l.quiet = l.quiet.saturating_add(n);
+    }
+    l.played = true;
 }
 
 pub struct EnginePlugs {
@@ -214,6 +296,11 @@ pub struct EnginePlugs {
     pub transport: Transport,
     /// this engine renders an export: it plays the plugins while the live player leaves them alone
     pub offline: bool,
+    /// the tracks to play in this block
+    jobs: Vec<usize>,
+    /// helper threads for the other cores (started the first time two plugin tracks play together)
+    pool: Option<pool::Pool>,
+    pool_tried: bool,
 }
 
 static OFFLINE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -239,13 +326,16 @@ impl EnginePlugs {
     pub fn new(lanes: usize) -> Self {
         EnginePlugs {
             lanes: (0..lanes)
-                .map(|_| LanePlug { inst: None, events: Vec::with_capacity(MAX_EVENTS), held: Vec::with_capacity(256), out: [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]] })
+                .map(|_| LanePlug { inst: None, events: Vec::with_capacity(MAX_EVENTS), held: Vec::with_capacity(256), out: [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]], quiet: 0, played: false })
                 .collect(),
             frame: 0,
             zero: vec![0.0; MAX_BLOCK],
             buf: [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]],
             transport: Transport::default(),
             offline: false,
+            jobs: Vec::with_capacity(lanes),
+            pool: None,
+            pool_tried: false,
         }
     }
 
@@ -343,7 +433,8 @@ impl EnginePlugs {
             if want != now {
                 // the running list keeps its own reference, so no plugin is destroyed on this thread
                 // a plugin started at another sample rate would play out of tune: it waits for the UI to restart it
-                l.inst = want.and_then(|id| find(&list, id).filter(|i| (i.sr - t.sr).abs() < 1.0).cloned());
+                l.inst = want.and_then(|id| find(&list, id).filter(|i| (i.sr() - t.sr).abs() < 1.0).cloned());
+                l.quiet = 0;
                 if l.inst.is_none() {
                     l.held.clear();
                     l.events.clear();
@@ -364,20 +455,42 @@ impl EnginePlugs {
             for e in l.events.iter_mut() {
                 e.frame = e.frame.min(n.saturating_sub(1) as u32);
             }
-            let [ol, or] = &mut l.out;
-            let ok = inst.process([&self.zero[..n], &self.zero[..n]], [&mut ol[..n], &mut or[..n]], &l.events, &t);
-            if !ok {
-                ol[..n].fill(0.0);
-                or[..n].fill(0.0);
-            } else {
-                for x in ol[..n].iter_mut().chain(or[..n].iter_mut()) {
-                    if !x.is_finite() {
-                        *x = 0.0;
-                    }
+            l.played = false;
+            // Smart disable: an instrument that has been silent with no notes is not played until a note comes
+            let quiet = inst.instrument && l.events.is_empty() && l.held.is_empty() && l.quiet as f64 > QUIET_SECONDS * t.sr;
+            if quiet {
+                l.out[0][..n].fill(0.0);
+                l.out[1][..n].fill(0.0);
+                continue;
+            }
+            self.jobs.push(lane);
+        }
+        // the plugin tracks play side by side on the other cores
+        if self.jobs.len() >= 2 && !self.pool_tried {
+            self.pool_tried = true;
+            let cores = std::thread::available_parallelism().map(|c| c.get()).unwrap_or(1);
+            if cores >= 2 {
+                self.pool = Some(pool::Pool::new((cores - 1).min(7)));
+            }
+        }
+        let ctx = BlockJobs { lanes: self.lanes.as_mut_ptr(), jobs: self.jobs.as_ptr(), zero: self.zero.as_ptr(), n, t };
+        match &self.pool {
+            Some(pool) if self.jobs.len() >= 2 && pool.helpers() > 0 => pool.run(self.jobs.len(), &ctx as *const BlockJobs as *const (), play_lane),
+            _ => {
+                for k in 0..self.jobs.len() {
+                    unsafe { play_lane(&ctx as *const BlockJobs as *const (), k) };
                 }
             }
+        }
+        self.jobs.clear();
+        for l in self.lanes.iter_mut() {
             l.events.clear();
         }
+    }
+
+    /// tracks whose plugin is resting (Smart disable) in the last block
+    pub fn resting(&self) -> usize {
+        self.lanes.iter().filter(|l| l.inst.is_some() && !l.played).count()
     }
 
     /// the plugin sound of a track at frame `i` of the block
@@ -396,7 +509,7 @@ impl EnginePlugs {
         let list = registry().load();
         let n = (out.len() / 2).min(MAX_BLOCK);
         for p in proj.master_plugins.iter().filter(|p| p.on) {
-            let Some(inst) = find(&list, p.id).filter(|i| (i.sr - self.transport.sr).abs() < 1.0) else { continue };
+            let Some(inst) = find(&list, p.id).filter(|i| (i.sr() - self.transport.sr).abs() < 1.0) else { continue };
             let [il, ir, ol, or] = &mut self.buf;
             for i in 0..n {
                 il[i] = out[i * 2];
@@ -431,7 +544,7 @@ fn instantiate(r: &PluginRef, sr: f64) -> Result<Instance, String> {
             host.load_state(&bytes);
         }
     }
-    Ok(Instance { id: r.id, name: host.name(), format: r.format, instrument: host.is_instrument(), sr, path: r.path.clone(), host, busy: Mutex::new(()), blocks: Default::default(), notes: Default::default(), peak: Default::default() })
+    Ok(Instance { id: r.id, name: host.name(), format: r.format, instrument: host.is_instrument(), sr_bits: sr.to_bits().into(), path: r.path.clone(), host, busy: Mutex::new(()), blocks: Default::default(), notes: Default::default(), peak: Default::default() })
 }
 
 /// `--plugin-test <file>`: load a plugin, play one note, report what came out and whether its window opens. No UI.
@@ -497,6 +610,8 @@ struct UiState {
     /// open editors: plugin id and window
     editors: Vec<(u64, isize)>,
     last_pull: web_time::Instant,
+    /// pulls since the last full read of an open editor's settings
+    pulls: u32,
     messages: Vec<String>,
     checked_crash: bool,
     blocked: Vec<String>,
@@ -508,6 +623,7 @@ thread_local! {
         graveyard: vec![],
         editors: vec![],
         last_pull: web_time::Instant::now(),
+        pulls: 0,
         messages: vec![],
         checked_crash: false,
         blocked: vec![],
@@ -582,8 +698,15 @@ pub fn ui_sync(project: &mut crate::project::Project, sr: f64) -> bool {
     let mut changed = false;
     for (id, path) in &refs {
         if let Some(i) = find(&list, *id) {
-            if i.path == *path && (i.sr - sr).abs() < 1.0 {
+            if i.path == *path && (i.sr() - sr).abs() < 1.0 {
                 next.push(Arc::clone(i));
+                continue;
+            }
+            // only the sample rate moved: the same plugin plays on at the new rate (taking it down and up again
+            // makes some plugins crash)
+            if i.path == *path && i.retune(sr) {
+                next.push(Arc::clone(i));
+                changed = true;
                 continue;
             }
             // other file or other sample rate: start again with the settings it has now
@@ -666,13 +789,17 @@ pub fn ui_sync(project: &mut crate::project::Project, sr: f64) -> bool {
         let due = u.last_pull.elapsed() > std::time::Duration::from_millis(1500);
         if due {
             u.last_pull = web_time::Instant::now();
+            u.pulls = (u.pulls + 1) % 6;
         }
-        due
+        (due, due && u.pulls == 0)
     });
+    // a big plugin (Serum) takes a while to hand over its settings: an open editor is read every ~9 s,
+    // sooner when the plugin says something changed
+    let (pull, full) = pull;
     if pull {
         for i in list.iter() {
             let dirty = i.host.take_dirty();
-            if dirty || editors.iter().any(|e| e.0 == i.id) {
+            if dirty || (full && editors.iter().any(|e| e.0 == i.id)) {
                 let state = b64_encode(&i.host.save_state());
                 if let Some(m) = ref_mut(project, i.id) {
                     if m.state != state {
@@ -908,4 +1035,21 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// End the program right now, without unloading DLLs (Windows) or running exit handlers: plugins leave threads
+/// behind that crash when their DLL goes away under them. Only after everything worth keeping is saved.
+pub fn quit_now() -> ! {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn TerminateProcess(p: isize, code: u32) -> i32;
+        }
+        unsafe {
+            TerminateProcess(GetCurrentProcess(), 0);
+        }
+    }
+    std::process::exit(0)
 }

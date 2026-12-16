@@ -356,6 +356,17 @@ impl Host for Vst2 {
         self.dispatch(19, 0, 0, std::ptr::null_mut(), 0.0);
     }
 
+    fn set_sample_rate(&self, sr: f64) -> bool {
+        let Ok(_p) = self.proc.lock() else { return false };
+        unsafe { (*self.shared).sr = sr };
+        self.dispatch(72, 0, 0, std::ptr::null_mut(), 0.0); // stop process
+        self.dispatch(12, 0, 0, std::ptr::null_mut(), 0.0); // mains off
+        self.dispatch(10, 0, 0, std::ptr::null_mut(), sr as f32);
+        self.dispatch(12, 0, 1, std::ptr::null_mut(), 0.0); // mains on
+        self.dispatch(71, 0, 0, std::ptr::null_mut(), 0.0); // start process
+        true
+    }
+
     fn take_resize(&self) -> Option<(i32, i32)> {
         let v = unsafe { (*self.shared).resize.swap(0, Ordering::Relaxed) };
         (v != 0).then(|| ((v >> 32) as i32, v as u32 as i32))

@@ -1184,6 +1184,8 @@ impl Engine {
             frame[1] = r;
         }
         self.plugs.master(&proj, out);
+        // notes that arrive between blocks (keys, MIDI) start at the top of the next one
+        self.plugs.frame = 0;
     }
 }
 

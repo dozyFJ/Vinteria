@@ -1228,6 +1228,23 @@ impl Host for Vst3 {
         !self.controller.is_null()
     }
 
+    fn set_sample_rate(&self, sr: f64) -> bool {
+        let Ok(mut p) = self.proc.lock() else { return false };
+        unsafe {
+            let pv = vt::<ProcessorV>(self.processor);
+            let cv = vt::<ComponentV>(self.component);
+            if p.processing {
+                (pv.set_processing)(self.processor, 0);
+                p.processing = false;
+            }
+            (cv.set_active)(self.component, 0);
+            let mut setup = ProcessSetup { process_mode: 0, symbolic_sample_size: 0, max_samples_per_block: MAX_BLOCK as i32, sample_rate: sr };
+            let ok = (pv.setup_processing)(self.processor, &mut setup) == OK;
+            (cv.set_active)(self.component, 1);
+            ok
+        }
+    }
+
     fn open_editor(&self, parent: isize) -> Option<(i32, i32)> {
         if self.controller.is_null() {
             return None;
