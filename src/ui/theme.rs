@@ -25,25 +25,37 @@ static LANDSCAPE_OCEAN: AtomicBool = AtomicBool::new(false);
 /// the light look of the PC album workspace
 static OCEAN_LIGHT: AtomicBool = AtomicBool::new(false);
 
-/// The red palette of the album workspace: the ocean palette turned around the colour wheel.
-static ALBUM_RED: AtomicBool = AtomicBool::new(false);
-pub fn album_red() -> bool { landscape_ocean() && ALBUM_RED.load(Ordering::Relaxed) }
-pub fn set_album_red(on: bool) {
-    ALBUM_RED.store(on, Ordering::Relaxed);
+/// Palettes of the album workspace, chosen apart for the dark and the light look.
+pub const ALBUM_PALETTES: [&str; 5] = ["Океан", "Красная", "Оранжевая", "Мята", "Фиолет"];
+/// The dark look's palette (0 = ocean) and the light look's (2 = orange by default).
+static PAL_DARK: AtomicU8 = AtomicU8::new(0);
+static PAL_LIGHT: AtomicU8 = AtomicU8::new(2);
+/// The palette the album workspace shows now.
+pub fn album_palette() -> u8 {
+    if ocean_light() { PAL_LIGHT.load(Ordering::Relaxed) } else { PAL_DARK.load(Ordering::Relaxed) }
+}
+/// Choose the palette of the look shown now.
+pub fn set_album_palette(n: u8) {
+    let n = n.min(ALBUM_PALETTES.len() as u8 - 1);
+    if ocean_light() { PAL_LIGHT.store(n, Ordering::Relaxed) } else { PAL_DARK.store(n, Ordering::Relaxed) }
     save_prefs();
 }
-/// Turn the hue of an ocean colour from blue to red; greys stay grey.
+/// Turn the hue of a dark ocean colour to the dark palette's; greys stay grey.
 fn redden(colour: u32) -> u32 {
-    if !album_red() { return colour; }
+    // hue turn from the ocean blue, and how much colour dark surfaces keep (a red or orange surface looks much
+    // stronger than a blue one)
+    const TURN: [(f32, f32); 5] = [(0.0, 1.0), (152.0, 0.42), (174.0, 0.40), (309.0, 0.75), (44.0, 0.70)];
+    let pal = if landscape_ocean() { PAL_DARK.load(Ordering::Relaxed) as usize } else { 0 };
+    if pal == 0 || pal >= TURN.len() { return colour; }
+    let (turn, keep) = TURN[pal];
     let part = |shift: u32| ((colour >> shift) & 0xFF) as f32 / 255.0;
     let (r, g, b) = (part(16), part(8), part(0));
     let (max, min) = (r.max(g).max(b), r.min(g).min(b));
     let d = max - min;
     if d < 1e-4 { return colour; }
     let mut h = if max == r { ((g - b) / d).rem_euclid(6.0) } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 } * 60.0;
-    h = (h + 152.0).rem_euclid(360.0);
-    // dark surfaces keep only part of their colour: a red surface looks much stronger than a blue one
-    let (v, sat) = (max, d / max * if max < 0.75 { 0.42 } else { 1.0 });
+    h = (h + turn).rem_euclid(360.0);
+    let (v, sat) = (max, d / max * if max < 0.75 { keep } else { 1.0 });
     let f = |n: f32| { let k = (n + h / 60.0).rem_euclid(6.0); (v - v * sat * k.min(4.0 - k).clamp(0.0, 1.0)) };
     let to = |x: f32| (x * 255.0).round() as u32;
     (to(f(5.0)) << 16) | (to(f(3.0)) << 8) | to(f(1.0))
@@ -155,7 +167,7 @@ pub fn theme_name() -> &'static str {
 }
 
 pub fn save_prefs() {
-    let _ = std::fs::write("theme.txt", format!("v3,{},{},{},{},{},{},{}", DARK_MODE.load(Ordering::Relaxed) as u8, accent(), auto() as u8, ui_scale(), theme_index(), OCEAN_LIGHT.load(Ordering::Relaxed) as u8, ALBUM_RED.load(Ordering::Relaxed) as u8));
+    let _ = std::fs::write("theme.txt", format!("v3,{},{},{},{},{},{},{},{}", DARK_MODE.load(Ordering::Relaxed) as u8, accent(), auto() as u8, ui_scale(), theme_index(), OCEAN_LIGHT.load(Ordering::Relaxed) as u8, PAL_DARK.load(Ordering::Relaxed), PAL_LIGHT.load(Ordering::Relaxed)));
 }
 
 pub fn load_prefs() {
@@ -172,7 +184,9 @@ pub fn load_prefs() {
                 THEME.store(v[4], Ordering::Relaxed);
             }
             if ver == Some("v3") && v.len() >= 6 { OCEAN_LIGHT.store(v[5] == 1, Ordering::Relaxed); }
-            if ver == Some("v3") && v.len() >= 7 { ALBUM_RED.store(v[6] == 1, Ordering::Relaxed); }
+            // the dark palette (the old file's 1 = red stays red), then the light one
+            if ver == Some("v3") && v.len() >= 7 { PAL_DARK.store(v[6].min(ALBUM_PALETTES.len() as u8 - 1), Ordering::Relaxed); }
+            if ver == Some("v3") && v.len() >= 8 { PAL_LIGHT.store(v[7].min(ALBUM_PALETTES.len() as u8 - 1), Ordering::Relaxed); }
             if v.len() >= 3 {
                 DARK_MODE.store(v[0] == 1, Ordering::Relaxed);
                 ACCENT.store(v[1].min(ACCENTS.len() as u8 - 1), Ordering::Relaxed);
@@ -333,10 +347,23 @@ fn acc(slot: usize) -> Color32 {
     ];
     // the album workspace: ocean accents in the dark look, orange ones in the light look
     if landscape_ocean() {
-        const DARK: [u32; 3] = [0x4FD8F5, 0x3DDC97, 0xFFB020];
-        const LIGHT: [u32; 3] = [0xD9661F, 0xE8894A, 0xA8480F];
-        let slot = slot.min(2);
-        return rgb(if ocean_light() { LIGHT[slot] } else { redden(DARK[slot]) });
+        // [primary, secondary, highlight] per palette; the light ones are deep enough to read on grey
+        const DARK: [[u32; 3]; 5] = [
+            [0x4FD8F5, 0x3DDC97, 0xFFB020],
+            [0xFF5C5C, 0xFF8A7A, 0xFFB020],
+            [0xFF9A4D, 0xFFC27A, 0x4FD8F5],
+            [0x3DDC97, 0x4FD8F5, 0xFFB020],
+            [0x9A8CFF, 0xC3B8FF, 0xFFB020],
+        ];
+        const LIGHT: [[u32; 3]; 5] = [
+            [0x0E8FB8, 0x1FA97A, 0xD9661F],
+            [0xC8373A, 0xE0605A, 0xA8480F],
+            [0xD9661F, 0xE8894A, 0xA8480F],
+            [0x12946A, 0x0E8FB8, 0xD9661F],
+            [0x6D4AE0, 0x8C74F0, 0xD9661F],
+        ];
+        let (slot, pal) = (slot.min(2), (album_palette() as usize).min(4));
+        return rgb(if ocean_light() { LIGHT[pal][slot] } else { DARK[pal][slot] });
     }
     if let Some(t) = aos() {
         let base = rgb(if is_dark() { t.accent_dark } else { t.accent_light });

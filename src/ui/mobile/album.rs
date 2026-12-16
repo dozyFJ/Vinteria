@@ -1102,11 +1102,11 @@ impl WinteriaApp {
                         }
                     }
                 });
-                panel_title(ui,"Палитра");
-                ui.horizontal(|ui| {
-                    for (red,label) in [(false,"Океан"),(true,"Красная")] {
-                        if ui.add_sized(cell(2.0),state_button(label,theme::album_red()==red)).clicked() {
-                            theme::set_album_red(red);
+                panel_title(ui,if theme::ocean_light() {"Палитра светлой темы"} else {"Палитра тёмной темы"});
+                ui.horizontal_wrapped(|ui| {
+                    for (i,label) in theme::ALBUM_PALETTES.iter().enumerate() {
+                        if ui.add_sized(cell(3.0),state_button(*label,theme::album_palette()==i as u8)).clicked() {
+                            theme::set_album_palette(i as u8);
                             theme::apply_visuals(ui.ctx());
                         }
                     }
