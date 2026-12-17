@@ -70,10 +70,15 @@ pub fn default_channels() -> Vec<Channel> {
 pub fn effective_gains(ch: &[Channel]) -> [f32; NUM_STRIPS] {
     let solo_src = ch.iter().take(NUM_CH).any(|c| c.solo);
     let solo_ins = ch.iter().skip(NUM_CH).take(NUM_INSERTS).any(|c| c.solo);
+    // a soloed channel keeps the bus it plays into, a soloed bus keeps the channels that play into it
+    let soloed = |i: usize| ch.get(NUM_CH + i).is_some_and(|c| c.solo);
+    let kept = |i: usize| soloed(i)
+        || insert_target(ch, i).is_some_and(soloed)
+        || (0..NUM_INSERTS).any(|k| soloed(k) && insert_target(ch, k) == Some(i));
     let mut g = [0.0; NUM_STRIPS];
     for (i, c) in ch.iter().enumerate().take(NUM_STRIPS) {
-        let any_solo = if i < NUM_CH { solo_src } else { solo_ins };
-        g[i] = if c.mute || (any_solo && !c.solo) { 0.0 } else { c.volume };
+        let (any_solo, keep) = if i < NUM_CH { (solo_src, c.solo) } else { (solo_ins, kept(i - NUM_CH)) };
+        g[i] = if c.mute || (any_solo && !keep) { 0.0 } else { c.volume };
     }
     g
 }

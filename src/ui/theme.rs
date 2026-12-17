@@ -30,13 +30,35 @@ pub const ALBUM_PALETTES: [&str; 5] = ["Океан", "Красная", "Оран
 /// The dark look's palette (0 = ocean) and the light look's (2 = orange by default).
 static PAL_DARK: AtomicU8 = AtomicU8::new(0);
 static PAL_LIGHT: AtomicU8 = AtomicU8::new(2);
-/// The five own palettes, then one per AOS theme (its accent colours).
-pub fn palette_count() -> u8 { (ALBUM_PALETTES.len() + AOS_THEMES.len()) as u8 }
+/// The neutral grey pack: surfaces of pure grey, no tint of the accent. (name, accent dark, accent light, how light
+/// the dark surfaces are: 1 = as the ocean's, less is darker). Kept after the AOS palettes so saved choices stay.
+pub const NEUTRAL: [(&str, u32, u32, f32); 10] = [
+    ("Графит", 0xD6DADF, 0x3A3F45, 1.0),
+    ("Графит · Синий", 0x5AA9FF, 0x1F6FD1, 1.0),
+    ("Графит · Оранж", 0xFF9A4D, 0xD9661F, 1.0),
+    ("Графит · Мята", 0x3DDC97, 0x12946A, 1.0),
+    ("Графит · Красный", 0xFF5C5C, 0xC8373A, 1.0),
+    ("Графит · Жёлтый", 0xFFC83D, 0xA87A0A, 1.0),
+    ("Уголь", 0xE8E8E8, 0x2E2E2E, 0.70),
+    ("Уголь · Фиолет", 0xA597FF, 0x6D4AE0, 0.70),
+    ("Уголь · Лайм", 0xB8F25A, 0x5E8E12, 0.70),
+    ("Сталь", 0x4FD8F5, 0x0E8FB8, 1.22),
+];
+/// The first palette of the neutral grey pack.
+pub fn neutral_first() -> u8 { (ALBUM_PALETTES.len() + AOS_THEMES.len()) as u8 }
+fn neutral(pal: usize) -> Option<(&'static str, u32, u32, f32)> {
+    pal.checked_sub(ALBUM_PALETTES.len() + AOS_THEMES.len()).and_then(|k| NEUTRAL.get(k)).copied()
+}
+/// The five own palettes, one per AOS theme (its accent colours), then the neutral grey pack.
+pub fn palette_count() -> u8 { (ALBUM_PALETTES.len() + AOS_THEMES.len() + NEUTRAL.len()) as u8 }
 /// The name of palette `n`.
 pub fn palette_name(n: u8) -> &'static str {
     let n = n as usize;
+    if let Some((name, ..)) = neutral(n) { return name; }
     ALBUM_PALETTES.get(n).copied().unwrap_or_else(|| AOS_THEMES.get(n - ALBUM_PALETTES.len()).map_or("", |t| t.name))
 }
+/// How light the surfaces of a neutral palette are (for its swatch), None for the coloured palettes.
+pub fn neutral_tone(n: u8) -> Option<f32> { neutral(n as usize).map(|(.., tone)| tone) }
 /// The colour that shows palette `n` in the settings (its primary accent in the look shown now).
 pub fn palette_swatch(n: u8) -> Color32 {
     rgb(palette_accents(n as usize, ocean_light())[0])
@@ -73,8 +95,12 @@ fn palette_accents(pal: usize, light: bool) -> [u32; 3] {
         [0x6D4AE0, 0x8C74F0, 0xD9661F],
     ];
     if pal < DARK.len() { return if light { LIGHT[pal] } else { DARK[pal] }; }
-    let Some(t) = AOS_THEMES.get(pal - DARK.len()) else { return if light { LIGHT[2] } else { DARK[0] } };
-    let mut base = if light { t.accent_light } else { t.accent_dark };
+    let mut base = if let Some((_, dark, bright, _)) = neutral(pal) {
+        if light { bright } else { dark }
+    } else {
+        let Some(t) = AOS_THEMES.get(pal - DARK.len()) else { return if light { LIGHT[2] } else { DARK[0] } };
+        if light { t.accent_light } else { t.accent_dark }
+    };
     // readable on the grounds of the look: a light accent on the grey light look is pulled darker, a dark one on
     // the dark look lighter (grey or yellow themes would vanish otherwise)
     if light {
@@ -111,6 +137,19 @@ fn redden(colour: u32) -> u32 {
     const TURN: [(f32, f32); 5] = [(0.0, 1.0), (152.0, 0.42), (174.0, 0.40), (309.0, 0.75), (44.0, 0.70)];
     let pal = if landscape_ocean() { PAL_DARK.load(Ordering::Relaxed) as usize } else { 0 };
     if pal == 0 { return colour; }
+    // the neutral pack: every surface pure grey of the same brightness, darker or lighter by the palette's tone
+    if let Some((.., tone)) = neutral(pal) {
+        let part = |shift: u32| ((colour >> shift) & 0xFF) as f32 / 255.0;
+        let (r, g, b) = (part(16), part(8), part(0));
+        let max = r.max(g).max(b);
+        let d = max - r.min(g).min(b);
+        // strong colours (meters, marks) stay as they are, the dark surfaces lose their blue
+        if max >= 0.75 && d / max.max(1e-4) > 0.3 { return colour; }
+        let grey = 0.299 * r + 0.587 * g + 0.114 * b;
+        let v = (if max < 0.75 { (grey * 0.55 + max * 0.45) * tone } else { grey }).clamp(0.0, 1.0);
+        let c = (v * 255.0).round() as u32;
+        return (c << 16) | (c << 8) | c;
+    }
     let (turn, keep) = match TURN.get(pal) {
         Some(&t) => t,
         None => {

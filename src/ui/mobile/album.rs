@@ -4,6 +4,7 @@ mod home;
 mod listening;
 mod history;
 mod drum_view;
+pub(in crate::ui) use drum_view::{drum_has_keys, pad_key, PAD_KEYS, PAD_QUEUE};
 mod drum_roll;
 pub(super) mod lanes;
 mod mixer_dock;
@@ -13,6 +14,7 @@ mod patterns;
 mod piano_widgets;
 mod recording;
 mod plugin_picker;
+pub(in crate::ui) mod save_sheet;
 pub(in crate::ui) mod notes;
 
 pub(super) const DRUM_OPEN: &str = "album_drum_open";
@@ -149,6 +151,8 @@ impl WinteriaApp {
         self.album_message_line(ctx);
         self.m_browser_sidebar(ctx);
         if !self.album_editor_sidebar(ctx) {self.album_patterns_panel(ctx);}
+        // the mixer docks on the right, as the Drum Rack does on the left
+        self.album_node_sheet(ctx);
         // after the side panels: the bar belongs to the Playlist and ends where its ruler does
         if toolbar_requested(ctx,"Select clips") {
             let id=egui::Id::new("m_playlist_select");
@@ -171,7 +175,6 @@ impl WinteriaApp {
             self.m_sec = section;
         });
         self.album_one_left_panel(ctx);
-        self.album_node_sheet(ctx);
         if self.m_sec == SEC_PIANO {
             let anim=egui::Id::new("album_main_piano_animation");
             if self.m_piano_drawer(ctx, self.project.current_pattern, anim, egui::Id::new("album_main_piano_full")) {
@@ -1113,7 +1116,7 @@ impl WinteriaApp {
                 ui.label(egui::RichText::new("Из других тем").small().color(theme::DIM()));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing=vec2(6.0,6.0);
-                    for n in theme::ALBUM_PALETTES.len() as u8..theme::palette_count() {
+                    for n in theme::ALBUM_PALETTES.len() as u8..theme::neutral_first() {
                         let (rect,resp)=ui.allocate_exact_size(vec2(24.0,24.0),egui::Sense::click());
                         let chosen=theme::album_palette()==n;
                         let p=ui.painter();
@@ -1121,6 +1124,27 @@ impl WinteriaApp {
                         if chosen {
                             p.circle_stroke(rect.center(),11.5,egui::Stroke::new(2.0,theme::TEXT()));
                         }
+                        let resp=resp.on_hover_text(theme::palette_name(n));
+                        if resp.clicked() {
+                            theme::set_album_palette(n);
+                            theme::apply_visuals(ui.ctx());
+                        }
+                    }
+                });
+                // the neutral grey pack: plain grey surfaces, only the accent has colour
+                ui.label(egui::RichText::new("Нейтральные серые").small().color(theme::DIM()));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing=vec2(6.0,6.0);
+                    for n in theme::neutral_first()..theme::palette_count() {
+                        let (rect,resp)=ui.allocate_exact_size(vec2(30.0,30.0),egui::Sense::click());
+                        let chosen=theme::album_palette()==n;
+                        let p=ui.painter();
+                        // a grey tile of the palette's surface with its accent as a dot
+                        let tone=theme::neutral_tone(n).unwrap_or(1.0);
+                        let g=((0x1C as f32)*tone).round().min(255.0) as u8;
+                        p.rect_filled(rect.shrink(2.0),6.0,egui::Color32::from_gray(g));
+                        p.rect_stroke(rect.shrink(2.0),6.0,egui::Stroke::new(if chosen {2.0} else {1.0},if chosen {theme::TEXT()} else if resp.hovered() {theme::MID()} else {egui::Color32::from_gray(70)}));
+                        p.circle_filled(rect.center(),if resp.hovered() {6.5} else {5.5},theme::palette_swatch(n));
                         let resp=resp.on_hover_text(theme::palette_name(n));
                         if resp.clicked() {
                             theme::set_album_palette(n);

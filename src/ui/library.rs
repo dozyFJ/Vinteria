@@ -219,9 +219,9 @@ impl Library {
             Ok(data) => {
                 let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 project.drum_samples[lane] = Some(SampleRef { name: name.clone(), path: path.to_string_lossy().to_string(), data: Some(data) });
-                project.drum_fx.resize(NUM_DRUMS, crate::project::SampleFx::default());
+                project.drum_fx.resize(crate::sequencer::MAX_PADS, crate::project::SampleFx::default());
                 project.drum_fx[lane] = crate::project::SampleFx::default();
-                self.message = format!("{name} -> {}", DRUM_NAMES[lane]);
+                self.message = format!("{name} -> {}", project.pad_name(lane));
                 true
             }
             Err(e) => {

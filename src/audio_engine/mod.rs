@@ -100,7 +100,7 @@ impl Bank {
             lanes: (0..MAX_LANES).map(|_| crate::instruments::sampler::Sampler::new()).collect(),
             wt: WtSynth::new(),
             analog: AnalogSynth::new(),
-            drums: (0..NUM_DRUMS).map(|_| DrumLane::new()).collect(),
+            drums: (0..crate::sequencer::MAX_PADS).map(|_| DrumLane::new()).collect(),
         }
     }
     fn release_all(&mut self) {
@@ -144,7 +144,7 @@ impl Bank {
                 }
             }
             Track::Drums => {
-                let lane = (pitch.saturating_sub(crate::piano_roll::DRUM_BASE) as usize).min(NUM_DRUMS - 1);
+                let lane = (pitch.saturating_sub(crate::piano_roll::DRUM_BASE) as usize).min(crate::sequencer::MAX_PADS - 1);
                 self.drums[lane].trigger(vel);
             }
         }
@@ -276,6 +276,8 @@ pub struct Engine {
     rng: Rng,
     /// Smart Step pan of the last hit per drum lane, added to the channel pan
     step_pan: [f32; NUM_CH],
+    /// the pan a step gave to each added pad (the first five use `step_pan`)
+    pad_pan: [f32; crate::sequencer::MAX_PADS],
     gain_s: [f32; NUM_STRIPS],
     master_s: f32,
     live_lane: usize,
@@ -337,6 +339,7 @@ impl Engine {
             preview_gain: 1.0,
             rng: Rng::new(0x1234_5678),
             step_pan: [0.0; NUM_CH],
+            pad_pan: [0.0; crate::sequencer::MAX_PADS],
             gain_s: [0.0; NUM_STRIPS],
             master_s: 0.0,
             live_lane: 0,
@@ -430,12 +433,12 @@ impl Engine {
                 }
             }
             Cmd::DrumHit { lane, vel } => {
-                if lane < NUM_DRUMS {
+                if lane < crate::sequencer::MAX_PADS {
                     self.banks[0].drums[lane].trigger(vel as f32 / 127.0);
                 }
             }
             Cmd::DrumPreview { lane, vel, pitch } => {
-                if lane < NUM_DRUMS {
+                if lane < crate::sequencer::MAX_PADS {
                     self.banks[0].drums[lane].trigger_ex(vel as f32 / 127.0, pitch as i32, false);
                 }
             }
@@ -815,11 +818,11 @@ impl Engine {
             * lane.map_or(1.0, |l| self.lane_auto.get(l).copied().unwrap_or(1.0));
         if let Some(step) = step_at(local, swing) {
             if step < pat.length_steps as usize {
-                for lane in 0..NUM_DRUMS {
+                for lane in 0..self.project.pad_count.min(pat.drums.len()) {
                     let s = pat.drums[lane][step];
                     if s.on && crate::sequencer::step_passes(s.prob, abs / pat.len_ticks().max(1) as u64, step, lane) {
                         self.banks[bank].drums[lane].trigger_ex(s.vel as f32 / 127.0 * lane_vol, s.pitch as i32, s.slide);
-                        self.step_pan[lane] = s.pan as f32 / 100.0;
+                        if lane < NUM_DRUMS { self.step_pan[lane] = s.pan as f32 / 100.0; } else { self.pad_pan[lane] = s.pan as f32 / 100.0; }
                     }
                 }
             }
@@ -904,7 +907,19 @@ impl Engine {
     pub fn render(&mut self, out: &mut [f32]) {
         let proj = Arc::clone(&self.project);
         let sr = self.sr;
-        let gains = effective_gains(&proj.channels);
+        let mut gains = effective_gains(&proj.channels);
+        // the pads added after the first five: level after mute and solo, output, built-in sound
+        let pad_count = proj.pad_count.clamp(NUM_DRUMS, crate::sequencer::MAX_PADS);
+        let src_solo = proj.channels.iter().take(NUM_CH).any(|c| c.solo);
+        let pad_solo = proj.pads.iter().take(pad_count).skip(NUM_DRUMS).any(|p| p.solo);
+        if pad_solo && !src_solo {
+            for g in gains.iter_mut().take(NUM_CH) { *g = 0.0; }
+        }
+        let extra: Vec<(usize, f32, Option<usize>, usize)> = (NUM_DRUMS..pad_count).filter_map(|lane| {
+            let pad = proj.pads.get(lane)?;
+            let heard = !pad.mute && (!(pad_solo || src_solo) || pad.solo);
+            Some((lane, if heard { pad.volume } else { 0.0 }, pad.out.map(|o| o.min(NUM_INSERTS - 1)), pad.kind as usize))
+        }).collect();
         let mut pan_l = [0.0f32; NUM_CH];
         let mut pan_r = [0.0f32; NUM_CH];
         for i in 0..NUM_CH {
@@ -971,11 +986,24 @@ impl Engine {
                 self.countdown -= 1.0;
             }
             let mut raw = [0.0f32; NUM_CH];
+            let (mut pad_ml, mut pad_mr) = (0.0f32, 0.0f32);
+            let mut pad_ins = [(0.0f32, 0.0f32); NUM_INSERTS];
             if awake[0] {
                 let b = &mut self.banks[0];
                 for lane in 0..NUM_DRUMS {
                     let sample = proj.drum_samples[lane].as_ref().and_then(|r| r.data.as_deref());
                     raw[lane] = b.drums[lane].render(lane, sample, sr, &mut self.rng);
+                }
+                for &(lane, gain, out, kind) in &extra {
+                    let sample = proj.drum_samples.get(lane).and_then(Option::as_ref).and_then(|r| r.data.as_deref());
+                    let x = b.drums[lane].render(kind, sample, sr, &mut self.rng) * gain;
+                    if x == 0.0 { continue; }
+                    let a = ((proj.pads[lane].pan + self.pad_pan[lane]).clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
+                    let (l, r) = (x * a.cos(), x * a.sin());
+                    match out {
+                        Some(i) => { pad_ins[i].0 += l; pad_ins[i].1 += r; }
+                        None => { pad_ml += l; pad_mr += r; }
+                    }
                 }
                 raw[crate::mixer::CH_SYNTH] = b.synth.render_sample(&proj.synth, sr);
                 let mut lane_snd = 0.0;
@@ -1020,6 +1048,10 @@ impl Engine {
                 for lane in 0..NUM_DRUMS {
                     let sample = proj.drum_samples[lane].as_ref().and_then(|r| r.data.as_deref());
                     m += b.drums[lane].render(lane, sample, sr, &mut self.rng) * proj.channels[lane].volume;
+                }
+                for &(lane, gain, _, kind) in &extra {
+                    let sample = proj.drum_samples.get(lane).and_then(Option::as_ref).and_then(|r| r.data.as_deref());
+                    m += b.drums[lane].render(kind, sample, sr, &mut self.rng) * gain;
                 }
                 m += b.synth.render_sample(&proj.synth, sr) * proj.channels[crate::mixer::CH_SYNTH].volume;
                 let mut lane_snd = 0.0;
@@ -1096,9 +1128,11 @@ impl Engine {
             let mut ins_l = [0.0f32; NUM_INSERTS];
             let mut ins_r = [0.0f32; NUM_INSERTS];
             for i in 0..NUM_INSERTS {
-                ins_l[i] = (ins_mono[i] + ins_side[i]) * std::f32::consts::FRAC_1_SQRT_2;
-                ins_r[i] = (ins_mono[i] - ins_side[i]) * std::f32::consts::FRAC_1_SQRT_2;
+                ins_l[i] = (ins_mono[i] + ins_side[i]) * std::f32::consts::FRAC_1_SQRT_2 + pad_ins[i].0;
+                ins_r[i] = (ins_mono[i] - ins_side[i]) * std::f32::consts::FRAC_1_SQRT_2 + pad_ins[i].1;
             }
+            ml += pad_ml;
+            mr += pad_mr;
             // plugin instruments of the tracks: stereo, into the track's insert or straight to the master
             if plug_lanes {
                 for (l, tr) in proj.arrangement.tracks.iter().enumerate().take(MAX_LANES) {
@@ -1807,6 +1841,31 @@ mod tests {
             e.render(chunk);
         }
         (buf, e.take_peaks())
+    }
+
+    #[test]
+    fn added_pad_plays_mutes_and_goes_to_its_channel() {
+        let peak = |buf: &[f32]| buf.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let mut p = Project::default();
+        assert!(p.add_pad() == Some(NUM_DRUMS));
+        p.patterns[0].drums[NUM_DRUMS][0].on = true;
+        p.pads[NUM_DRUMS].kind = 0;
+        let (buf, _) = render_secs(p.clone(), 0.4);
+        assert!(peak(&buf) > 0.05, "the 6th pad is heard");
+        let mut muted = p.clone();
+        muted.pads[NUM_DRUMS].mute = true;
+        assert!(peak(&render_secs(muted, 0.4).0) < 1e-4, "a muted pad is silent");
+        let mut routed = p.clone();
+        routed.pads[NUM_DRUMS].out = Some(2);
+        let (_, peaks) = render_secs(routed, 0.4);
+        assert!(peaks[NUM_CH + 2][0] > 0.01, "the pad plays through its channel");
+        // taking a pad away moves the ones after it up
+        let mut two = p.clone();
+        two.add_pad();
+        two.patterns[0].drums[NUM_DRUMS + 1][3].on = true;
+        two.remove_pad(NUM_DRUMS);
+        assert_eq!(two.pad_count, NUM_DRUMS + 1);
+        assert!(two.patterns[0].drums[NUM_DRUMS][3].on && !two.patterns[0].drums[NUM_DRUMS][0].on);
     }
 
     #[test]

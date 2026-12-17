@@ -4,6 +4,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// The switch for automatic updates, kept in `updates.txt` in the working folder (next to `theme.txt`): "off" stops
+/// the program from looking for and fetching new builds by itself; the menu can still check by hand.
+const SWITCH_FILE: &str = "updates.txt";
+
+/// True unless the user turned automatic updates off.
+pub fn auto_enabled() -> bool {
+    std::fs::read_to_string(SWITCH_FILE).map_or(true, |t| t.trim() != "off")
+}
+
+/// Turn automatic updates on or off; the choice is kept between runs.
+pub fn set_auto(on: bool) {
+    let _ = std::fs::write(SWITCH_FILE, if on { "on" } else { "off" });
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum UpState {
     Idle,
