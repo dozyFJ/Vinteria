@@ -331,7 +331,9 @@ fn bench() {
             }
             let el = t0.elapsed().as_secs_f32();
             let peak = buf.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            println!("{name} pattern {pat}: CPU {:.1}% of one core, peak {peak:.2}", el / secs * 100.0);
+            // the sound itself, bit for bit: the same number means the same audio
+            let hash = buf.iter().fold(0xcbf29ce484222325u64, |h, v| (h ^ u64::from(v.to_bits())).wrapping_mul(0x100000001b3));
+            println!("{name} pattern {pat}: CPU {:.1}% of one core, peak {peak:.2}, sound {hash:016x}", el / secs * 100.0);
         }
     }
 }

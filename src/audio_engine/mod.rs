@@ -67,6 +67,8 @@ const AUDIO_VOICES: usize = 16;
 /// One complete set of sound sources. Bank 0 feeds the instrument channels; bank `1 + i` holds the
 /// sounds of arrangement tracks routed to mixer insert `i`, so they never share voices or levels
 /// with the rest of the project.
+static NO_SKIP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::env_var("NO_SKIP").is_some());
+
 struct Bank {
     synth: Synth,
     bass: Bass808,
@@ -79,6 +81,17 @@ struct Bank {
 }
 
 impl Bank {
+    /// Nothing in the bank sounds. Most banks (one per insert) are silent nearly all the time, and asking each of their
+    /// voices every sample cost half a core; the engine asks this once a block and after each sequencer step instead.
+    fn idle(&self) -> bool {
+        self.synth.idle()
+            && self.bass.idle()
+            && self.sampler.idle()
+            && self.wt.idle()
+            && self.analog.idle()
+            && self.drums.iter().all(|d| d.idle())
+            && self.lanes.iter().all(|l| l.idle())
+    }
     fn new() -> Self {
         Bank {
             synth: Synth::new(),
@@ -919,6 +932,7 @@ impl Engine {
             self.fx_run[i].sync(slots, sr);
         }
         self.master_run.sync(&proj.master_chain, sr);
+        let ins_to: [Option<usize>; NUM_INSERTS] = std::array::from_fn(|i| crate::mixer::insert_target(&proj.channels, i));
         let mut owners = [None; NUM_INSERTS];
         if proj.song_mode && self.playing {
             for (lane, _) in proj.arrangement.tracks.iter().enumerate().filter(|(_, track)| !track.fx_automation.is_empty()) {
@@ -934,11 +948,21 @@ impl Engine {
         if automated {
             Self::update_fx_automation(&proj, self.position, &owners, &mut values);
         }
+        // which banks have something sounding: notes start only in on_tick (and in commands, before the block)
+        let mut awake = [true; 1 + NUM_INSERTS];
+        // WINTERIA_NO_SKIP: every bank every sample, as before (to compare the sound bit for bit)
+        let skip = !*NO_SKIP;
+        for (b, a) in awake.iter_mut().enumerate() {
+            *a = !skip || self.banks.get(b).is_some_and(|bank| !bank.idle());
+        }
         for (fi, frame) in out.chunks_exact_mut(2).enumerate() {
             self.plugs.frame = fi as u32;
             if self.playing {
                 if self.countdown <= 0.0 {
                     self.on_tick();
+                    for (b, a) in awake.iter_mut().enumerate() {
+                        *a = !skip || self.banks.get(b).is_some_and(|bank| !bank.idle());
+                    }
                     if automated && self.playing {
                         Self::update_fx_automation(&proj, self.position, &owners, &mut values);
                     }
@@ -947,7 +971,7 @@ impl Engine {
                 self.countdown -= 1.0;
             }
             let mut raw = [0.0f32; NUM_CH];
-            {
+            if awake[0] {
                 let b = &mut self.banks[0];
                 for lane in 0..NUM_DRUMS {
                     let sample = proj.drum_samples[lane].as_ref().and_then(|r| r.data.as_deref());
@@ -987,6 +1011,10 @@ impl Engine {
             // sounds that bypass the instrument channels and play through an insert (mono, centred)
             let mut ins_mono = [0.0f32; NUM_INSERTS];
             for i in 0..NUM_INSERTS {
+                if !awake[1 + i] {
+                    ins_mono[i] = lane_ins[i];
+                    continue;
+                }
                 let b = &mut self.banks[1 + i];
                 let mut m = 0.0;
                 for lane in 0..NUM_DRUMS {
@@ -1112,32 +1140,43 @@ impl Engine {
                 self.peaks[c][0] = self.peaks[c][0].max(l.abs());
                 self.peaks[c][1] = self.peaks[c][1].max(r.abs());
             }
-            // insert effect chains
-            for i in 0..NUM_INSERTS {
-                if let Some(slots) = proj.insert_fx.get(i) {
-                    if !slots.is_empty() {
-                        let overrides: &[_] = if self.playing && owners[i].is_some() { &values[i] } else { &[] };
-                        let (a, b) = self.fx_run[i].process_automated(slots, overrides, ins_l[i], ins_r[i], bpm, sr);
-                        ins_l[i] = a;
-                        ins_r[i] = b;
+            // inserts: effect chain, volume, balance, delay send; channels that play into a bus go first,
+            // so the bus has their sound before its own chain runs
+            for pass in 0..2 {
+                for i in 0..NUM_INSERTS {
+                    if ins_to[i].is_some() != (pass == 0) {
+                        continue;
                     }
+                    if let Some(slots) = proj.insert_fx.get(i) {
+                        if !slots.is_empty() {
+                            let overrides: &[_] = if self.playing && owners[i].is_some() { &values[i] } else { &[] };
+                            let (a, b) = self.fx_run[i].process_automated(slots, overrides, ins_l[i], ins_r[i], bpm, sr);
+                            ins_l[i] = a;
+                            ins_r[i] = b;
+                        }
+                    }
+                    let c = NUM_CH + i;
+                    self.gain_s[c] += (gains[c] - self.gain_s[c]) * 0.003;
+                    let pan = proj.channels[c].pan.clamp(-1.0, 1.0);
+                    // sidechain: this insert ducks while the envelope of the source tracks is up
+                    let duck = 1.0 - proj.duck.get(i).copied().unwrap_or(0.0) * self.duck_env;
+                    let l = ins_l[i] * self.gain_s[c] * (1.0 - pan.max(0.0)) * duck;
+                    let r = ins_r[i] * self.gain_s[c] * (1.0 + pan.min(0.0)) * duck;
+                    match ins_to[i] {
+                        Some(bus) => {
+                            ins_l[bus] += l;
+                            ins_r[bus] += r;
+                        }
+                        None => {
+                            ml += l;
+                            mr += r;
+                        }
+                    }
+                    sl += l * proj.channels[c].delay_send;
+                    sr_ += r * proj.channels[c].delay_send;
+                    self.peaks[c][0] = self.peaks[c][0].max(l.abs());
+                    self.peaks[c][1] = self.peaks[c][1].max(r.abs());
                 }
-            }
-            // insert strips: volume, balance, delay send -> master
-            for i in 0..NUM_INSERTS {
-                let c = NUM_CH + i;
-                self.gain_s[c] += (gains[c] - self.gain_s[c]) * 0.003;
-                let pan = proj.channels[c].pan.clamp(-1.0, 1.0);
-                // sidechain: this insert ducks while the envelope of the source tracks is up
-                let duck = 1.0 - proj.duck.get(i).copied().unwrap_or(0.0) * self.duck_env;
-                let l = ins_l[i] * self.gain_s[c] * (1.0 - pan.max(0.0)) * duck;
-                let r = ins_r[i] * self.gain_s[c] * (1.0 + pan.min(0.0)) * duck;
-                ml += l;
-                mr += r;
-                sl += l * proj.channels[c].delay_send;
-                sr_ += r * proj.channels[c].delay_send;
-                self.peaks[c][0] = self.peaks[c][0].max(l.abs());
-                self.peaks[c][1] = self.peaks[c][1].max(r.abs());
             }
             if let Some((s, pos, active)) = self.preview.as_mut() {
                 if *active {

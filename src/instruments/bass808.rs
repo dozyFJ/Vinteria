@@ -72,7 +72,11 @@ impl Bass808 {
         self.env.gate_off();
     }
 
+    /// Nothing sounds: render_sample would give 0 and change nothing, so the engine may skip it.
     #[inline]
+    pub fn idle(&self) -> bool {
+        !self.active
+    }
     pub fn render_sample(&mut self, p: &Bass808Params, sr: f32) -> f32 {
         if !self.active {
             return 0.0;

@@ -93,7 +93,11 @@ impl Sampler {
         }
     }
 
+    /// Nothing sounds: render_sample would give 0 and change nothing, so the engine may skip it.
     #[inline]
+    pub fn idle(&self) -> bool {
+        !self.live
+    }
     pub fn render_sample(&mut self, p: &SamplerParams, sr: f32) -> f32 {
         if !self.live {
             return 0.0;

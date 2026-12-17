@@ -137,6 +137,11 @@ impl DrumLane {
     pub fn trigger(&mut self, vel: f32) {
         self.trigger_ex(vel, 0, false);
     }
+    /// Nothing sounds: render would give 0 and change nothing, so the engine may skip it.
+    #[inline]
+    pub fn idle(&self) -> bool {
+        !self.voices.iter().any(|v| v.active)
+    }
     pub fn trigger_ex(&mut self, vel: f32, semis: i32, slide: bool) {
         let idx = self.voices.iter().position(|v| !v.active).unwrap_or_else(|| {
             self.next = (self.next + 1) % DRUM_VOICES;
@@ -147,7 +152,8 @@ impl DrumLane {
     #[inline]
     pub fn render(&mut self, kind: usize, sample: Option<&SampleData>, sr: f32, rng: &mut Rng) -> f32 {
         let mut o = 0.0;
-        for v in self.voices.iter_mut() {
+        // a silent voice returns 0 without touching anything: skip the call
+        for v in self.voices.iter_mut().filter(|v| v.active) {
             o += v.render(kind, sample, sr, rng);
         }
         o

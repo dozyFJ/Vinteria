@@ -458,9 +458,7 @@ impl WinteriaApp {
             ui.add(egui::Label::new(RichText::new("тот же микшер, что и в плейлисте: провода общие").size(fs(11.0)).color(muted())).selectable(false));
         });
         ui.add_space(4.0);
-        self.project.insert_fx.resize_with(NUM_INSERTS,Vec::new);
-        egui::ScrollArea::both().id_salt("album_session_node_scroll").auto_shrink([false,false]).drag_to_scroll(false)
-            .show(ui,|ui| self.album_node_graph(ui));
+        self.album_node_board(ui,"album_session_node_scroll");
     }
 
     /// The slider of the two views: the Playlist (the song in time) and the Session (clips to launch, as in Ableton).
@@ -1107,6 +1105,25 @@ impl WinteriaApp {
                     for (i,label) in theme::ALBUM_PALETTES.iter().enumerate() {
                         if ui.add_sized(cell(3.0),state_button(*label,theme::album_palette()==i as u8)).clicked() {
                             theme::set_album_palette(i as u8);
+                            theme::apply_visuals(ui.ctx());
+                        }
+                    }
+                });
+                // the palettes of the other themes: a colour dot each, its name on hover
+                ui.label(egui::RichText::new("Из других тем").small().color(theme::DIM()));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing=vec2(6.0,6.0);
+                    for n in theme::ALBUM_PALETTES.len() as u8..theme::palette_count() {
+                        let (rect,resp)=ui.allocate_exact_size(vec2(24.0,24.0),egui::Sense::click());
+                        let chosen=theme::album_palette()==n;
+                        let p=ui.painter();
+                        p.circle_filled(rect.center(),if resp.hovered() {10.5} else {9.5},theme::palette_swatch(n));
+                        if chosen {
+                            p.circle_stroke(rect.center(),11.5,egui::Stroke::new(2.0,theme::TEXT()));
+                        }
+                        let resp=resp.on_hover_text(theme::palette_name(n));
+                        if resp.clicked() {
+                            theme::set_album_palette(n);
                             theme::apply_visuals(ui.ctx());
                         }
                     }

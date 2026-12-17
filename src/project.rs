@@ -375,6 +375,9 @@ pub struct Project {
     pub drum_samples: Vec<Option<SampleRef>>,
     /// precomputed effects / range of each drum lane's sample
     pub drum_fx: Vec<SampleFx>,
+    /// per insert, its place in the node mixer: `mixer::ROLE_*` (free / channel / bus)
+    #[serde(default)]
+    pub insert_roles: Vec<u8>,
     /// effect chain of every mixer insert
     pub insert_fx: Vec<Vec<crate::fx::FxSlot>>,
     /// effect chain of the master bus (after the master volume, before the limiter)
@@ -383,6 +386,9 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub master_plugins: Vec<crate::plugin_host::PluginRef>,
 }
+
+/// How many mixer channels a project has from the start.
+const DEFAULT_CHANNELS: usize = 9;
 
 impl Default for Project {
     fn default() -> Self {
@@ -424,6 +430,7 @@ impl Default for Project {
             drum_samples: vec![None; NUM_DRUMS],
             drum_fx: vec![SampleFx::default(); NUM_DRUMS],
             insert_fx: vec![vec![]; crate::mixer::NUM_INSERTS],
+            insert_roles: Vec::new(),
             master_chain: vec![],
             master_plugins: vec![],
         }
@@ -439,6 +446,97 @@ struct FileWrapper {
 
 impl Project {
     /// Track-local effect automation needs a mixer insert dedicated to that track.
+    /// A project without roles (new, or from before them) starts with nine channels ready in the node mixer.
+    pub fn ensure_insert_roles(&mut self) {
+        use crate::mixer::{ROLE_CHANNEL, ROLE_FREE};
+        if self.insert_roles.is_empty() {
+            let mut roles: Vec<u8> = (0..NUM_INSERTS).map(|k| self.insert_role(k)).collect();
+            let mut channels = roles.iter().filter(|&&r| r == ROLE_CHANNEL).count();
+            for role in roles.iter_mut().filter(|r| **r == ROLE_FREE) {
+                if channels >= DEFAULT_CHANNELS { break; }
+                *role = ROLE_CHANNEL;
+                channels += 1;
+            }
+            self.insert_roles = roles;
+            // one bus for the effects, every channel plays into it; at full level and with no effects it changes nothing
+            if !self.insert_roles.contains(&crate::mixer::ROLE_BUS) {
+                if let Some(bus) = (0..NUM_INSERTS).find(|&k| self.insert_roles[k] == ROLE_FREE && self.insert_role(k) == ROLE_FREE) {
+                    self.insert_roles[bus] = crate::mixer::ROLE_BUS;
+                    let strip = &mut self.channels[crate::mixer::NUM_CH + bus];
+                    strip.volume = 1.0;
+                    strip.output = None;
+                    for k in 0..NUM_INSERTS {
+                        if self.insert_roles[k] == ROLE_CHANNEL && self.channels[crate::mixer::NUM_CH + k].output.is_none() {
+                            self.channels[crate::mixer::NUM_CH + k].output = Some(bus);
+                        }
+                    }
+                }
+            }
+            // nothing is written yet, so nothing can sound different: every track gets its channel right away
+            let empty = self.arrangement.clips.is_empty() && self.scenes.iter().all(|s| s.arrangement.clips.is_empty());
+            if empty { self.auto_channels(); }
+        }
+        self.insert_roles.resize(NUM_INSERTS, ROLE_FREE);
+    }
+
+    /// The bus a new channel plays into: the first one there is.
+    pub fn default_bus(&self) -> Option<usize> {
+        (0..NUM_INSERTS).find(|&k| self.insert_role(k) == crate::mixer::ROLE_BUS && self.channels[crate::mixer::NUM_CH + k].output.is_none())
+    }
+
+    /// Every track that plays straight into the master gets a channel of its own: an empty one first,
+    /// then a new one while there is room. Returns how many tracks moved.
+    pub fn auto_channels(&mut self) -> usize {
+        use crate::mixer::{NUM_CH, ROLE_CHANNEL, ROLE_FREE};
+        self.insert_roles.resize(NUM_INSERTS, ROLE_FREE);
+        let lanes = self.arrangement.tracks.len();
+        let homeless: Vec<usize> = (0..lanes).filter(|&lane| {
+            let track = &self.arrangement.tracks[lane];
+            track.output.is_none() && !track.rendered_mix
+        }).collect();
+        let taken = |p: &Project, insert: usize| p.arrangement.tracks.iter().any(|t| t.output == Some(insert))
+            || p.channels.iter().take(NUM_CH).any(|c| c.output == Some(insert))
+            || p.insert_fx.get(insert).is_some_and(|chain| chain.iter().any(|slot| !slot.empty));
+        let mut moved = 0;
+        for lane in homeless {
+            let empty = (0..NUM_INSERTS).find(|&k| self.insert_role(k) == ROLE_CHANNEL && !taken(self, k))
+                .or_else(|| (0..NUM_INSERTS).find(|&k| self.insert_role(k) == ROLE_FREE));
+            let Some(insert) = empty else { break };
+            if self.insert_role(insert) == ROLE_FREE || !taken(self, insert) {
+                // a channel of its own plays a track as loud as the master did
+                self.channels[NUM_CH + insert].volume = 1.0;
+            }
+            if self.insert_role(insert) == ROLE_FREE {
+                self.channels[NUM_CH + insert].output = self.default_bus();
+            }
+            self.insert_roles[insert] = ROLE_CHANNEL;
+            for arr in std::iter::once(&mut self.arrangement).chain(self.scenes.iter_mut().map(|s| &mut s.arrangement)) {
+                if let Some(track) = arr.tracks.get_mut(lane).filter(|t| t.output.is_none() && !t.rendered_mix) {
+                    track.output = Some(insert);
+                }
+            }
+            moved += 1;
+        }
+        moved
+    }
+
+    /// The role of an insert in the node mixer. Inserts from before roles: a bus if something plays into it
+    /// from another insert, a channel if tracks, sounds or effects use it, else free.
+    pub fn insert_role(&self, i: usize) -> u8 {
+        use crate::mixer::*;
+        match self.insert_roles.get(i).copied().unwrap_or(ROLE_FREE) {
+            ROLE_FREE => {}
+            role => return role,
+        }
+        if (0..NUM_INSERTS).any(|k| k != i && insert_target(&self.channels, k) == Some(i)) {
+            return ROLE_BUS;
+        }
+        let used = self.arrangement.tracks.iter().any(|t| t.output == Some(i))
+            || self.channels.iter().take(NUM_CH).any(|c| c.output == Some(i))
+            || self.insert_fx.get(i).is_some_and(|chain| chain.iter().any(|slot| !slot.empty));
+        if used { ROLE_CHANNEL } else { ROLE_FREE }
+    }
+
     pub fn track_automation_insert(&self, lane: usize) -> Option<usize> {
         let insert = self.arrangement.tracks.get(lane)?.output.filter(|&out| out < crate::mixer::NUM_INSERTS)?;
         let shared = self.arrangement.tracks.iter().enumerate()
@@ -727,6 +825,7 @@ impl Project {
 
     pub fn sanitize(&mut self) {
         self.duck.resize(crate::mixer::NUM_INSERTS, 0.0);
+        self.insert_fx.resize_with(crate::mixer::NUM_INSERTS, Vec::new);
         for d in self.duck.iter_mut() {
             *d = d.clamp(0.0, 1.0);
         }
@@ -767,6 +866,11 @@ impl Project {
         for c in self.channels.iter_mut() {
             c.output = c.output.filter(|&o| o < NUM_INSERTS);
         }
+        // an insert goes into a bus that goes to the master, never further
+        for i in 0..NUM_INSERTS {
+            let to = crate::mixer::insert_target(&self.channels, i);
+            self.channels[crate::mixer::NUM_CH + i].output = to;
+        }
         self.drum_samples.resize(NUM_DRUMS, None);
         self.drum_fx.resize(NUM_DRUMS, SampleFx::default());
         for arr in std::iter::once(&mut self.arrangement).chain(self.scenes.iter_mut().map(|s| &mut s.arrangement)) {
@@ -777,6 +881,7 @@ impl Project {
             let (np, nt, na) = (self.patterns.len(), arr.tracks.len(), self.audio_pool.len());
             arr.clips.retain(|c| c.len > 0 && c.lane < nt && if c.audio { c.pattern < na } else { c.pattern < np });
         }
+        self.ensure_insert_roles();
         let (np, nt, na) = (self.patterns.len(), self.arrangement.tracks.len(), self.audio_pool.len());
         self.arrangement.clips.retain(|c| c.lane < nt && if c.audio { c.pattern < na } else { c.pattern < np });
         self.session.sanitize(nt, np, na);

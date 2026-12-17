@@ -317,7 +317,11 @@ impl WtSynth {
         }
     }
 
+    /// Nothing sounds: render_sample would give 0 and change nothing, so the engine may skip it.
     #[inline]
+    pub fn idle(&self) -> bool {
+        !self.voices.iter().any(|v| v.active)
+    }
     pub fn render_sample(&mut self, p: &WavetableParams, sr: f32) -> f32 {
         let active = self.voices.iter().filter(|v| v.active).count();
         if active == 0 {
