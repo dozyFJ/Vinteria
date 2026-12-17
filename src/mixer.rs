@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 pub const NUM_CH: usize = 10;
 /// Extra mixer channels that channel-rack sounds and arrangement tracks can be routed to.
-pub const NUM_INSERTS: usize = 8;
+pub const NUM_INSERTS: usize = 16;
 /// Every mixer strip: the instrument channels followed by the inserts.
 pub const NUM_STRIPS: usize = NUM_CH + NUM_INSERTS;
 pub const CH_NAMES: [&str; NUM_CH] = ["Kick", "Snare", "Clap", "Hi-Hat", "Perc", "Synth", "808 Bass", "Wavetable", "Analog", "Audio"];
@@ -24,6 +24,18 @@ pub struct Channel {
     /// Instrument channels: `Some(i)` sends the channel into insert `i` instead of straight to the master.
     #[serde(default)]
     pub output: Option<usize>,
+}
+
+/// What an insert is in the node mixer: not in use, a channel tracks play into, or a bus channels play into.
+pub const ROLE_FREE: u8 = 0;
+pub const ROLE_CHANNEL: u8 = 1;
+pub const ROLE_BUS: u8 = 2;
+
+/// Where insert `i` sends its sound: `Some(bus)` into another insert that itself goes to the master, else the master.
+/// One floor only, so the engine never has to sort a chain of buses.
+pub fn insert_target(ch: &[Channel], i: usize) -> Option<usize> {
+    let to = ch.get(NUM_CH + i)?.output?;
+    (to != i && to < NUM_INSERTS && ch.get(NUM_CH + to).is_some_and(|bus| bus.output.is_none())).then_some(to)
 }
 
 /// Name of a routing target for menus: "Master" or "Insert N".

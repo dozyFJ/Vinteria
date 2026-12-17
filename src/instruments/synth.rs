@@ -121,7 +121,11 @@ impl Synth {
         }
     }
 
+    /// Nothing sounds: render_sample would give 0 and change nothing, so the engine may skip it.
     #[inline]
+    pub fn idle(&self) -> bool {
+        !self.voices.iter().any(|v| v.active)
+    }
     pub fn render_sample(&mut self, p: &SynthParams, sr: f32) -> f32 {
         if !self.voices.iter().any(|v| v.active) {
             return 0.0;

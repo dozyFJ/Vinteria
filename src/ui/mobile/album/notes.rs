@@ -126,8 +126,21 @@ impl WinteriaApp {
         let mut clear_focus = false;
 
         ctx.request_repaint();
+        // a modal in the middle of the window: the rest is dimmed, a click on it (or Esc) closes the notes
+        let screen = ctx.screen_rect();
+        let backdrop = egui::Area::new(egui::Id::new("album_notes_backdrop")).order(egui::Order::Foreground)
+            .fixed_pos(screen.min).show(ctx, |ui| {
+                let (rect, response) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(110));
+                response.clicked()
+            }).inner;
+        if backdrop || ctx.input(|i| i.key_pressed(egui::Key::Escape)) { close = true; }
+        // the window stays above its backdrop (a click on the backdrop last time would raise the backdrop)
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("album_notes_area")));
+        // the sticker list scrolls so the window always fits the screen
+        let list_height = (screen.height() - 330.0).clamp(120.0, 420.0);
         egui::Area::new(egui::Id::new("album_notes_area")).order(egui::Order::Foreground)
-            .anchor(Align2::LEFT_BOTTOM, vec2(236.0, -68.0)).show(ctx, |ui| {
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             Frame::none().fill(surface_fill()).stroke(Stroke::new(1.0, Color32::from_white_alpha(28))).rounding(12.0)
                 .inner_margin(Margin::same(12.0)).shadow(egui::epaint::Shadow { offset: vec2(0.0, 6.0), blur: 24.0, spread: 0.0, color: Color32::from_black_alpha(120) }).show(ui, |ui| {
                 ui.set_width(340.0);
@@ -169,7 +182,7 @@ impl WinteriaApp {
                 if self.project.stickies.is_empty() {
                     ui.label(RichText::new("Стикеров нет. Создай и приклей к дорожке или клипу, он засветится там маленьким виджетом.").color(muted()).size(fs(12.0)));
                 }
-                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(list_height).show(ui, |ui| {
                     ui.set_width(316.0);
                     for index in 0..self.project.stickies.len() {
                         let color = sticky_color(self.project.stickies[index].color);

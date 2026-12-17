@@ -30,13 +30,77 @@ pub const ALBUM_PALETTES: [&str; 5] = ["Океан", "Красная", "Оран
 /// The dark look's palette (0 = ocean) and the light look's (2 = orange by default).
 static PAL_DARK: AtomicU8 = AtomicU8::new(0);
 static PAL_LIGHT: AtomicU8 = AtomicU8::new(2);
+/// The five own palettes, then one per AOS theme (its accent colours).
+pub fn palette_count() -> u8 { (ALBUM_PALETTES.len() + AOS_THEMES.len()) as u8 }
+/// The name of palette `n`.
+pub fn palette_name(n: u8) -> &'static str {
+    let n = n as usize;
+    ALBUM_PALETTES.get(n).copied().unwrap_or_else(|| AOS_THEMES.get(n - ALBUM_PALETTES.len()).map_or("", |t| t.name))
+}
+/// The colour that shows palette `n` in the settings (its primary accent in the look shown now).
+pub fn palette_swatch(n: u8) -> Color32 {
+    rgb(palette_accents(n as usize, ocean_light())[0])
+}
+fn hsv(colour: u32) -> (f32, f32, f32) {
+    let part = |shift: u32| ((colour >> shift) & 0xFF) as f32 / 255.0;
+    let (r, g, b) = (part(16), part(8), part(0));
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let d = max - min;
+    if d < 1e-4 { return (0.0, 0.0, max); }
+    let h = if max == r { ((g - b) / d).rem_euclid(6.0) } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 } * 60.0;
+    (h, d / max, max)
+}
+fn luma(c: u32) -> f32 { (((c >> 16) & 0xFF) as f32 * 0.299 + ((c >> 8) & 0xFF) as f32 * 0.587 + (c & 0xFF) as f32 * 0.114) }
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |s: u32| (((a >> s) & 0xFF) as f32 * (1.0 - t) + ((b >> s) & 0xFF) as f32 * t).round() as u32;
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+/// [primary, secondary, highlight] of palette `pal` in the light or the dark look.
+fn palette_accents(pal: usize, light: bool) -> [u32; 3] {
+    // the own ones; the light colours are deep enough to read on grey
+    const DARK: [[u32; 3]; 5] = [
+        [0x4FD8F5, 0x3DDC97, 0xFFB020],
+        [0xFF5C5C, 0xFF8A7A, 0xFFB020],
+        [0xFF9A4D, 0xFFC27A, 0x4FD8F5],
+        [0x3DDC97, 0x4FD8F5, 0xFFB020],
+        [0x9A8CFF, 0xC3B8FF, 0xFFB020],
+    ];
+    const LIGHT: [[u32; 3]; 5] = [
+        [0x0E8FB8, 0x1FA97A, 0xD9661F],
+        [0xC8373A, 0xE0605A, 0xA8480F],
+        [0xD9661F, 0xE8894A, 0xA8480F],
+        [0x12946A, 0x0E8FB8, 0xD9661F],
+        [0x6D4AE0, 0x8C74F0, 0xD9661F],
+    ];
+    if pal < DARK.len() { return if light { LIGHT[pal] } else { DARK[pal] }; }
+    let Some(t) = AOS_THEMES.get(pal - DARK.len()) else { return if light { LIGHT[2] } else { DARK[0] } };
+    let mut base = if light { t.accent_light } else { t.accent_dark };
+    // readable on the grounds of the look: a light accent on the grey light look is pulled darker, a dark one on
+    // the dark look lighter (grey or yellow themes would vanish otherwise)
+    if light {
+        while luma(base) > 135.0 { base = mix(base, 0x000000, 0.12); }
+    } else {
+        while luma(base) < 120.0 { base = mix(base, 0xFFFFFF, 0.12); }
+    }
+    let second = if light { mix(base, 0x000000, 0.15) } else { mix(base, 0xFFFFFF, 0.30) };
+    // the playhead stands apart from the accent: blue next to warm accents, amber next to cool ones
+    let (h, s, _) = hsv(base);
+    let warm = s > 0.15 && (h < 70.0 || h > 300.0);
+    let third = match (warm, light) {
+        (true, false) => 0x4FD8F5,
+        (true, true) => 0x0E8FB8,
+        (false, false) => 0xFFB020,
+        (false, true) => 0xD9661F,
+    };
+    [base, second, third]
+}
 /// The palette the album workspace shows now.
 pub fn album_palette() -> u8 {
     if ocean_light() { PAL_LIGHT.load(Ordering::Relaxed) } else { PAL_DARK.load(Ordering::Relaxed) }
 }
 /// Choose the palette of the look shown now.
 pub fn set_album_palette(n: u8) {
-    let n = n.min(ALBUM_PALETTES.len() as u8 - 1);
+    let n = n.min(palette_count() - 1);
     if ocean_light() { PAL_LIGHT.store(n, Ordering::Relaxed) } else { PAL_DARK.store(n, Ordering::Relaxed) }
     save_prefs();
 }
@@ -46,8 +110,17 @@ fn redden(colour: u32) -> u32 {
     // stronger than a blue one)
     const TURN: [(f32, f32); 5] = [(0.0, 1.0), (152.0, 0.42), (174.0, 0.40), (309.0, 0.75), (44.0, 0.70)];
     let pal = if landscape_ocean() { PAL_DARK.load(Ordering::Relaxed) as usize } else { 0 };
-    if pal == 0 || pal >= TURN.len() { return colour; }
-    let (turn, keep) = TURN[pal];
+    if pal == 0 { return colour; }
+    let (turn, keep) = match TURN.get(pal) {
+        Some(&t) => t,
+        None => {
+            // another theme's palette: the surfaces turn to the hue of its accent (211 is the ocean's own blue);
+            // a grey accent makes neutral grey surfaces
+            let (h, s, _) = hsv(palette_accents(pal, false)[0]);
+            let warm = h < 70.0 || h > 300.0;
+            (h - 211.0, if s < 0.15 { 0.0 } else if warm { 0.42 } else { 0.70 })
+        }
+    };
     let part = |shift: u32| ((colour >> shift) & 0xFF) as f32 / 255.0;
     let (r, g, b) = (part(16), part(8), part(0));
     let (max, min) = (r.max(g).max(b), r.min(g).min(b));
@@ -185,8 +258,8 @@ pub fn load_prefs() {
             }
             if ver == Some("v3") && v.len() >= 6 { OCEAN_LIGHT.store(v[5] == 1, Ordering::Relaxed); }
             // the dark palette (the old file's 1 = red stays red), then the light one
-            if ver == Some("v3") && v.len() >= 7 { PAL_DARK.store(v[6].min(ALBUM_PALETTES.len() as u8 - 1), Ordering::Relaxed); }
-            if ver == Some("v3") && v.len() >= 8 { PAL_LIGHT.store(v[7].min(ALBUM_PALETTES.len() as u8 - 1), Ordering::Relaxed); }
+            if ver == Some("v3") && v.len() >= 7 { PAL_DARK.store(v[6].min(palette_count() - 1), Ordering::Relaxed); }
+            if ver == Some("v3") && v.len() >= 8 { PAL_LIGHT.store(v[7].min(palette_count() - 1), Ordering::Relaxed); }
             if v.len() >= 3 {
                 DARK_MODE.store(v[0] == 1, Ordering::Relaxed);
                 ACCENT.store(v[1].min(ACCENTS.len() as u8 - 1), Ordering::Relaxed);
@@ -348,22 +421,7 @@ fn acc(slot: usize) -> Color32 {
     // the album workspace: ocean accents in the dark look, orange ones in the light look
     if landscape_ocean() {
         // [primary, secondary, highlight] per palette; the light ones are deep enough to read on grey
-        const DARK: [[u32; 3]; 5] = [
-            [0x4FD8F5, 0x3DDC97, 0xFFB020],
-            [0xFF5C5C, 0xFF8A7A, 0xFFB020],
-            [0xFF9A4D, 0xFFC27A, 0x4FD8F5],
-            [0x3DDC97, 0x4FD8F5, 0xFFB020],
-            [0x9A8CFF, 0xC3B8FF, 0xFFB020],
-        ];
-        const LIGHT: [[u32; 3]; 5] = [
-            [0x0E8FB8, 0x1FA97A, 0xD9661F],
-            [0xC8373A, 0xE0605A, 0xA8480F],
-            [0xD9661F, 0xE8894A, 0xA8480F],
-            [0x12946A, 0x0E8FB8, 0xD9661F],
-            [0x6D4AE0, 0x8C74F0, 0xD9661F],
-        ];
-        let (slot, pal) = (slot.min(2), (album_palette() as usize).min(4));
-        return rgb(if ocean_light() { LIGHT[pal][slot] } else { DARK[pal][slot] });
+        return rgb(palette_accents(album_palette() as usize, ocean_light())[slot.min(2)]);
     }
     if let Some(t) = aos() {
         let base = rgb(if is_dark() { t.accent_dark } else { t.accent_light });
