@@ -36,42 +36,29 @@ fn crosses(a: Pos2, b: Pos2, c: Pos2, d: Pos2) -> bool {
 }
 
 impl WinteriaApp {
+    /// The node mixer as a panel docked along the bottom, under the Playlist: its top edge is dragged for the height.
     pub(super) fn album_node_sheet(&mut self, ctx: &egui::Context) {
         let id = egui::Id::new(MIXER_SHEET);
-        let open = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-        let t = slide_progress(ctx, id.with("album_animation"), open, 0.12);
-        if t <= 0.0 { return; }
-        let screen = ctx.screen_rect();
-        let floor = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("album_work_bottom"))).unwrap_or(screen.bottom());
-        let height = ((floor - screen.top()) * 0.66).max(440.0).min(floor - screen.top() - 50.0);
-        let size = vec2(screen.width(), height);
-        let mut close = open && esc_layer(ctx, id);
+        if !ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) { return; }
+        let mut close = esc_layer(ctx, id);
         self.project.insert_fx.resize_with(NUM_INSERTS, Vec::new);
-        egui::Area::new(id.with("album_nodes")).order(egui::Order::Middle).constrain(false).movable(false)
-            .fixed_pos(pos2(screen.left(), floor - height * t)).show(ctx, |ui| {
-            let shown = Rect::from_min_max(screen.min, pos2(screen.right(), floor));
-            ui.set_clip_rect(shown);
-            let (rect, _) = ui.allocate_exact_size(size, Sense::click());
-            ui.painter().rect_filled(rect, 0.0, p_bg());
-            ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(rect.width(), 50.0)), 0.0, surface_fill());
-            ui.painter().hline(rect.x_range(), rect.top() + 50.0, Stroke::new(1.0, surface_edge()));
-            ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, outline()));
-            let inner = rect.shrink2(vec2(10.0, 8.0));
-            let head = Rect::from_min_size(inner.min, vec2(inner.width(), 34.0));
-            let body = Rect::from_min_max(pos2(inner.left(), head.bottom() + 16.0), inner.max);
-            let mut top = ui.new_child(egui::UiBuilder::new().id_salt("nodes_head").max_rect(head)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)));
-            mobile_visuals(&mut top);
-            top.add_space(4.0);
-            top.label(RichText::new("Микшер · Ноды").size(fs(17.0)).strong().color(ink()));
-            top.add_space(12.0);
-            top.add(egui::Label::new(RichText::new("перетащи дорожку на канал · тяни от точки канала на шину или мастер · чиркни по проводу, чтобы разорвать").size(fs(11.0)).color(muted())).selectable(false));
-            top.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { close |= close_button(ui); });
-            let mut canvas = ui.new_child(egui::UiBuilder::new().id_salt("nodes_body").max_rect(body));
-            canvas.set_clip_rect(body.intersect(shown));
-            mobile_visuals(&mut canvas);
-            self.album_node_board(&mut canvas, "album_node_scroll");
-        });
+        // under the Playlist, as wide as the window, like the Piano Roll: the top edge is dragged for the height
+        let screen = ctx.screen_rect();
+        egui::TopBottomPanel::bottom("album_mixer_docked").resizable(true)
+            .default_height(screen.height() * 0.5).height_range(240.0..=(screen.height() - 160.0).max(260.0))
+            .frame(Frame::none().fill(bar_fill()).inner_margin(10.0))
+            .show(ctx, |ui| {
+                mobile_visuals(ui);
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("Микшер").size(fs(18.0)).strong().color(ink()));
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(RichText::new("дорожку на канал · от точки канала к шине или мастеру · чиркни по проводу — разорвать")
+                        .size(fs(11.0)).color(muted())).truncate().selectable(false));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { close |= close_button(ui); });
+                });
+                ui.add_space(6.0);
+                self.album_node_board(ui, "album_node_scroll");
+            });
         if close { ctx.data_mut(|d| d.insert_temp(id, false)); }
     }
 
@@ -88,7 +75,7 @@ impl WinteriaApp {
         self.album_node_tracks(&mut left, salt);
         let mut right = ui.new_child(egui::UiBuilder::new().id_salt((salt, "graph")).max_rect(graph));
         right.set_clip_rect(graph.intersect(ui.clip_rect()));
-        egui::ScrollArea::both().id_salt(salt).auto_shrink([false, false]).drag_to_scroll(false)
+        egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).drag_to_scroll(false)
             .show(&mut right, |ui| self.album_node_graph(ui));
     }
 
@@ -195,8 +182,15 @@ impl WinteriaApp {
         let ch_row = channels.iter().map(|&insert| ch_h(insert)).fold(add_h, f32::max);
         let ch_count = channels.len() + free as usize;
         let bus_count = buses.len() + free as usize;
-        let width = ui.available_width().max(row_w(ch_count, CH_W) + 16.0).max(row_w(bus_count, NODE_W) + 16.0);
-        let needed = master_h + RISE + bus_row + RISE + ch_row + 8.0;
+        // no sideways scrolling: the cards wrap into rows as wide as the panel, and the board scrolls down
+        let width = ui.available_width().max(CH_W.max(NODE_W) + 16.0);
+        let per_row = |w: f32| (((width - 16.0 + GAP) / (w + GAP)).floor() as usize).max(1);
+        let (ch_per, bus_per) = (per_row(CH_W), per_row(NODE_W));
+        let rows = |count: usize, per: usize| count.div_ceil(per).max(1);
+        let block_h = |count: usize, per: usize, row: f32| rows(count, per) as f32 * (row + GAP) - GAP;
+        let bus_block = block_h(bus_count, bus_per, bus_row);
+        let ch_block = block_h(ch_count, ch_per, ch_row);
+        let needed = master_h + RISE + bus_block + RISE + ch_block + 8.0;
         let height = needed.max(ui.available_height() - 12.0);
         let (area, background) = ui.allocate_exact_size(vec2(width, height), Sense::drag());
         let painter = ui.painter().clone();
@@ -207,20 +201,26 @@ impl WinteriaApp {
         let master = Rect::from_min_size(pos2(middle - NODE_W * 0.5, area.top() + 4.0),
             vec2(NODE_W, ease(("node_master_h", 0), master_h)));
         let bus_y = area.top() + 4.0 + master_h + RISE + spare_h * 0.4;
-        let ch_y = area.bottom() - ch_row - 4.0;
-        let row_left = |count: usize, w: f32| (middle - area.left() - row_w(count, w) * 0.5).max(8.0);
-        let bus_left = row_left(bus_count, NODE_W);
-        let ch_left = row_left(ch_count, CH_W);
+        let ch_y = area.bottom() - ch_block - 4.0;
+        let row_left = |count: usize, per: usize, w: f32| (middle - area.left() - row_w(count.min(per), w) * 0.5).max(8.0);
+        // the n-th card of a wrapped row: its left edge and its top, relative to the board
+        let place = |n: usize, count: usize, per: usize, w: f32, row: f32| {
+            (row_left(count, per, w) + (n % per) as f32 * (w + GAP), (n / per) as f32 * (row + GAP))
+        };
         let bus_rects: Vec<(usize, Rect)> = buses.iter().enumerate().map(|(n, &insert)| {
-            (insert, Rect::from_min_size(pos2(area.left() + ease(("node_bus_x", insert), bus_left + n as f32 * (NODE_W + GAP)), bus_y),
+            let (x, y) = place(n, bus_count, bus_per, NODE_W, bus_row);
+            (insert, Rect::from_min_size(pos2(area.left() + ease(("node_bus_x", insert), x), bus_y + ease(("node_bus_y", insert), y)),
                 vec2(NODE_W, ease(("node_bus_h", insert), bus_h(insert)))))
         }).collect();
         let ch_rects: Vec<(usize, Rect)> = channels.iter().enumerate().map(|(n, &insert)| {
-            (insert, Rect::from_min_size(pos2(area.left() + ease(("node_ch_x", insert), ch_left + n as f32 * (CH_W + GAP)), ch_y),
+            let (x, y) = place(n, ch_count, ch_per, CH_W, ch_row);
+            (insert, Rect::from_min_size(pos2(area.left() + ease(("node_ch_x", insert), x), ch_y + ease(("node_ch_y", insert), y)),
                 vec2(CH_W, ease(("node_ch_h", insert), ch_h(insert)))))
         }).collect();
-        let add_bus = Rect::from_min_size(pos2(area.left() + bus_left + buses.len() as f32 * (NODE_W + GAP), bus_y), vec2(NODE_W, add_h));
-        let add_ch = Rect::from_min_size(pos2(area.left() + ch_left + channels.len() as f32 * (CH_W + GAP), ch_y), vec2(CH_W, add_h));
+        let (bx, by) = place(buses.len(), bus_count, bus_per, NODE_W, bus_row);
+        let add_bus = Rect::from_min_size(pos2(area.left() + bx, bus_y + by), vec2(NODE_W, add_h));
+        let (cx, cy) = place(channels.len(), ch_count, ch_per, CH_W, ch_row);
+        let add_ch = Rect::from_min_size(pos2(area.left() + cx, ch_y + cy), vec2(CH_W, add_h));
         let port_out = |r: Rect| pos2(r.center().x, r.top());
         let port_in = |r: Rect| pos2(r.center().x, r.bottom());
         let target_of = |insert: Option<usize>| insert.and_then(|i| bus_rects.iter().find(|(n, _)| *n == i)).map_or(master, |(_, r)| *r);

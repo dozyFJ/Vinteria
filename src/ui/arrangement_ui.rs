@@ -2142,7 +2142,7 @@ fn timeline(ui: &mut Ui, project: &mut Project, st: &mut ArrState, shared: &Shar
             return;
         }
         // keys: 1 select, 2 cut, Ctrl+D duplicate the selected clips, Delete removes them, Ctrl+A selects all, Esc clears
-        if !ui.ctx().wants_keyboard_input() && !super::roll_ui::roll_has_focus(ui.ctx()) {
+        if !ui.ctx().wants_keyboard_input() && !super::roll_ui::roll_has_focus(ui.ctx()) && !super::mobile::drum_has_keys(ui.ctx()) {
             let (k1, k2, kd, kdel, ka, kesc) = ui.input_mut(|i| {
                 (
                     i.consume_key(egui::Modifiers::NONE, egui::Key::Num1),

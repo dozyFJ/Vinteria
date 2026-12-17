@@ -206,11 +206,12 @@ pub(super) fn show(app: &mut WinteriaApp, ui: &mut Ui) {
             let last_id = egui::Id::new("updater_last_check");
             let last: f64 = ui.ctx().data(|d| d.get_temp(last_id)).unwrap_or(-1.0e9);
             let cur = app.updater.get();
-            if now - last > 600.0 && matches!(cur, UpState::Idle | UpState::Latest | UpState::Error(_)) {
+            let auto = crate::updater::auto_enabled();
+            if auto && now - last > 600.0 && matches!(cur, UpState::Idle | UpState::Latest | UpState::Error(_)) {
                 ui.ctx().data_mut(|d| d.insert_temp(last_id, now));
                 app.updater.check(orig.clone());
             }
-            if matches!(cur, UpState::Available(_)) {
+            if auto && matches!(cur, UpState::Available(_)) {
                 app.updater.download(orig.clone());
             }
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(5));

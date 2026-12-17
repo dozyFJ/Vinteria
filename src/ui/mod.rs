@@ -295,6 +295,8 @@ pub struct WinteriaApp {
     redo: Vec<Arc<Project>>,
     last_undo: web_time::Instant,
     undo_skip: bool,
+    /// our save window, while it is open
+    save_sheet: Option<mobile::SaveSheet>,
     /// the Piano Roll page exists only after a MIDI track (or a Channel Rack sound) was picked
     roll_tab: bool,
     /// recently opened / saved projects (persisted in recent_projects.txt) and the project browser window
@@ -433,6 +435,7 @@ impl WinteriaApp {
             redo: vec![],
             last_undo: web_time::Instant::now(),
             undo_skip: false,
+            save_sheet: None,
             roll_tab: false,
             recent: std::fs::read_to_string("recent_projects.txt").map(|t| t.lines().map(PathBuf::from).filter(|p| p.exists()).collect()).unwrap_or_default(),
             show_projects: false,
@@ -1277,12 +1280,13 @@ impl WinteriaApp {
     }
 
     fn save_project(&mut self, save_as: bool) {
-        let path = if save_as || self.path.is_none() {
-            rfd::FileDialog::new().add_filter("Winteria DAW project (*.w3d)", &["w3d"]).set_directory(hub_dir()).set_file_name(format!("{}.w3d", self.project.name)).save_file()
-        } else {
-            self.path.clone()
-        };
-        let Some(mut path) = path else { return };
+        match self.path.clone() {
+            Some(path) if !save_as => self.save_to(path),
+            _ => self.save_sheet = Some(mobile::SaveSheet::new(&self.project.name, hub_dir())),
+        }
+    }
+
+    fn save_to(&mut self, mut path: PathBuf) {
         if path.extension().is_none() {
             path.set_extension("w3d");
         }
@@ -1472,7 +1476,9 @@ impl WinteriaApp {
         }
         // the Playlist's key commands (select all, duplicate, quantize, repeat...) are off while the piano roll has the keyboard
         let arr_keys = self.main == Tab::Arrangement && !roll_ui::roll_has_focus(ctx)
-            && (!self.is_mobile() || self.m_sec == 0);
+            && (!self.is_mobile() || self.m_sec == 0)
+            // the Drum Rack takes the editing keys while the pointer is over it
+            && !mobile::drum_has_keys(ctx);
         // one window at a time: while the piano roll has the keyboard the Playlist keeps no selected clips, and the other way round
         if roll_ui::roll_has_focus(ctx) {
             if !self.arr.sel.is_empty() {
@@ -1482,6 +1488,8 @@ impl WinteriaApp {
         } else if !self.arr.sel.is_empty() {
             self.roll.clear_selection();
         }
+        // while the Drum Rack's 4×4 pads are on screen the letter keys play them, not the piano
+        let pads_live = ctx.data(|d| d.get_temp::<u64>(egui::Id::new(mobile::PAD_KEYS))).is_some_and(|frame| frame + 2 >= ctx.cumulative_pass_nr());
         let events = ctx.input(|i| i.events.clone());
         for ev in events {
             let egui::Event::Key { key, pressed, repeat, modifiers, .. } = ev else { continue };
@@ -1592,7 +1600,7 @@ impl WinteriaApp {
                 continue;
             }
             // Playlist: arrows nudge the selected clips by the grid, Alt+2 / 3 / 4 / 6 / 8 cut them into equal parts
-            if pressed && arr_keys {
+            if pressed && arr_keys && !ctx.data(|d| d.get_temp::<bool>(egui::Id::new("album_view_session"))).unwrap_or(false) {
                 let ids = self.arr.selection();
                 if !ids.is_empty() {
                     let snap = self.arr.snap.max(6) as i64;
@@ -1656,6 +1664,12 @@ impl WinteriaApp {
                 self.octave = (self.octave - 1).max(0);
             } else if pressed && key == Key::Equals {
                 self.octave = (self.octave + 1).min(8);
+            } else if grid && !modifiers.any() && session_ui::pad_letter(key).is_some() {
+                // in the Live Grid the letter keys launch pads, not piano notes
+            } else if let Some(pad) = mobile::pad_key(key).filter(|_| pads_live && !modifiers.command && !modifiers.alt && !modifiers.shift) {
+                if pressed && !repeat {
+                    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<usize>>(egui::Id::new(mobile::PAD_QUEUE)).push(pad));
+                }
             } else if let Some(semi) = key_semitone(key) {
                 if pressed && !self.key_held.contains_key(&key) {
                     let pitch = (12 * (self.octave + 1) + semi).clamp(0, 127) as u8;
@@ -2526,6 +2540,7 @@ impl eframe::App for WinteriaApp {
             return;
         }
         paint_glass_background(ctx);
+        self.save_sheet_ui(ctx);
         self.audio.keep_alive();
         #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
         self.screen_record_tick(ctx);

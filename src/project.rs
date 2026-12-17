@@ -380,6 +380,12 @@ pub struct Project {
     pub insert_roles: Vec<u8>,
     /// effect chain of every mixer insert
     pub insert_fx: Vec<Vec<crate::fx::FxSlot>>,
+    /// how many pads the Drum Rack shows (5..=16)
+    #[serde(default = "base_pads")]
+    pub pad_count: usize,
+    /// per pad: its name, and for the added pads (6th and on) also their sound, level, pan and output
+    #[serde(default)]
+    pub pads: Vec<Pad>,
     /// effect chain of the master bus (after the master volume, before the limiter)
     pub master_chain: Vec<crate::fx::FxSlot>,
     /// VST3 / VST2 / CLAP effects on the finished mix, in order
@@ -390,9 +396,39 @@ pub struct Project {
 /// How many mixer channels a project has from the start.
 const DEFAULT_CHANNELS: usize = 9;
 
+fn base_pads() -> usize { NUM_DRUMS }
+
+/// A pad of the Drum Rack. The five first pads keep level, pan, mute and output on their mixer channel;
+/// for them only the name here is used.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pad {
+    #[serde(default)]
+    pub name: String,
+    /// the built-in sound it plays while it has no sample: 0 Kick .. 4 Perc
+    #[serde(default)]
+    pub kind: u8,
+    #[serde(default)]
+    pub mute: bool,
+    #[serde(default)]
+    pub solo: bool,
+    #[serde(default = "pad_volume")]
+    pub volume: f32,
+    #[serde(default)]
+    pub pan: f32,
+    /// `Some(i)`: plays into mixer insert `i` instead of the master
+    #[serde(default)]
+    pub out: Option<usize>,
+}
+
+fn pad_volume() -> f32 { 0.8 }
+
+impl Default for Pad {
+    fn default() -> Self { Pad { name: String::new(), kind: 4, mute: false, solo: false, volume: 0.8, pan: 0.0, out: None } }
+}
+
 impl Default for Project {
     fn default() -> Self {
-        Project {
+        let mut project = Project {
             name: "Untitled".into(),
             scenes: vec![Scene { name: "Pattern 1".into(), arrangement: Arrangement::default(), main: false }],
             active_scene: 0,
@@ -427,13 +463,18 @@ impl Default for Project {
             delay_feedback: 0.4,
             delay_return: 0.35,
             master_fx: MasterFx::default(),
-            drum_samples: vec![None; NUM_DRUMS],
-            drum_fx: vec![SampleFx::default(); NUM_DRUMS],
+            drum_samples: vec![None; crate::sequencer::MAX_PADS],
+            drum_fx: vec![SampleFx::default(); crate::sequencer::MAX_PADS],
+            pad_count: NUM_DRUMS,
+            pads: vec![Pad::default(); crate::sequencer::MAX_PADS],
             insert_fx: vec![vec![]; crate::mixer::NUM_INSERTS],
             insert_roles: Vec::new(),
             master_chain: vec![],
             master_plugins: vec![],
-        }
+        };
+        // the node mixer's nine channels and its bus are there from the start, as a loaded project has them
+        project.ensure_insert_roles();
+        project
     }
 }
 
@@ -446,6 +487,76 @@ struct FileWrapper {
 
 impl Project {
     /// Track-local effect automation needs a mixer insert dedicated to that track.
+    /// The name of a pad: the one given to it, else "Kick" … "Perc" for the first five and "Пэд 6" … after them.
+    pub fn pad_name(&self, lane: usize) -> String {
+        match self.pads.get(lane).map(|p| p.name.trim()).filter(|n| !n.is_empty()) {
+            Some(name) => name.to_owned(),
+            None => DRUM_NAMES.get(lane).map_or_else(|| format!("Пэд {}", lane + 1), |n| n.to_string()),
+        }
+    }
+
+    /// Mute, solo, level and pan of a pad, wherever they are kept.
+    pub fn pad_mix(&self, lane: usize) -> (bool, bool, f32, f32) {
+        if lane < NUM_DRUMS {
+            let c = &self.channels[lane];
+            (c.mute, c.solo, c.volume, c.pan)
+        } else {
+            let p = &self.pads[lane];
+            (p.mute, p.solo, p.volume, p.pan)
+        }
+    }
+
+    pub fn set_pad_mix(&mut self, lane: usize, mix: (bool, bool, f32, f32)) {
+        if lane < NUM_DRUMS {
+            let c = &mut self.channels[lane];
+            (c.mute, c.solo, c.volume, c.pan) = mix;
+        } else if let Some(p) = self.pads.get_mut(lane) {
+            (p.mute, p.solo, p.volume, p.pan) = mix;
+        }
+    }
+
+    /// The mixer insert a pad plays into, `None` for the master.
+    pub fn pad_out(&self, lane: usize) -> Option<usize> {
+        if lane < NUM_DRUMS { self.channels[lane].output } else { self.pads.get(lane).and_then(|p| p.out) }
+    }
+
+    pub fn set_pad_out(&mut self, lane: usize, out: Option<usize>) {
+        if lane < NUM_DRUMS { self.channels[lane].output = out; } else if let Some(p) = self.pads.get_mut(lane) { p.out = out; }
+    }
+
+    /// A new pad after the last one; its steps start empty. Returns its lane.
+    pub fn add_pad(&mut self) -> Option<usize> {
+        if self.pad_count >= crate::sequencer::MAX_PADS { return None; }
+        let lane = self.pad_count;
+        self.pad_count += 1;
+        self.pads[lane] = Pad::default();
+        self.drum_samples[lane] = None;
+        self.drum_fx[lane] = SampleFx::default();
+        for p in self.patterns.iter_mut() {
+            p.drums.resize(crate::sequencer::MAX_PADS, vec![]);
+            p.drums[lane] = vec![Step::default(); MAX_STEPS];
+        }
+        Some(lane)
+    }
+
+    /// Takes an added pad (6th and on) away; the pads after it move up one place.
+    pub fn remove_pad(&mut self, lane: usize) {
+        if lane < NUM_DRUMS || lane >= self.pad_count { return; }
+        let last = self.pad_count - 1;
+        for p in self.patterns.iter_mut() {
+            p.drums.resize(crate::sequencer::MAX_PADS, vec![]);
+            p.drums[lane..=last].rotate_left(1);
+            p.drums[last] = vec![Step::default(); MAX_STEPS];
+        }
+        self.pads[lane..=last].rotate_left(1);
+        self.pads[last] = Pad::default();
+        self.drum_samples[lane..=last].rotate_left(1);
+        self.drum_samples[last] = None;
+        self.drum_fx[lane..=last].rotate_left(1);
+        self.drum_fx[last] = SampleFx::default();
+        self.pad_count -= 1;
+    }
+
     /// A project without roles (new, or from before them) starts with nine channels ready in the node mixer.
     pub fn ensure_insert_roles(&mut self) {
         use crate::mixer::{ROLE_CHANNEL, ROLE_FREE};
@@ -846,7 +957,7 @@ impl Project {
         }
         for p in &mut self.patterns {
             p.length_steps = if p.length_steps == 0 { 16 } else { p.length_steps.min(MAX_STEPS as u32) };
-            p.drums.resize(NUM_DRUMS, vec![]);
+            p.drums.resize(crate::sequencer::MAX_PADS, vec![]);
             for l in &mut p.drums {
                 l.resize(MAX_STEPS, Step::default());
             }
@@ -871,8 +982,14 @@ impl Project {
             let to = crate::mixer::insert_target(&self.channels, i);
             self.channels[crate::mixer::NUM_CH + i].output = to;
         }
-        self.drum_samples.resize(NUM_DRUMS, None);
-        self.drum_fx.resize(NUM_DRUMS, SampleFx::default());
+        self.drum_samples.resize(crate::sequencer::MAX_PADS, None);
+        self.drum_fx.resize(crate::sequencer::MAX_PADS, SampleFx::default());
+        self.pads.resize(crate::sequencer::MAX_PADS, Pad::default());
+        self.pad_count = self.pad_count.clamp(NUM_DRUMS, crate::sequencer::MAX_PADS);
+        for pad in self.pads.iter_mut() {
+            pad.out = pad.out.filter(|&o| o < NUM_INSERTS);
+            pad.kind = pad.kind.min(NUM_DRUMS as u8 - 1);
+        }
         for arr in std::iter::once(&mut self.arrangement).chain(self.scenes.iter_mut().map(|s| &mut s.arrangement)) {
             arr.ensure_tracks();
             for t in &mut arr.tracks {
@@ -1058,12 +1175,13 @@ impl Project {
     pub fn split_pattern_by_channel(&mut self, idx: usize, place: bool, repeat: u32) -> usize {
         let src = self.patterns[idx].clone();
         let mut parts: Vec<(String, Pattern, Option<Track>)> = Vec::new();
-        for lane in 0..NUM_DRUMS {
+        for lane in 0..src.drums.len().min(self.pad_count) {
             if src.drums[lane].iter().any(|s| s.on) {
-                let mut p = Pattern::new(&format!("{} - {}", src.name, DRUM_NAMES[lane]), src.length_steps);
+                let name = self.pad_name(lane);
+                let mut p = Pattern::new(&format!("{} - {}", src.name, name), src.length_steps);
                 p.clip_only = true;
                 p.drums[lane] = src.drums[lane].clone();
-                parts.push((DRUM_NAMES[lane].to_string(), p, None));
+                parts.push((name, p, None));
             }
         }
         for t in Track::ALL {
@@ -1182,7 +1300,7 @@ impl Project {
     pub fn spread_clips_over_tracks(&mut self) {
         use crate::arrangement::TrackKind;
         let old: Vec<Clip> = std::mem::take(&mut self.arrangement.clips);
-        let mut order: Vec<String> = DRUM_NAMES.iter().map(|s| s.to_string()).collect();
+        let mut order: Vec<String> = (0..self.pad_count).map(|lane| self.pad_name(lane)).collect();
         order.extend(Track::ALL.iter().map(|t| t.name().to_string()));
         let mut parts: std::collections::HashMap<(usize, String), usize> = std::collections::HashMap::new();
         let mut lanes: std::collections::HashMap<String, (usize, Option<Track>)> = std::collections::HashMap::new();
@@ -1193,12 +1311,13 @@ impl Project {
             }
             let src = self.patterns[clip.pattern].clone();
             let mut found: Vec<(String, Pattern, Option<Track>)> = vec![];
-            for lane in 0..NUM_DRUMS {
+            for lane in 0..src.drums.len().min(self.pad_count) {
                 if src.drums[lane].iter().any(|s| s.on) {
-                    let mut q = Pattern::new(&format!("{} - {}", src.name, DRUM_NAMES[lane]), src.length_steps);
+                    let name = self.pad_name(lane);
+                    let mut q = Pattern::new(&format!("{} - {}", src.name, name), src.length_steps);
                 q.clip_only = true;
                     q.drums[lane] = src.drums[lane].clone();
-                    found.push((DRUM_NAMES[lane].to_string(), q, None));
+                    found.push((name, q, None));
                 }
             }
             for t in Track::ALL {

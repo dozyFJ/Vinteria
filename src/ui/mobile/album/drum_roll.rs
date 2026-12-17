@@ -102,10 +102,13 @@ impl WinteriaApp {
                 theme::ROLL_LINE().gamma_multiply(if beat { 1.0 } else { 0.5 })));
         }
 
+        // a name card left of the keys, when there is room for one
         let title = Rect::from_min_max(pos2(area.left() + 3.0, area.top() + 3.0), pos2(keys.left() - 4.0, area.bottom() - 3.0));
-        p.rect_filled(title, rr(7.0), lane_card(color, 0.16));
-        p.text(title.center() - vec2(0.0, 9.0), Align2::CENTER_CENTER, DRUM_NAMES[lane], FontId::proportional(fs(12.0)), ink());
-        p.text(title.center() + vec2(0.0, 9.0), Align2::CENTER_CENTER, "по нотам", FontId::proportional(fs(10.0)), muted());
+        if title.width() > 40.0 {
+            p.rect_filled(title, rr(7.0), lane_card(color, 0.16));
+            p.text(title.center() - vec2(0.0, 9.0), Align2::CENTER_CENTER, self.project.pad_name(lane), FontId::proportional(fs(12.0)), ink());
+            p.text(title.center() + vec2(0.0, 9.0), Align2::CENTER_CENTER, "по нотам", FontId::proportional(fs(10.0)), muted());
+        }
 
         // the hits
         let pattern = self.project.current_pattern;

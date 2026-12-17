@@ -6,6 +6,8 @@ use crate::sequencer::{DRUM_NAMES, NUM_DRUMS, TICKS_PER_STEP};
 use egui::{Align2, FontId, Frame, Margin, Painter, Pos2, Rect, Response, RichText, Sense, Shape, Ui};
 pub(in crate::ui) mod album;
 pub(in crate::ui) use album::rail_slider;
+pub(in crate::ui) use album::save_sheet::SaveSheet;
+pub(in crate::ui) use album::{drum_has_keys, pad_key, PAD_KEYS, PAD_QUEUE};
 
 const TOUCH: f32 = 44.0;
 const GRID_VALUES: [(u32, &str); 6] = [
@@ -2583,6 +2585,11 @@ impl WinteriaApp {
                         }
                         if drawer_row(ui, Icon::Wave, "Звук и MIDI", false).clicked() { self.show_audio = true; close = true; }
                         if drawer_row(ui, Icon::Repeat, &self.album_update_label(ctx), false).clicked() { self.album_update_click(); }
+                        // automatic updates can be switched off: then nothing is fetched unless asked for above
+                        let auto = crate::updater::auto_enabled();
+                        if drawer_row(ui, Icon::Settings, if auto { "Автообновление: вкл · выключить" } else { "Автообновление: выкл · включить" }, !auto)
+                            .on_hover_text("Выключено: программа сама не ищет и не скачивает новые версии. Проверить вручную можно строкой выше")
+                            .clicked() { crate::updater::set_auto(!auto); }
                         ui.separator();
                         if drawer_row(ui, Icon::Layout, "Все проекты", false).clicked() { self.m_leave_studio(ctx); close = true; }
                         return;

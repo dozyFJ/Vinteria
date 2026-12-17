@@ -8,6 +8,9 @@ pub const TICKS_PER_BAR: u32 = PPQ * 4;
 pub const MAX_STEPS: usize = 256;
 pub const NUM_DRUMS: usize = 5;
 pub const DRUM_NAMES: [&str; NUM_DRUMS] = ["Kick", "Snare", "Clap", "Hi-Hat", "Perc"];
+/// The Drum Rack holds up to this many pads: the five first ones play through the drum channels of the mixer,
+/// the ones added after them have their own level, pan and output (`Project::pads`).
+pub const MAX_PADS: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Step {
@@ -73,7 +76,7 @@ impl Pattern {
         Pattern {
             name: name.to_string(),
             length_steps,
-            drums: vec![vec![Step::default(); MAX_STEPS]; NUM_DRUMS],
+            drums: vec![vec![Step::default(); MAX_STEPS]; MAX_PADS],
             notes: Vec::new(),
             clip_only: false,
         }
