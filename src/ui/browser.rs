@@ -77,7 +77,7 @@ pub fn pool_for(project: &mut Project, lib: &mut Library, path: &std::path::Path
 
 /// WAV files dropped from the OS file manager onto the window this frame.
 pub fn dropped_wavs(ctx: &egui::Context) -> Vec<PathBuf> {
-    ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).filter(|p| p.extension().map(|x| x.eq_ignore_ascii_case("wav")).unwrap_or(false)).collect())
+    ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).filter(|p| crate::project::is_audio(p)).collect())
 }
 
 pub struct Ctx<'a> {

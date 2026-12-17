@@ -15,6 +15,7 @@ pub enum Inst {
     Wavetable,
     Analog,
     Sampler,
+    Prism,
 }
 
 impl Inst {
@@ -25,6 +26,7 @@ impl Inst {
             Inst::Wavetable => "Winteria Synth",
             Inst::Analog => "Analog",
             Inst::Sampler => "808 Sampler",
+            Inst::Prism => "Prism",
         }
     }
     pub fn subtitle(self) -> &'static str {
@@ -34,6 +36,7 @@ impl Inst {
             Inst::Wavetable => "Serum-style wavetable synth",
             Inst::Analog => "Diva-style analog synth",
             Inst::Sampler => "plays an 808 sample from the pack on every key",
+            Inst::Prism => "additive synth, 256 harmonics",
         }
     }
     pub fn from_track(t: Track) -> Inst {
@@ -44,6 +47,7 @@ impl Inst {
             Track::Analog => Inst::Analog,
             Track::Drums => Inst::Poly,
             Track::Sampler => Inst::Sampler,
+            Track::Prism => Inst::Prism,
         }
     }
     pub fn track(self) -> Track {
@@ -53,6 +57,7 @@ impl Inst {
             Inst::Wavetable => Track::Wavetable,
             Inst::Analog => Track::Analog,
             Inst::Sampler => Track::Sampler,
+            Inst::Prism => Track::Prism,
         }
     }
 }
@@ -146,6 +151,7 @@ pub fn show_mobile(ui: &mut Ui, project: &mut Project, inst: &mut Inst, lane: us
                 Inst::Wavetable => wavetable_panel(ui, project),
                 Inst::Analog => analog_panel(ui, project),
                 Inst::Sampler => sampler_panel(ui, project, lane),
+                Inst::Prism => prism_panel(ui, project),
             }
         });
         ui.data_mut(|d| d.remove::<bool>(egui::Id::new("inst_mobile_layout")));
@@ -171,6 +177,21 @@ struct Preset {
 const CATS: [&str; 13] = ["All", "Bass", "Lead", "Pad", "Keys", "Guitar", "Wind", "Hardbass", "Funk", "House", "Pluck", "Strings", "Bell"];
 
 const PRESETS: &[Preset] = &[
+    Preset { cat: "Pluck", name: "Prism Glass Pluck", engine: Track::Prism, key: "Glass Pluck" },
+    Preset { cat: "Pad", name: "Prism Silk Pad", engine: Track::Prism, key: "Silk Pad" },
+    Preset { cat: "Bell", name: "Prism Comb Bell", engine: Track::Prism, key: "Comb Bell" },
+    Preset { cat: "Bass", name: "Prism Deep Sub", engine: Track::Prism, key: "Deep Sub" },
+    Preset { cat: "Bass", name: "Prism Reso Bass", engine: Track::Prism, key: "Reso Bass" },
+    Preset { cat: "Lead", name: "Prism Hollow Lead", engine: Track::Prism, key: "Hollow Lead" },
+    Preset { cat: "Keys", name: "Prism Drawbar", engine: Track::Prism, key: "Drawbar" },
+    Preset { cat: "Bell", name: "Prism Stretched Bell", engine: Track::Prism, key: "Stretched Bell" },
+    Preset { cat: "Lead", name: "Prism Bright Saw", engine: Track::Prism, key: "Bright Saw" },
+    Preset { cat: "Lead", name: "Prism Vowel Lead", engine: Track::Prism, key: "Vowel Lead" },
+    Preset { cat: "Pad", name: "Prism Air Pad", engine: Track::Prism, key: "Air Pad" },
+    Preset { cat: "Pluck", name: "Prism Comb Pluck", engine: Track::Prism, key: "Comb Pluck" },
+    Preset { cat: "Keys", name: "Prism Square Keys", engine: Track::Prism, key: "Square Keys" },
+    Preset { cat: "Pad", name: "Prism Notch Sweep", engine: Track::Prism, key: "Notch Sweep" },
+    Preset { cat: "Bass", name: "Prism Wobble Bass", engine: Track::Prism, key: "Wobble Bass" },
     Preset { cat: "Guitar", name: "Acoustic Guitar", engine: Track::Wavetable, key: "Acoustic Guitar" },
     Preset { cat: "Guitar", name: "Nylon Guitar", engine: Track::Wavetable, key: "Nylon Guitar" },
     Preset { cat: "Guitar", name: "Clean Electric", engine: Track::Wavetable, key: "Clean Electric" },
@@ -274,12 +295,13 @@ pub fn presets_of(t: Track) -> Vec<&'static str> {
 /// Put the synth settings of track `lane` where the panels edit them (the project fields), or back: calling it twice is a no-op.
 /// This is how every track gets an independent plugin without the panels knowing about tracks.
 pub fn swap_lane_params(project: &mut Project, lane: usize) {
-    let Project { synth, bass, wt, analog, arrangement, .. } = project;
+    let Project { synth, bass, wt, analog, prism, arrangement, .. } = project;
     if let Some(t) = arrangement.tracks.get_mut(lane).filter(|t| t.snd.own) {
         std::mem::swap(synth, &mut t.snd.synth);
         std::mem::swap(bass, &mut t.snd.bass);
         std::mem::swap(wt, &mut t.snd.wt);
         std::mem::swap(analog, &mut t.snd.analog);
+        std::mem::swap(prism, &mut t.snd.prism);
     }
 }
 
@@ -311,6 +333,7 @@ fn apply_preset(project: &mut Project, p: &Preset) {
         Track::Synth => project.synth = SynthParams::preset(p.key),
         Track::Wavetable => project.wt = WavetableParams::preset(p.key),
         Track::Analog => project.analog = AnalogParams::preset(p.key),
+        Track::Prism => project.prism = PrismParams::preset(p.key),
         Track::Bass808 => project.bass = Bass808Params::preset(p.key),
         _ => {}
     }
@@ -318,7 +341,7 @@ fn apply_preset(project: &mut Project, p: &Preset) {
 
 /// Render a short dry audition independently of song playback and track effects.
 pub(super) fn preset_preview(track: Track, name: &str) -> Option<crate::project::SampleData> {
-    use crate::instruments::{analog::AnalogSynth, bass808::Bass808, synth::Synth, wavetable::WtSynth};
+    use crate::instruments::{analog::AnalogSynth, bass808::Bass808, prism::PrismSynth, synth::Synth, wavetable::WtSynth};
 
     let preset = PRESETS.iter().find(|p| p.engine == track && p.name == name)?;
     let pitch = match (track, preset.cat) {
@@ -357,6 +380,11 @@ pub(super) fn preset_preview(track: Track, name: &str) -> Option<crate::project:
             let mut voice = AnalogSynth::new();
             voice.note_on(pitch, velocity, u64::MAX);
             render_voice!(voice, AnalogParams::preset(preset.key), voice.note_off(pitch));
+        }
+        Track::Prism => {
+            let mut voice = PrismSynth::new();
+            voice.note_on(pitch, velocity, u64::MAX);
+            render_voice!(voice, PrismParams::preset(preset.key), voice.note_off(pitch));
         }
         Track::Synth => {
             let mut voice = Synth::new();
@@ -453,6 +481,7 @@ fn show_engine(ui: &mut Ui, project: &mut Project, inst: &mut Inst, lane: usize)
         Inst::Wavetable => wavetable_panel(ui, project),
         Inst::Analog => analog_panel(ui, project),
         Inst::Sampler => sampler_panel(ui, project, lane),
+        Inst::Prism => prism_panel(ui, project),
     });
 }
 
@@ -972,6 +1001,116 @@ fn analog_panel(ui: &mut Ui, project: &mut Project) {
         });
     });
     let _ = Rect::NOTHING;
+}
+
+/// Prism: the additive synth. A picture of the harmonics on top (what the filters let through), then timbre, the two
+/// harmonic filters, envelopes and the LFO.
+fn prism_panel(ui: &mut Ui, project: &mut Project) {
+    let p = &mut project.prism;
+    frame().show(ui, |ui| {
+        ui.set_width(fit_w(ui, 760.0));
+        ui.vertical(|ui| {
+            row(ui, |ui| {
+                ui.label(egui::RichText::new("PRISM").color(TEAL()).strong().size(15.0));
+                ui.label(egui::RichText::new(par("additive: up to 256 harmonics, filters shape every harmonic")).color(DIM()));
+            });
+            row(ui, |ui| {
+                ui.label(par("Presets:"));
+                ui.menu_button(par("Program"), |ui| {
+                    for (label, key) in std::iter::once(("Init", "Init")).chain(PRESETS.iter().filter(|x| x.engine == Track::Prism).map(|x| (x.name, x.key))) {
+                        if ui.button(label).clicked() {
+                            *p = PrismParams::preset(key);
+                            ui.close_menu();
+                        }
+                    }
+                });
+            });
+            let w = fit_w(ui, 740.0);
+            prism_spectrum(ui, p, w);
+            section_label(ui, "HARMONICS");
+            row(ui, |ui| {
+                knob(ui, "Count", &mut p.partials, 1.0, 256.0, true, |x| format!("{x:.0}"));
+                lin_knob(ui, "Tilt", &mut p.tilt, -24.0, 6.0, "dB");
+                lin_knob(ui, "Odd/Even", &mut p.odd_even, -1.0, 1.0, "");
+                lin_knob(ui, "Stretch", &mut p.stretch, -1.0, 1.0, "");
+                lin_knob(ui, "Pluck", &mut p.pluck, 0.0, 1.0, "");
+            });
+            for (title, f) in [("FILTER 1", &mut p.f1), ("FILTER 2", &mut p.f2)] {
+                section_label(ui, title);
+                row(ui, |ui| {
+                    for k in PrismFilter::ALL {
+                        ui.selectable_value(&mut f.kind, k, par(k.name()));
+                    }
+                });
+                row(ui, |ui| {
+                    log_knob(ui, "Cutoff", &mut f.cutoff, 30.0, 18000.0);
+                    lin_knob(ui, "Res", &mut f.res, 0.0, 1.0, "");
+                    lin_knob(ui, "Width", &mut f.width, 0.03, 2.0, "oct");
+                    lin_knob(ui, "Slope", &mut f.slope, 3.0, 60.0, "dB");
+                    lin_knob(ui, "Env amt", &mut f.env_amt, -6.0, 6.0, "oct");
+                });
+            }
+            row_top(ui, |ui| {
+                ui.vertical(|ui| {
+                    section_label(ui, "AMP ENV");
+                    row(ui, |ui| {
+                        time_knob(ui, "A", &mut p.attack, 0.001, 4.0);
+                        time_knob(ui, "D", &mut p.decay, 0.005, 6.0);
+                        lin_knob(ui, "S", &mut p.sustain, 0.0, 1.0, "");
+                        time_knob(ui, "R", &mut p.release, 0.005, 8.0);
+                    });
+                });
+                ui.add_space(14.0);
+                ui.vertical(|ui| {
+                    section_label(ui, "FILTER ENV");
+                    row(ui, |ui| {
+                        time_knob(ui, "A", &mut p.f_attack, 0.001, 4.0);
+                        time_knob(ui, "D", &mut p.f_decay, 0.005, 6.0);
+                        lin_knob(ui, "S", &mut p.f_sustain, 0.0, 1.0, "");
+                        time_knob(ui, "R", &mut p.f_release, 0.005, 8.0);
+                    });
+                });
+            });
+            section_label(ui, "LFO / VOICE");
+            row(ui, |ui| {
+                lin_knob(ui, "LFO rate", &mut p.lfo_rate, 0.05, 20.0, "Hz");
+                lin_knob(ui, "LFO depth", &mut p.lfo_depth, 0.0, 4.0, "oct");
+                lin_knob(ui, "Key track", &mut p.keytrack, 0.0, 1.0, "");
+                lin_knob(ui, "Velocity", &mut p.vel_sens, 0.0, 1.0, "");
+                lin_knob(ui, "Semi", &mut p.semi, -24.0, 24.0, "");
+                lin_knob(ui, "Fine", &mut p.fine, -100.0, 100.0, "c");
+                knob(ui, "Glide", &mut p.glide_ms, 0.0, 500.0, false, |x| format!("{x:.0}ms"));
+                lin_knob(ui, "Volume", &mut p.volume, 0.0, 1.5, "");
+            });
+        });
+    });
+}
+
+/// The harmonics of a C3 as bars on a log frequency axis, the cutoffs as thin lines.
+fn prism_spectrum(ui: &mut Ui, p: &PrismParams, w: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 90.0), Sense::hover());
+    let pt = ui.painter_at(rect);
+    pt.rect_filled(rect, rr(6.0), INSET());
+    let span = (20000.0f32 / 30.0).ln();
+    let x_of = |hz: f32| rect.left() + 4.0 + ((hz.max(30.0) / 30.0).ln() / span).clamp(0.0, 1.0) * (rect.width() - 8.0);
+    for f in [&p.f1, &p.f2] {
+        if f.kind != PrismFilter::Off {
+            let x = x_of(f.cutoff);
+            pt.line_segment([pos2(x, rect.top() + 4.0), pos2(x, rect.bottom() - 4.0)], Stroke::new(1.0, TEAL().linear_multiply(0.45)));
+        }
+    }
+    let base = rect.bottom() - 4.0;
+    let h = rect.height() - 10.0;
+    for (freq, g) in p.spectrum(130.81) {
+        // 60 dB of range
+        let db = 20.0 * g.max(1e-6).log10();
+        let t = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        if t <= 0.0 {
+            continue;
+        }
+        let x = x_of(freq);
+        pt.line_segment([pos2(x, base), pos2(x, base - t * h)], Stroke::new(1.6, TEAL_HI().linear_multiply(0.35 + 0.65 * t)));
+    }
 }
 
 #[cfg(test)]

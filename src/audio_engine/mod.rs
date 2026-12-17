@@ -11,6 +11,7 @@ use crate::effects::{Biquad, Compressor, Delay, Limiter};
 use crate::instruments::bass808::Bass808;
 use crate::instruments::drums::DrumLane;
 use crate::instruments::analog::AnalogSynth;
+use crate::instruments::prism::PrismSynth;
 use crate::instruments::synth::Synth;
 use crate::instruments::wavetable::WtSynth;
 use crate::mixer::{effective_gains, NUM_CH, NUM_INSERTS, NUM_STRIPS};
@@ -77,6 +78,7 @@ struct Bank {
     lanes: Vec<crate::instruments::sampler::Sampler>,
     wt: WtSynth,
     analog: AnalogSynth,
+    prism: PrismSynth,
     drums: Vec<DrumLane>,
 }
 
@@ -89,6 +91,7 @@ impl Bank {
             && self.sampler.idle()
             && self.wt.idle()
             && self.analog.idle()
+            && self.prism.idle()
             && self.drums.iter().all(|d| d.idle())
             && self.lanes.iter().all(|l| l.idle())
     }
@@ -100,6 +103,7 @@ impl Bank {
             lanes: (0..MAX_LANES).map(|_| crate::instruments::sampler::Sampler::new()).collect(),
             wt: WtSynth::new(),
             analog: AnalogSynth::new(),
+            prism: PrismSynth::new(),
             drums: (0..crate::sequencer::MAX_PADS).map(|_| DrumLane::new()).collect(),
         }
     }
@@ -112,6 +116,7 @@ impl Bank {
         }
         self.wt.release_all();
         self.analog.release_all();
+        self.prism.release_all();
     }
     fn release_due(&mut self, abs: u64) {
         self.synth.release_due(abs);
@@ -122,6 +127,7 @@ impl Bank {
         }
         self.wt.release_due(abs);
         self.analog.release_due(abs);
+        self.prism.release_due(abs);
     }
     fn note_on(&mut self, track: Track, pitch: u8, vel: f32, slide: Option<(f32, f32)>, end: u64) {
         let sl = slide.is_some();
@@ -143,6 +149,11 @@ impl Bank {
                     self.analog.note_on(pitch, vel, end)
                 }
             }
+            Track::Prism => {
+                if !slide.map_or(false, |(g, sr)| self.prism.slide_to(pitch, vel, end, g, sr)) {
+                    self.prism.note_on(pitch, vel, end)
+                }
+            }
             Track::Drums => {
                 let lane = (pitch.saturating_sub(crate::piano_roll::DRUM_BASE) as usize).min(crate::sequencer::MAX_PADS - 1);
                 self.drums[lane].trigger(vel);
@@ -157,23 +168,26 @@ struct LaneSyn {
     bass: Bass808,
     wt: WtSynth,
     analog: AnalogSynth,
+    prism: PrismSynth,
 }
 
 impl LaneSyn {
     fn new() -> Self {
-        LaneSyn { synth: Synth::new(), bass: Bass808::new(), wt: WtSynth::new(), analog: AnalogSynth::new() }
+        LaneSyn { synth: Synth::new(), bass: Bass808::new(), wt: WtSynth::new(), analog: AnalogSynth::new(), prism: PrismSynth::new() }
     }
     fn release_all(&mut self) {
         self.synth.release_all();
         self.bass.release_all();
         self.wt.release_all();
         self.analog.release_all();
+        self.prism.release_all();
     }
     fn release_due(&mut self, abs: u64) {
         self.synth.release_due(abs);
         self.bass.release_due(abs);
         self.wt.release_due(abs);
         self.analog.release_due(abs);
+        self.prism.release_due(abs);
     }
     fn note_on(&mut self, track: Track, pitch: u8, vel: f32, slide: Option<(f32, f32)>, end: u64) {
         let sl = slide.is_some();
@@ -194,6 +208,11 @@ impl LaneSyn {
                     self.analog.note_on(pitch, vel, end)
                 }
             }
+            Track::Prism => {
+                if !slide.map_or(false, |(g, sr)| self.prism.slide_to(pitch, vel, end, g, sr)) {
+                    self.prism.note_on(pitch, vel, end)
+                }
+            }
             _ => {}
         }
     }
@@ -203,6 +222,7 @@ impl LaneSyn {
             Track::Bass808 => self.bass.note_off(),
             Track::Wavetable => self.wt.note_off(pitch),
             Track::Analog => self.analog.note_off(pitch),
+            Track::Prism => self.prism.note_off(pitch),
             _ => {}
         }
     }
@@ -429,6 +449,7 @@ impl Engine {
                     }
                     Track::Wavetable => b.wt.note_off(pitch),
                     Track::Analog => b.analog.note_off(pitch),
+                    Track::Prism => b.prism.note_off(pitch),
                     Track::Drums => {}
                 }
             }
@@ -624,7 +645,7 @@ impl Engine {
 
     /// true when Playlist track `lane` plays built-in synth `t` with settings of its own
     fn lane_own(&self, lane: usize, t: Track) -> bool {
-        lane < MAX_LANES && self.project.arrangement.tracks.get(lane).map_or(false, |x| x.snd.own && x.instrument == Some(t)) && matches!(t, Track::Synth | Track::Bass808 | Track::Wavetable | Track::Analog)
+        lane < MAX_LANES && self.project.arrangement.tracks.get(lane).map_or(false, |x| x.snd.own && x.instrument == Some(t)) && matches!(t, Track::Synth | Track::Bass808 | Track::Wavetable | Track::Analog | Track::Prism)
     }
 
     fn bank_of(proj: &Project, lane: usize) -> usize {
@@ -857,7 +878,7 @@ impl Engine {
             let t = inst.unwrap_or(n.track);
             // the pan of a note moves the pan of its instrument channel (the latest note wins)
             let pan_ch = match t {
-                Track::Synth => Some(crate::mixer::CH_SYNTH),
+                Track::Synth | Track::Prism => Some(crate::mixer::CH_SYNTH),
                 Track::Bass808 | Track::Sampler => Some(crate::mixer::CH_BASS),
                 Track::Wavetable => Some(crate::mixer::CH_WT),
                 Track::Analog => Some(crate::mixer::CH_AN),
@@ -1013,6 +1034,9 @@ impl Engine {
                 raw[crate::mixer::CH_BASS] = b.bass.render_sample(&proj.bass, sr) + b.sampler.render_sample(&proj.sampler, sr) + lane_snd;
                 raw[crate::mixer::CH_WT] = b.wt.render_sample(&proj.wt, sr);
                 raw[crate::mixer::CH_AN] = b.analog.render_sample(&proj.analog, sr);
+                if !b.prism.idle() {
+                    raw[crate::mixer::CH_SYNTH] += b.prism.render_sample(&proj.prism, sr);
+                }
             }
             // tracks with their own synth settings: summed into the channel of their synth (or their insert)
             let mut lane_ins = [0.0f32; NUM_INSERTS];
@@ -1026,6 +1050,7 @@ impl Engine {
                     Some(Track::Bass808) => (ls.bass.render_sample(&tr.snd.bass, sr), crate::mixer::CH_BASS),
                     Some(Track::Wavetable) => (ls.wt.render_sample(&tr.snd.wt, sr), crate::mixer::CH_WT),
                     Some(Track::Analog) => (ls.analog.render_sample(&tr.snd.analog, sr), crate::mixer::CH_AN),
+                    Some(Track::Prism) => (ls.prism.render_sample(&tr.snd.prism, sr), crate::mixer::CH_SYNTH),
                     _ => continue,
                 };
                 if s == 0.0 {
@@ -1061,6 +1086,9 @@ impl Engine {
                 m += (b.bass.render_sample(&proj.bass, sr) + b.sampler.render_sample(&proj.sampler, sr) + lane_snd) * proj.channels[crate::mixer::CH_BASS].volume;
                 m += b.wt.render_sample(&proj.wt, sr) * proj.channels[crate::mixer::CH_WT].volume;
                 m += b.analog.render_sample(&proj.analog, sr) * proj.channels[crate::mixer::CH_AN].volume;
+                if !b.prism.idle() {
+                    m += b.prism.render_sample(&proj.prism, sr) * proj.channels[crate::mixer::CH_SYNTH].volume;
+                }
                 ins_mono[i] = m + lane_ins[i];
             }
             let mut au = 0.0;

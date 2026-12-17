@@ -674,7 +674,7 @@ pub fn clip_options(ui: &mut Ui, project: &mut Project, st: &mut ArrState, lib: 
                     let cur = project.arrangement.tracks.get(lane).and_then(|t| t.instrument);
                     ui.menu_button(format!("Plugin: {}", cur.map_or("none".to_string(), |t| super::instruments_ui::Inst::from_track(t).title().to_string())), |ui| {
                         ui.label(egui::RichText::new("which instrument plays this track").size(10.5).color(DIM()));
-                        for t in [crate::piano_roll::Track::Wavetable, crate::piano_roll::Track::Synth, crate::piano_roll::Track::Bass808, crate::piano_roll::Track::Analog, crate::piano_roll::Track::Sampler, crate::piano_roll::Track::Drums] {
+                        for t in [crate::piano_roll::Track::Wavetable, crate::piano_roll::Track::Synth, crate::piano_roll::Track::Bass808, crate::piano_roll::Track::Analog, crate::piano_roll::Track::Prism, crate::piano_roll::Track::Sampler, crate::piano_roll::Track::Drums] {
                             let name = if t == crate::piano_roll::Track::Drums { "Drums (MIDI)" } else { super::instruments_ui::Inst::from_track(t).title() };
                             if ui.selectable_label(cur == Some(t), name).clicked() {
                                 if let Some(tr) = project.arrangement.tracks.get_mut(lane) {

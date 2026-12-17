@@ -793,9 +793,13 @@ unsafe extern "system" fn h_begin(_this: Ptr, _id: u32) -> i32 {
 unsafe extern "system" fn h_perform(this: Ptr, id: u32, v: f64) -> i32 {
     let s = host_shared(this);
     if let Ok(mut e) = s.edits.lock() {
-        if let Some(x) = e.iter_mut().find(|x| x.0 == id) {
+        // a knob that moves again before the audio took it: only its newest value counts (looked for among the last
+        // few only: a preset sends thousands of different parameters, and a search through all of them for every one
+        // costs the editor whole frames)
+        let n = e.len();
+        if let Some(x) = e[n.saturating_sub(8)..].iter_mut().find(|x| x.0 == id) {
             x.1 = v;
-        } else if e.len() < 4096 {
+        } else if n < 16384 {
             e.push((id, v));
         }
     }
@@ -1132,13 +1136,13 @@ impl Host for Vst3 {
         // knob moves from the editor
         let ch = &mut p.changes.data;
         ch.count = 0;
+        // a preset sends every parameter at once: what does not fit this block goes in the next ones, none is lost
         if let Ok(mut edits) = self.shared.edits.try_lock() {
-            for (id, v) in edits.drain(..) {
-                if ch.count < MAX_PARAM_CHANGES {
-                    ch.queues[ch.count].id = id;
-                    ch.queues[ch.count].value = v;
-                    ch.count += 1;
-                }
+            let take = edits.len().min(MAX_PARAM_CHANGES);
+            for (id, v) in edits.drain(..take) {
+                ch.queues[ch.count].id = id;
+                ch.queues[ch.count].value = v;
+                ch.count += 1;
             }
         }
         // time

@@ -11,13 +11,15 @@ pub enum Track {
     Drums,
     /// plays one WAV (an 808 from the pack) across the keys
     Sampler,
+    /// additive synth (256 harmonics); last so saved ids of the others stay
+    Prism,
 }
 
 /// first MIDI pitch of the drum map
 pub const DRUM_BASE: u8 = 36;
 
 impl Track {
-    pub const ALL: [Track; 6] = [Track::Synth, Track::Bass808, Track::Wavetable, Track::Analog, Track::Drums, Track::Sampler];
+    pub const ALL: [Track; 7] = [Track::Synth, Track::Bass808, Track::Wavetable, Track::Analog, Track::Drums, Track::Sampler, Track::Prism];
     pub fn channel(self) -> usize {
         match self {
             Track::Synth => crate::mixer::CH_SYNTH,
@@ -26,6 +28,7 @@ impl Track {
             Track::Analog => crate::mixer::CH_AN,
             Track::Drums => 0,
             Track::Sampler => crate::mixer::CH_BASS,
+            Track::Prism => crate::mixer::CH_SYNTH,
         }
     }
     pub fn name(self) -> &'static str {
@@ -36,6 +39,7 @@ impl Track {
             Track::Analog => "Analog",
             Track::Drums => "Drums (MIDI)",
             Track::Sampler => "808 Sampler",
+            Track::Prism => "Prism",
         }
     }
     pub fn id(self) -> u8 {

@@ -280,12 +280,56 @@ impl WinteriaApp {
                     if ui.button(ru(label)).clicked() { self.album_clipboard(action); ui.close_menu(); }
                 }
                 ui.separator();
+                // one click from a loop to a song, and a mix on the built-in effects
+                let mut tool: Option<u8> = None;
+                let mut song_style = None;
+                ui.menu_button("Собрать трек из петли", |ui| {
+                    ui.label(egui::RichText::new("Каждое нажатие — новый вариант (Ctrl+Z и ещё раз)").size(10.5).color(theme::DIM()));
+                    for style in crate::beat_tools::Style::ALL {
+                        if ui.button(style.label()).on_hover_text(style.hint()).clicked() { song_style = Some(style); tool = Some(0); }
+                    }
+                });
+                ui.menu_button("Автосведение", |ui| {
+                    if ui.button("Чистый 808").on_hover_text("Шины Drums / 808 / Melody, сайдчейн от кика").clicked() { tool = Some(1); }
+                    if ui.button("Рваный 808").on_hover_text("То же, плюс перегруз, фолд и клиппер на 808").clicked() { tool = Some(2); }
+                });
+                if ui.button("Разбор бита").on_hover_text("Темп, тональность, что на дорожках, чего нет и что не так").clicked() {
+                    let text = crate::beat_tools::analyze(&self.project).join("\n");
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new("beat_analysis"), text));
+                    ui.close_menu();
+                }
+                if let Some(tool) = tool {
+                    self.m_playlist_undo_step();
+                    let result = match tool {
+                        0 => crate::beat_tools::build_song(&mut self.project, song_style.unwrap_or(crate::beat_tools::Style::Classic)),
+                        1 => crate::beat_tools::auto_mix(&mut self.project, crate::beat_tools::MixStyle::Clean),
+                        _ => crate::beat_tools::auto_mix(&mut self.project, crate::beat_tools::MixStyle::Torn),
+                    };
+                    self.arr.msg = result.unwrap_or_else(|e| e);
+                    self.m_playlist_undo_step();
+                    ui.close_menu();
+                }
+                ui.separator();
                 ui.add_enabled_ui(!self.project.arrangement.tracks.iter().any(|track| track.playlist_locked), |ui| {
                     arrangement_ui::edit_items(ui, &mut self.project, &mut self.arr);
                 });
             });
         });
         ctx.data_mut(|d| d.insert_temp(select_id, select));
+        // the beat analysis from Edit → Разбор бита, until it is closed
+        let analysis_id = egui::Id::new("beat_analysis");
+        if let Some(text) = ctx.data(|d| d.get_temp::<String>(analysis_id)) {
+            let mut open = true;
+            egui::Window::new("Разбор бита").open(&mut open).collapsible(false).resizable(false).default_width(420.0)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(&ctx, |ui| {
+                    for line in text.lines() {
+                        ui.label(egui::RichText::new(line).size(13.0));
+                    }
+                });
+            if !open {
+                ctx.data_mut(|d| d.remove::<String>(analysis_id));
+            }
+        }
     }
 
     /// A new grid: its lines have to be visible, and the selected clips take its size: one-shots one cell, the rest the length of

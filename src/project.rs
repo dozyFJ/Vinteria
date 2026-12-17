@@ -1,6 +1,6 @@
 //! Project Manager: the project data model, default project, save/load (Winteria .w3d JSON; older .wd, .vpd and .synthesia still open), WAV sample loading.
 use crate::arrangement::{Arrangement, Clip};
-use crate::instruments::{AnalogParams, Bass808Params, SynthParams, WavetableParams};
+use crate::instruments::{AnalogParams, Bass808Params, PrismParams, SynthParams, WavetableParams};
 use crate::mixer::{default_channels, Channel, NUM_INSERTS, NUM_STRIPS};
 use crate::piano_roll::{Note, Track};
 use crate::sequencer::*;
@@ -137,8 +137,109 @@ pub fn load_wav(path: &Path) -> Result<SampleData, String> {
     if let Some(bytes) = crate::web::sample_bytes(path) {
         return decode_wav(std::io::Cursor::new(bytes));
     }
-    let input = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    decode_wav(std::io::BufReader::new(input))
+    let is_wav = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav") || x.eq_ignore_ascii_case("wave"));
+    if is_wav {
+        let input = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        match decode_wav(std::io::BufReader::new(input)) {
+            Ok(sample) => return Ok(sample),
+            // WAVs hound cannot read (ADPCM, A-law, odd headers) go to the general decoder
+            // a WAV whose samples are broken (NaN, cut off) stays refused
+            Err(wav_error) if !wav_error.starts_with("invalid WAV:") => return Err(wav_error),
+            Err(wav_error) => return decode_any(path, Some(600)).map_err(|_| wav_error),
+        }
+    }
+    decode_any(path, Some(600))
+}
+
+/// Audio formats the browser shows and the Playlist accepts from the PC.
+pub const AUDIO_EXTS: [&str; 10] = ["wav", "wave", "mp3", "flac", "ogg", "oga", "aif", "aiff", "m4a", "aac"];
+
+/// True when `path` has the extension of an audio file the program can read.
+pub fn is_audio(path: &Path) -> bool {
+    path.extension().and_then(|x| x.to_str()).is_some_and(|x| AUDIO_EXTS.iter().any(|e| x.eq_ignore_ascii_case(e)))
+}
+
+/// MP3, FLAC, OGG Vorbis, AIFF, M4A (AAC / ALAC) and the WAVs hound cannot read, through symphonia.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_any(path: &Path, seconds: Option<usize>) -> Result<SampleData, String> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+    use symphonia::core::errors::Error;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|x| x.to_str()) {
+        hint.with_extension(ext);
+    }
+    let probed = symphonia::default::get_probe()
+        .format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default())
+        .map_err(|e| format!("unsupported audio file: {e}"))?;
+    let mut format = probed.format;
+    let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL).ok_or("no audio in the file")?;
+    let track_id = track.id;
+    let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| format!("unsupported codec: {e}"))?;
+    let mut rate = track.codec_params.sample_rate.unwrap_or(0);
+    let mut channels = track.codec_params.channels.map_or(0, |c| c.count());
+    let mut raw: Vec<f32> = Vec::new();
+    let mut buffer: Option<SampleBuffer<f32>> = None;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(Error::ResetRequired) => break,
+            Err(e) => {
+                if raw.is_empty() {
+                    return Err(format!("cannot read the audio: {e}"));
+                }
+                break;
+            }
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            // one broken frame of an MP3 is skipped, not the whole song
+            Err(Error::DecodeError(_)) => continue,
+            Err(e) => return Err(format!("cannot decode the audio: {e}")),
+        };
+        let spec = *decoded.spec();
+        rate = spec.rate;
+        channels = spec.channels.count();
+        let buf = buffer.get_or_insert_with(|| SampleBuffer::new(decoded.capacity() as u64, spec));
+        if (buf.capacity() as usize) < decoded.capacity() * channels {
+            *buf = SampleBuffer::new(decoded.capacity() as u64, spec);
+        }
+        buf.copy_interleaved_ref(decoded);
+        raw.extend_from_slice(buf.samples());
+        if let Some(limit) = seconds {
+            if raw.len() >= (rate as usize).saturating_mul(limit).saturating_mul(channels.max(1)) {
+                break;
+            }
+        }
+    }
+    if rate == 0 || channels == 0 {
+        return Err("the file has no sample rate".into());
+    }
+    for v in raw.iter_mut() {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    let sample = SampleData::from_frames(rate, channels, &raw);
+    if sample.mono.len() < 2 {
+        return Err("sample is empty".into());
+    }
+    Ok(sample)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn decode_any(path: &Path, _seconds: Option<usize>) -> Result<SampleData, String> {
+    Err(format!("{}: only WAV files can be opened here", path.display()))
 }
 
 pub(crate) fn decode_wav(input: impl std::io::Read) -> Result<SampleData, String> {
@@ -365,6 +466,7 @@ pub struct Project {
     pub bass: Bass808Params,
     pub wt: WavetableParams,
     pub analog: AnalogParams,
+    pub prism: PrismParams,
     pub sampler: crate::instruments::sampler::SamplerParams,
     /// audio files used by clips on audio tracks
     pub audio_pool: Vec<SampleRef>,
@@ -457,6 +559,7 @@ impl Default for Project {
             bass: Bass808Params::default(),
             wt: WavetableParams::default(),
             analog: AnalogParams::default(),
+            prism: PrismParams::default(),
             sampler: Default::default(),
             audio_pool: vec![],
             delay_beats: 0.75,
@@ -1061,15 +1164,16 @@ impl Project {
     /// Every track with a built-in synth gets a copy of the project-level settings of that synth the first time it is seen, so
     /// from then on each track edits (and plays) its own plugin. Old projects and templates are converted here too.
     pub fn adopt_track_params(&mut self) {
-        let (synth, bass, wt, analog) = (self.synth.clone(), self.bass.clone(), self.wt.clone(), self.analog.clone());
+        let (synth, bass, wt, analog, prism) = (self.synth.clone(), self.bass.clone(), self.wt.clone(), self.analog.clone(), self.prism.clone());
         for t in self.arrangement.tracks.iter_mut() {
-            let engine = matches!(t.instrument, Some(Track::Synth | Track::Bass808 | Track::Wavetable | Track::Analog));
+            let engine = matches!(t.instrument, Some(Track::Synth | Track::Bass808 | Track::Wavetable | Track::Analog | Track::Prism));
             if engine && !t.snd.own {
                 t.snd.own = true;
                 t.snd.synth = synth.clone();
                 t.snd.bass = bass.clone();
                 t.snd.wt = wt.clone();
                 t.snd.analog = analog.clone();
+                t.snd.prism = prism.clone();
             }
         }
     }
@@ -2022,4 +2126,28 @@ pub const PROJECT_EXTS: [&str; 4] = ["w3d", "wd", "vpd", "synthesia"];
 /// A project file by its extension (any version).
 pub fn is_project_file(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| PROJECT_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
+#[cfg(test)]
+mod format_tests {
+    /// WINTERIA_FMT_DIR=<folder with audio files> cargo test --lib decodes_every_file -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn decodes_every_file_of_a_folder() {
+        let dir = std::env::var("WINTERIA_FMT_DIR").expect("WINTERIA_FMT_DIR");
+        let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for path in entries {
+            let t = std::time::Instant::now();
+            match super::load_wav(&path) {
+                Ok(s) => {
+                    let peak = s.mono.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                    println!("OK   {:<16} {} Hz, {:.2} s, stereo {}, peak {:.2}, {} ms", path.file_name().unwrap().to_string_lossy(), s.rate, s.mono.len() as f32 / s.rate as f32, s.side.is_some(), peak, t.elapsed().as_millis());
+                    let env: Vec<String> = s.mono.chunks(s.mono.len() / 12 + 1).map(|c| format!("{:.2}", c.iter().fold(0.0f32, |m, x| m.max(x.abs())))).collect();
+                    println!("     peaks by twelfths: {}", env.join(" "));
+                }
+                Err(e) => println!("FAIL {:<16} {e}", path.file_name().unwrap().to_string_lossy()),
+            }
+        }
+    }
 }

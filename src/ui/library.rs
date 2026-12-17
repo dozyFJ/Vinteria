@@ -28,7 +28,7 @@ fn scan_dir(path: &Path, depth: usize, budget: &mut usize) -> Vec<Node> {
                 if !kids.is_empty() {
                     dirs.push(Node::Dir(e.file_name().to_string_lossy().to_string(), p, kids));
                 }
-            } else if *budget > 0 && p.extension().map(|x| x.eq_ignore_ascii_case("wav")).unwrap_or(false) {
+            } else if *budget > 0 && crate::project::is_audio(&p) {
                 *budget -= 1;
                 files.push(Node::File(p));
             }
@@ -56,7 +56,7 @@ pub fn import_zip(zip: &Path) -> Result<(String, usize, bool), String> {
             // "._Kick.wav" and __MACOSX are leftovers of a Mac, not sounds; links never lead out of the folder
             if entry.file_name().to_string_lossy().starts_with("._") || entry.file_name() == "__MACOSX" { continue; }
             if kind.is_dir() && depth < 12 { wavs(&path, depth + 1, out); }
-            else if kind.is_file() && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")) { out.push(path); }
+            else if kind.is_file() && crate::project::is_audio(&path) { out.push(path); }
         }
     }
     let name: String = zip.file_stem().unwrap_or_default().to_string_lossy().chars()
@@ -265,7 +265,7 @@ impl Library {
     }
 
     pub fn import_dialog(&mut self, project: &mut Project, lane: usize) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("WAV audio", &["wav"]).set_title("Import WAV sample").pick_file() {
+        if let Some(path) = rfd::FileDialog::new().add_filter("Audio", &crate::project::AUDIO_EXTS).set_title("Import WAV sample").pick_file() {
             if let Some(dir) = path.parent() {
                 if !self.dirs.iter().any(|d| d == dir) {
                     self.dirs.push(dir.to_path_buf());
@@ -280,7 +280,7 @@ impl Library {
     pub fn show(&mut self, ui: &mut egui::Ui, project: &mut Project, lane: &mut usize, shared: &Shared) {
         ui.horizontal(|ui| {
             if ui.button("Import WAV...").on_hover_text("Put a WAV file on the Playlist as an audio clip").clicked() {
-                if let Some(path) = rfd::FileDialog::new().add_filter("WAV audio", &["wav"]).pick_file() {
+                if let Some(path) = rfd::FileDialog::new().add_filter("Audio", &crate::project::AUDIO_EXTS).pick_file() {
                     self.send_to_playlist(project, &path, false);
                 }
             }
@@ -486,7 +486,7 @@ impl Library {
     /// The three browser actions as menu items (shown from the three-dots button of the Browser header).
     pub fn actions_menu(&mut self, ui: &mut egui::Ui, project: &mut Project) {
         if ui.button("Import WAV...").on_hover_text("Put a WAV file on the Playlist as an audio clip").clicked() {
-            if let Some(path) = rfd::FileDialog::new().add_filter("WAV audio", &["wav"]).pick_file() {
+            if let Some(path) = rfd::FileDialog::new().add_filter("Audio", &crate::project::AUDIO_EXTS).pick_file() {
                 self.send_to_playlist(project, &path, false);
             }
         }
@@ -623,7 +623,7 @@ impl Library {
                 shared.send(Cmd::PreviewStop);
             }
             if ui.button("Open...").on_hover_text("Load any WAV file into the player").clicked() {
-                if let Some(path) = rfd::FileDialog::new().add_filter("WAV audio", &["wav"]).pick_file() {
+                if let Some(path) = rfd::FileDialog::new().add_filter("Audio", &crate::project::AUDIO_EXTS).pick_file() {
                     match self.get(&path) {
                         Ok(d) => {
                             self.selected = Some(path);

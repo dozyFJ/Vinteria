@@ -363,7 +363,7 @@ fn vst3(ui: &mut Ui, q: &str) {
 
 fn presets(ui: &mut Ui, c: &mut Ctx, q: &str) {
     hint(ui, "click: load on the selected MIDI track");
-    for t in [Track::Wavetable, Track::Synth, Track::Bass808, Track::Analog, Track::Sampler] {
+    for t in [Track::Wavetable, Track::Synth, Track::Bass808, Track::Analog, Track::Prism, Track::Sampler] {
         let names: Vec<&'static str> = instruments_ui::presets_of(t).into_iter().filter(|n| q.is_empty() || n.to_lowercase().contains(q)).collect();
         if names.is_empty() {
             continue;

@@ -27,6 +27,7 @@ pub(super) fn instrument_blurb(t: Track) -> &'static str {
         Track::Analog => "Warm analog-style synth for bass and leads",
         Track::Sampler => "Plays one WAV across the keyboard",
         Track::Drums => "Drum kit: edit the pads in Steps",
+        Track::Prism => "Additive synth: 256 harmonics, glassy plucks, bells, pads",
     }
 }
 
@@ -39,6 +40,7 @@ fn tone_level(ui: &mut Ui, p: &mut Project, lane: usize, t: Track, knobs: bool) 
         Track::Analog => (Some(&mut tr.snd.analog.cutoff), Some(&mut tr.snd.analog.volume)),
         Track::Bass808 => (Some(&mut tr.snd.bass.tone), Some(&mut tr.snd.bass.volume)),
         Track::Sampler => (None, Some(&mut tr.sampler.volume)),
+        Track::Prism => (Some(&mut tr.snd.prism.f1.cutoff), Some(&mut tr.snd.prism.volume)),
         Track::Drums => (None, None),
     };
     if knobs {
@@ -206,7 +208,7 @@ fn show(ui: &mut Ui, p: &mut Project, st: &mut ArrState, dc: &mut DetailCtx, plu
                         ui.label(RichText::new("Instrument").small().color(DIM()));
                         if current.is_some() && ui.small_button("Open").clicked() { *plugin_window = true; }
                         ui.menu_button("Choose", |ui| {
-                            for t in [Track::Wavetable, Track::Synth, Track::Bass808, Track::Analog, Track::Sampler, Track::Drums] {
+                            for t in [Track::Wavetable, Track::Synth, Track::Bass808, Track::Analog, Track::Prism, Track::Sampler, Track::Drums] {
                                 if ui.button(t.name()).clicked() { picked = Some(t); ui.close_menu(); }
                             }
                         });
@@ -577,7 +579,7 @@ fn track_settings(ui: &mut Ui, p: &mut Project, lane: usize, mobile: bool, mut e
                     let cur = tr.instrument;
                     let name = |t: Option<Track>| t.map_or("none".to_string(), |t| if t == Track::Drums { "Drums (MIDI)".to_string() } else { Inst::from_track(t).title().to_string() });
                     egui::ComboBox::from_id_salt(("ts_inst", lane)).selected_text(name(cur)).width(170.0).show_ui(ui, |ui| {
-                        for t in [Track::Wavetable, Track::Synth, Track::Bass808, Track::Analog, Track::Sampler, Track::Drums] {
+                        for t in [Track::Wavetable, Track::Synth, Track::Bass808, Track::Analog, Track::Prism, Track::Sampler, Track::Drums] {
                             if ui.selectable_label(cur == Some(t), name(Some(t))).clicked() {
                                 tr.instrument = Some(t);
                                 tr.blank = false;
