@@ -677,6 +677,7 @@ fn short_name(t: Track) -> &'static str {
         Track::Analog => "Analog",
         Track::Drums => "Drums",
         Track::Sampler => "808 Smp",
+        Track::Prism => "Prism",
     }
 }
 

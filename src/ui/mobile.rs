@@ -147,7 +147,7 @@ enum AddWhat { Midi, Audio, Rack, Instrument(Track), NewFolder, IntoFolder(u16) 
 /// The "create" sections under the Playlist's track list.
 fn add_menu(arrangement: &crate::arrangement::Arrangement) -> Vec<(&'static str, Vec<(String, AddWhat)>)> {
     let tracks = vec![("MIDI".to_owned(), AddWhat::Midi), ("Аудио".to_owned(), AddWhat::Audio), ("Драм-рак".to_owned(), AddWhat::Rack)];
-    let instruments = [Track::Synth, Track::Wavetable, Track::Analog, Track::Bass808, Track::Sampler]
+    let instruments = [Track::Synth, Track::Wavetable, Track::Analog, Track::Prism, Track::Bass808, Track::Sampler]
         .into_iter().map(|instrument| (instrument.name().to_owned(), AddWhat::Instrument(instrument))).collect();
     let mut folders = vec![("Из выбранной".to_owned(), AddWhat::NewFolder)];
     folders.extend(arrangement.groups.iter().map(|group| (format!("В «{}»", group.name), AddWhat::IntoFolder(group.id))));
@@ -2531,15 +2531,40 @@ impl WinteriaApp {
                         let content_width = (width - 22.0).max(1.0);
                         ui.set_width(content_width);
                         ui.set_min_height((screen.height() - 22.0).max(1.0));
+                        let project_name = if self.project.name == "Untitled" { "Без названия".to_string() } else { self.project.name.clone() };
+                        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+                        let account = crate::google_auth::profile();
+                        #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+                        let account: Option<()> = None;
                         ui.horizontal(|ui| {
-                            ui.allocate_ui_with_layout(vec2((content_width - 52.0).max(1.0), TOUCH), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.allocate_ui_with_layout(vec2((content_width - 52.0).max(1.0), TOUCH.max(48.0)), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.set_min_width((content_width - 52.0).max(1.0));
-                                ui.add(egui::Label::new(RichText::new(if self.project.name == "Untitled" { "Без названия" } else { &self.project.name })
-                                    .size(fs(17.0)).strong()).truncate());
+                                #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+                                if let Some(p) = &account {
+                                    account_avatar(ui, p, 44.0);
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        let name = if p.name.is_empty() { p.email.clone() } else { p.name.clone() };
+                                        ui.add(egui::Label::new(RichText::new(name).size(fs(16.0)).strong()).truncate());
+                                        if !p.email.is_empty() {
+                                            ui.add(egui::Label::new(RichText::new(&p.email).size(fs(12.0)).color(theme::DIM())).truncate());
+                                        }
+                                    });
+                                    return;
+                                }
+                                ui.add(egui::Label::new(RichText::new(&project_name).size(fs(17.0)).strong()).truncate());
                             });
                             close |= p_button(ui, "×", false, vec2(TOUCH, TOUCH)).clicked();
                         });
                         ui.separator();
+                        if account.is_some() {
+                            // the project's name under the account
+                            ui.add(egui::Label::new(RichText::new("Проект").size(fs(11.5)).color(theme::DIM())));
+                            ui.add(egui::Label::new(RichText::new(&project_name).size(fs(16.0)).strong()).truncate());
+                            ui.add_space(4.0);
+                            ui.separator();
+                        }
                         close |= self.m_studio_project_actions(ui, ctx);
                     });
             });
@@ -2590,6 +2615,24 @@ impl WinteriaApp {
                         if drawer_row(ui, Icon::Settings, if auto { "Автообновление: вкл · выключить" } else { "Автообновление: выкл · включить" }, !auto)
                             .on_hover_text("Выключено: программа сама не ищет и не скачивает новые версии. Проверить вручную можно строкой выше")
                             .clicked() { crate::updater::set_auto(!auto); }
+                        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+                        if crate::google_auth::profile().is_none() && crate::google_auth::configured() {
+                            let waiting = crate::google_auth::status() == crate::google_auth::Status::Waiting;
+                            if drawer_row(ui, Icon::Exit, if waiting { "Жду ответа от Google…" } else { "Войти через Google" }, false).clicked() && !waiting {
+                                crate::google_auth::sign_in();
+                            }
+                            if waiting { ctx.request_repaint_after(std::time::Duration::from_millis(300)); }
+                            if let crate::google_auth::Status::Failed(e) = crate::google_auth::status() {
+                                ui.label(RichText::new(format!("Вход не вышел: {e}")).size(fs(12.0)).color(theme::DIM()));
+                            }
+                        }
+                        if let Some(p) = crate::google_auth::profile() {
+                            let who = if p.email.is_empty() { p.name.clone() } else { p.email.clone() };
+                            if drawer_row(ui, Icon::Exit, &format!("Выйти из аккаунта · {who}"), false).clicked() {
+                                crate::google_auth::sign_out();
+                                close = true;
+                            }
+                        }
                         ui.separator();
                         if drawer_row(ui, Icon::Layout, "Все проекты", false).clicked() { self.m_leave_studio(ctx); close = true; }
                         return;
@@ -3163,7 +3206,7 @@ impl WinteriaApp {
                 let p = e.path();
                 if p.is_dir() && depth < 4 {
                     walk(&p, out, depth + 1);
-                } else if p.extension().map_or(false, |x| x.eq_ignore_ascii_case("wav")) && out.len() < 600 {
+                } else if crate::project::is_audio(&p) && out.len() < 600 {
                     let kit = p.parent().and_then(|d| d.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                     out.push((kit, p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
                 }
@@ -5590,7 +5633,7 @@ impl WinteriaApp {
                         ui.add_space(6.0);
                         match kind {
                             0 => { mobile_scroll(egui::ScrollArea::vertical()).id_salt("m_inst_list").show(ui, |ui| {
-                                for t in [Track::Synth, Track::Wavetable, Track::Analog, Track::Bass808, Track::Sampler, Track::Drums] {
+                                for t in [Track::Synth, Track::Wavetable, Track::Analog, Track::Prism, Track::Bass808, Track::Sampler, Track::Drums] {
                                     let name = if current == Some(t) { format!("{}  ✓", t.name()) } else { t.name().to_owned() };
                                     if devices_ui::mobile_action(ui, &name, devices_ui::instrument_blurb(t)).clicked() {
                                         pick_instrument = Some(t);
@@ -6334,6 +6377,10 @@ impl WinteriaApp {
             let roots = library_dirs.iter().map(PathBuf::as_path).chain(std::iter::once(browser_root));
             #[cfg(not(target_arch = "wasm32"))]
             let roots = library_dirs.iter().map(PathBuf::as_path);
+            // a folder of the user's own (added with + Папка) is one pack named like the folder
+            if let Some(root) = library_dirs.iter().skip(1).find(|root| path.starts_with(root)) {
+                return root.file_name().map_or_else(|| root.to_string_lossy().to_string(), |name| name.to_string_lossy().to_string());
+            }
             roots.into_iter().find_map(|root| path.strip_prefix(root).ok())
                 .filter(|rel| rel.components().count() > 1)
                 .and_then(|rel| rel.components().next())
@@ -6390,6 +6437,7 @@ impl WinteriaApp {
         // a ZIP with sounds is unpacked in the background; the new folder opens by itself when it is ready
         #[cfg(windows)]
         let (zip_id, mut add_zip) = (egui::Id::new("m_browser_zip_import"), false);
+        let (mut add_folder, mut remove_folder) = (false, None::<PathBuf>);
         #[cfg(windows)]
         let zip_busy = {
             let job = ui.data(|d| d.get_temp::<ZipImport>(zip_id));
@@ -6435,6 +6483,24 @@ impl WinteriaApp {
                 let plus = egui::Button::new(RichText::new(if zip_busy { "Распаковываю…" } else { "+ ZIP" }).size(fs(12.0)))
                     .rounding(rr(12.0)).min_size(vec2(0.0, 24.0));
                 add_zip |= ui.add_enabled(!zip_busy, plus).on_hover_text("Загрузить свой ZIP со звуками (WAV)").clicked();
+                ui.add_space(4.0);
+                let folder = egui::Button::new(RichText::new("+ Папка").size(fs(12.0))).rounding(rr(12.0)).min_size(vec2(0.0, 24.0));
+                let folder = ui.add(folder).on_hover_text("Показать в браузере свою папку со звуками (WAV, MP3, FLAC, OGG, AIFF, M4A).\nФайлы остаются на месте. Правый клик: убрать папку");
+                if folder.clicked() {
+                    add_folder = true;
+                }
+                folder.context_menu(|ui| {
+                    let mine: Vec<PathBuf> = self.lib.dirs.iter().skip(1).cloned().collect();
+                    if mine.is_empty() {
+                        ui.label("Своих папок пока нет");
+                    }
+                    for dir in mine {
+                        if ui.button(format!("Убрать «{}»", dir.file_name().map_or_else(|| dir.to_string_lossy(), |n| n.to_string_lossy()))).on_hover_text(dir.display().to_string()).clicked() {
+                            remove_folder = Some(dir);
+                            ui.close_menu();
+                        }
+                    }
+                });
             }
             place.clear();
         }
@@ -6509,6 +6575,27 @@ impl WinteriaApp {
                     if let Ok(mut slot) = slot.lock() { *slot = Some(result); }
                 });
             }
+        }
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        if add_folder {
+            if let Some(dir) = rfd::FileDialog::new().set_title("Папка со звуками").pick_folder() {
+                if !self.lib.dirs.contains(&dir) {
+                    self.lib.dirs.push(dir.clone());
+                    self.lib.save_dirs();
+                }
+                self.lib.rescan();
+                let name = dir.file_name().map_or_else(|| dir.to_string_lossy().to_string(), |n| n.to_string_lossy().to_string());
+                let count = self.lib.files.iter().filter(|f| f.starts_with(&dir)).count();
+                self.status = format!("Папка «{name}»: звуков {count}");
+                category = 0;
+                ui.data_mut(|d| d.insert_temp(egui::Id::new(("browser_folder", 0u8, name)), true));
+            }
+        }
+        let _ = add_folder;
+        if let Some(dir) = remove_folder {
+            self.lib.dirs.retain(|d| *d != dir);
+            self.lib.save_dirs();
+            self.lib.rescan();
         }
         // right: the items
         let mut list = ui.new_child(egui::UiBuilder::new().id_salt("m_browser_list_ui").max_rect(right.shrink(4.0)));
@@ -11129,4 +11216,31 @@ fn outside_is_32bit(path: &std::path::Path) -> bool {
     return crate::vst2::cached().iter().any(|found| found.path == path && !found.x64);
     #[cfg(target_os = "android")]
     { let _ = path; false }
+}
+
+/// The signed-in user's round Google picture; the first letter of the name on the accent colour while there is none.
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+fn account_avatar(ui: &mut Ui, p: &crate::google_auth::Profile, size: f32) {
+    let ctx = ui.ctx().clone();
+    let key = egui::Id::new("account_avatar").with(&p.email).with(&p.picture);
+    let tex: Option<Option<egui::TextureHandle>> = ctx.data(|d| d.get_temp(key));
+    let tex = tex.unwrap_or_else(|| {
+        let t = crate::google_auth::avatar_path().and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                let image = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+                ctx.load_texture("account_avatar", image, egui::TextureOptions::LINEAR)
+            });
+        ctx.data_mut(|d| d.insert_temp(key, t.clone()));
+        t
+    });
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    if let Some(t) = tex {
+        egui::Image::new(&t).rounding(size / 2.0).paint_at(ui, rect);
+    } else {
+        ui.painter().circle_filled(rect.center(), size / 2.0, theme::TEAL());
+        let letter = p.name.chars().chain(p.email.chars()).next().unwrap_or('W').to_uppercase().to_string();
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(size * 0.45), Color32::WHITE);
+    }
 }

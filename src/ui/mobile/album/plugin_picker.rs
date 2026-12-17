@@ -19,7 +19,7 @@ fn category_ru(kind: FxKind) -> &'static str {
 
 fn instrument_category(track: Track) -> &'static str {
     match track {
-        Track::Synth | Track::Wavetable | Track::Analog => "Синты",
+        Track::Synth | Track::Wavetable | Track::Analog | Track::Prism => "Синты",
         Track::Bass808 => "Басы",
         Track::Drums => "Ударные",
         Track::Sampler => "Сэмплеры",

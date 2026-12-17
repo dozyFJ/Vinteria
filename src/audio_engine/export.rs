@@ -309,3 +309,28 @@ mod punch_render_tests {
         assert!(b.iter().all(|v| v.is_finite() && v.abs() <= 0.95), "over the ceiling");
     }
 }
+
+#[cfg(test)]
+mod project_render_check {
+    /// WINTERIA_PROJ=<.w3d> WINTERIA_OUT=<.wav> cargo test --release --lib renders_a_project_file -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn renders_a_project_file() {
+        let path = std::env::var("WINTERIA_PROJ").expect("WINTERIA_PROJ");
+        let (p, warnings) = crate::project::Project::load(std::path::Path::new(&path)).expect("loads");
+        println!("warnings: {warnings:?}");
+        let s = super::ExportSettings { sample_rate: 44100, depth: super::BitDepth::Pcm16, bars: super::default_bars(&p), tail_secs: 1.0 };
+        println!("bars {} bpm {}", s.bars, p.bpm);
+        let data = super::render(&p, &s);
+        let bar_frames = (44100.0 * 60.0 / p.bpm * 4.0) as usize;
+        let mut line = String::new();
+        for (i, bar) in data.chunks(bar_frames * 2).enumerate() {
+            let pk = bar.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            line += &format!("{}:{:.2} ", i + 1, pk);
+        }
+        println!("peak per bar: {line}");
+        if let Ok(out) = std::env::var("WINTERIA_OUT") {
+            super::write_wav(std::path::Path::new(&out), &data, &s).unwrap();
+        }
+    }
+}

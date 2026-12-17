@@ -23,6 +23,8 @@ pub struct LaneSynths {
     pub wt: crate::instruments::WavetableParams,
     #[serde(default)]
     pub analog: crate::instruments::AnalogParams,
+    #[serde(default)]
+    pub prism: crate::instruments::PrismParams,
 }
 
 /// One breakpoint of an automation curve: the value (a level multiplier, 1.0 = unchanged) at a tick of the song.

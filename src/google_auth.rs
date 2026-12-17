@@ -15,6 +15,15 @@ const PROFILE: &str = "google_profile.json";
 pub struct Profile {
     pub name: String,
     pub email: String,
+    /// address of the Google profile picture (kept so the picture can be fetched again)
+    #[serde(default)]
+    pub picture: String,
+}
+
+/// The downloaded profile picture of the signed-in user, if there is one.
+pub fn avatar_path() -> Option<std::path::PathBuf> {
+    let p = user_dir().join("avatar.img");
+    p.exists().then_some(p)
 }
 
 #[derive(Clone, PartialEq)]
@@ -36,13 +45,40 @@ struct State {
     loaded: bool,
 }
 
+/// The user's own Winteria folder (`%USERPROFILE%\.winteria`): the profile lives there, so a sign-in survives updates,
+/// live copies and starting the program from another folder.
+fn user_dir() -> std::path::PathBuf {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_default();
+    home.join(".winteria")
+}
+
+/// `google_oauth.json`: next to the program (or next to the exe a live copy was started from), in the current folder,
+/// or in the user's Winteria folder; the first one found wins.
+fn config_path() -> Option<std::path::PathBuf> {
+    let mut dirs = vec![std::path::PathBuf::from(".")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            dirs.push(d.to_path_buf());
+            if let Some(up) = d.parent() {
+                dirs.push(up.to_path_buf());
+            }
+        }
+    }
+    dirs.push(user_dir());
+    dirs.into_iter().map(|d| d.join(CONFIG)).find(|p| p.exists())
+}
+
+fn profile_path() -> std::path::PathBuf {
+    user_dir().join(PROFILE)
+}
+
 static STATE: Mutex<State> = Mutex::new(State { profile: None, status: Status::SignedOut, loaded: false });
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if !g.loaded {
         g.loaded = true;
-        g.profile = std::fs::read_to_string(PROFILE).ok().and_then(|t| serde_json::from_str(&t).ok());
+        g.profile = std::fs::read_to_string(profile_path()).or_else(|_| std::fs::read_to_string(PROFILE)).ok().and_then(|t| serde_json::from_str(&t).ok());
     }
     f(&mut g)
 }
@@ -70,6 +106,8 @@ pub fn create_config_template() -> std::path::PathBuf {
 
 pub fn sign_out() {
     let _ = std::fs::remove_file(PROFILE);
+    let _ = std::fs::remove_file(profile_path());
+    let _ = std::fs::remove_file(user_dir().join("avatar.img"));
     with(|s| {
         s.profile = None;
         s.status = Status::SignedOut;
@@ -77,12 +115,24 @@ pub fn sign_out() {
 }
 
 fn load_config() -> Result<Config, String> {
-    let text = std::fs::read_to_string(CONFIG).map_err(|_| format!("{CONFIG} not found"))?;
-    let c: Config = serde_json::from_str(&text).map_err(|e| format!("{CONFIG}: {e}"))?;
-    if c.client_id.trim().is_empty() || c.client_secret.trim().is_empty() {
-        return Err(format!("fill client_id and client_secret in {CONFIG}"));
+    // a release build carries the program's own OAuth client (a "Desktop app" client: Google does not treat its secret as
+    // confidential); a google_oauth.json next to the program overrides it
+    let from_file = || -> Result<Config, String> {
+        let path = config_path().ok_or_else(|| format!("{CONFIG} not found"))?;
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{CONFIG}: {e}"))?;
+        let c: Config = serde_json::from_str(&text).map_err(|e| format!("{CONFIG}: {e}"))?;
+        if c.client_id.trim().is_empty() || c.client_secret.trim().is_empty() {
+            return Err(format!("fill client_id and client_secret in {CONFIG}"));
+        }
+        Ok(c)
+    };
+    match (from_file(), option_env!("WINTERIA_GOOGLE_CLIENT_ID"), option_env!("WINTERIA_GOOGLE_CLIENT_SECRET")) {
+        (Ok(c), _, _) => Ok(c),
+        (Err(_), Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => {
+            Ok(Config { client_id: id.into(), client_secret: secret.into() })
+        }
+        (Err(e), _, _) => Err(e),
     }
-    Ok(c)
 }
 
 fn enc(s: &str) -> String {
@@ -144,7 +194,7 @@ pub fn sign_in() {
         let r = run(&cfg);
         with(|s| match r {
             Ok(p) => {
-                let _ = std::fs::write(PROFILE, serde_json::to_string(&p).unwrap_or_default());
+                let _ = { let _ = std::fs::create_dir_all(user_dir()); std::fs::write(profile_path(), serde_json::to_string(&p).unwrap_or_default()) };
                 s.profile = Some(p);
                 s.status = Status::SignedOut;
             }
@@ -206,9 +256,18 @@ fn run(cfg: &Config) -> Result<Profile, String> {
         ])?;
         let access = tok["access_token"].as_str().ok_or_else(|| tok["error_description"].as_str().unwrap_or("no access token").to_string())?.to_string();
         let info = curl(&["https://openidconnect.googleapis.com/v1/userinfo", "-H", &format!("Authorization: Bearer {access}")])?;
+        let picture = info["picture"].as_str().unwrap_or("").to_string();
+        if picture.starts_with("https://") {
+            // a 128 px square of the picture for the menu
+            let sized = match picture.rfind('=') { Some(i) if picture[i..].contains("-c") => format!("{}=s128-c", &picture[..i]), _ => picture.clone() };
+            let _ = std::fs::create_dir_all(user_dir());
+            let file = user_dir().join("avatar.img");
+            let _ = Command::new("curl.exe").args(["-sS", "-L", "-o"]).arg(&file).arg(&sized).status();
+        }
         Ok(Profile {
             name: info["name"].as_str().unwrap_or("").to_string(),
             email: info["email"].as_str().unwrap_or("").to_string(),
+            picture,
         })
     })();
     let body = if result.is_ok() { "Signed in. You can close this tab and return to Winteria." } else { "Sign-in failed. Return to Winteria for details." };

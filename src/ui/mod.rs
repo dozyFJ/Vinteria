@@ -237,6 +237,50 @@ fn splash(ctx: &egui::Context, id: &str, sub: &str) {
     });
 }
 
+/// Whether the program opens only after a Google sign-in (off for now: signing in is offered in the menu).
+const SIGN_IN_REQUIRED: bool = false;
+
+/// The full-window "sign in" card shown at start until the user has signed in with Google.
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+fn sign_in_gate(ctx: &egui::Context) {
+    use crate::google_auth::{sign_in, status, Status};
+    let screen = ctx.screen_rect();
+    egui::CentralPanel::default().frame(egui::Frame::none().fill(BG())).show(ctx, |ui| {
+        let card = egui::Rect::from_center_size(screen.center(), egui::vec2(380.0, 300.0));
+        ui.painter().rect_filled(card, 18.0, PANEL2());
+        ui.painter().rect_stroke(card, 18.0, egui::Stroke::new(1.0, DIM().gamma_multiply(0.25)));
+        ui.allocate_ui_at_rect(card.shrink(28.0), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Winteria").size(34.0).strong().color(TEXT()));
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Войди, чтобы начать делать биты").size(14.0).color(DIM()));
+                ui.add_space(28.0);
+                let waiting = status() == Status::Waiting;
+                let button = egui::Button::new(egui::RichText::new(if waiting { "Жду ответа от Google…" } else { "Войти через Google" }).size(16.0).color(Color32::WHITE))
+                    .fill(TEAL()).rounding(10.0).min_size(egui::vec2(260.0, 44.0));
+                if ui.add_enabled(!waiting, button).clicked() {
+                    sign_in();
+                }
+                ui.add_space(14.0);
+                match status() {
+                    Status::Waiting => {
+                        ui.label(egui::RichText::new("Открыл браузер: выбери аккаунт Google и вернись сюда").size(12.5).color(DIM()));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                    }
+                    Status::Failed(e) => {
+                        ui.label(egui::RichText::new(format!("Не вышло: {e}")).size(12.5).color(Color32::from_rgb(230, 110, 110)));
+                        ui.label(egui::RichText::new("Нажми ещё раз").size(12.5).color(DIM()));
+                    }
+                    Status::SignedOut => {
+                        ui.label(egui::RichText::new("Сохраняем только имя и почту, пароль программа не видит").size(12.0).color(DIM()));
+                    }
+                }
+            });
+        });
+    });
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct TrackRender {
     source_name: String,
@@ -2537,6 +2581,12 @@ impl eframe::App for WinteriaApp {
             crate::boot_done();
         }
         if self.splash_ui(ctx) {
+            return;
+        }
+        // a Winteria account (Google sign-in) opens the program; only when the program has its sign-in key
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        if SIGN_IN_REQUIRED && crate::google_auth::configured() && crate::google_auth::profile().is_none() {
+            sign_in_gate(ctx);
             return;
         }
         paint_glass_background(ctx);

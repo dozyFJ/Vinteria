@@ -7,6 +7,8 @@ pub mod synth;
 pub mod wavetable;
 
 pub mod analog;
+pub mod prism;
+pub use prism::{PrismFilter, PrismFilterParams, PrismParams};
 pub use params::*;
 use serde::{Deserialize, Serialize};
 

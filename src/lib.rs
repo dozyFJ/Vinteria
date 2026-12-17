@@ -6,6 +6,7 @@ pub mod audio_rec;
 pub mod updater;
 #[cfg(target_os = "android")]
 mod android_update;
+pub mod beat_tools;
 pub mod bounce;
 pub mod effects;
 pub mod fx;
@@ -560,10 +561,10 @@ fn relaunch_as_live_copy() -> bool {
             let _ = std::fs::remove_file(e.path());
         }
     }
-    let copy = live_dir.join(format!("WinteriaDaw-{}.exe", std::process::id()));
-    if std::fs::copy(&exe, &copy).is_err() {
-        return false;
-    }
+    // a few fixed names, not a new one per run: Windows Firewall (asked when a plugin inside opens a network port)
+    // remembers its answer per exe path, so with steady names it asks once per name instead of after every restart
+    let Some(copy) = (1..=3).map(|k| live_dir.join(format!("WinteriaDaw-{k}.exe")))
+        .find(|copy| !copy.exists() && std::fs::copy(&exe, copy).is_ok()) else { return false };
     std::process::Command::new(&copy).args(args.iter().skip(1)).arg(format!("--live={}", exe.display())).spawn().is_ok()
 }
 
