@@ -181,9 +181,63 @@ fn rage_verse(r: Role, _: u32, _: u32) -> bool { !matches!(r, Role::Hat | Role::
 
 fn sec(name: &'static str, bars: u32, plays: Plays, gap: bool) -> Section { Section { name, bars, plays, gap } }
 
-/// The parts of a song in a style; `variant` picks one of two shapes.
-fn song(style: Style, variant: u32) -> Vec<Section> {
-    let b = variant % 2 == 1;
+/// What one click of "Собрать трек из петли" chose. Packed into the variant number, so a variant builds the same song again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Choice {
+    /// the shape of the song: 0, 1 or 2
+    pub shape: u32,
+    /// snare rolls in the holes before the parts
+    pub rolls: bool,
+    /// the last hook twice as long (the end that most songs have)
+    pub long_end: bool,
+    /// which sounds of the browser the layers take
+    pub sound: u32,
+}
+
+pub const SHAPES: u32 = 3;
+
+impl Choice {
+    pub fn of(variant: u32) -> Self {
+        Choice { shape: variant % SHAPES, rolls: variant / SHAPES % 2 == 1, long_end: variant / (SHAPES * 2) % 2 == 1, sound: variant / (SHAPES * 4) }
+    }
+    pub fn variant(self) -> u32 {
+        self.shape % SHAPES + SHAPES * (self.rolls as u32) + SHAPES * 2 * (self.long_end as u32) + SHAPES * 4 * self.sound
+    }
+}
+
+/// The parts of a song in a style and shape; with `long_end` the last hook is doubled.
+fn song(style: Style, choice: Choice) -> Vec<Section> {
+    let mut parts = song_shape(style, choice.shape);
+    if choice.long_end {
+        if let Some(last) = parts.iter_mut().rev().find(|s| s.name == "Hook") { last.bars *= 2; }
+    }
+    parts
+}
+
+fn song_shape(style: Style, shape: u32) -> Vec<Section> {
+    let b = shape == 1;
+    if shape == 2 {
+        // the third shape: straight into the hook, two verses, the second one lean, a short melody bridge
+        return match style {
+            Style::Space => vec![
+                sec("Intro", 8, melody_only, true),
+                sec("Verse", 8, lean_verse, true),
+                sec("Hook", 8, all, true),
+                sec("Break", 8, brk, true),
+                sec("Hook", 8, all, true),
+                sec("Outro", 4, melody_only, false),
+            ],
+            _ => vec![
+                sec("Intro", 2, intro, true),
+                sec("Hook", 8, all, true),
+                sec("Verse", 8, verse, true),
+                sec("Hook", 8, all, true),
+                sec("Verse", 8, lean_verse, true),
+                sec("Hook", 8, all, true),
+                sec("Outro", 4, melody_only, false),
+            ],
+        };
+    }
     match style {
         Style::Rage => vec![
             sec("Intro", 4, rage_intro, true),
@@ -226,10 +280,131 @@ fn song(style: Style, variant: u32) -> Vec<Section> {
     }
 }
 
-/// A new variant on every click: Undo and click again for another shape.
+/// A new variant on every click: Undo and click again for another shape. The choice leans towards what was kept before
+/// (see `learn`): a shape, rolls or a long end the user keeps comes up more often, one they always undo less often.
 pub fn build_song(p: &mut Project, style: Style) -> Result<String, String> {
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() / 1000);
-    build_song_variant(p, style, seed)
+    let before = p.arrangement.clips.len();
+    learn::built_again();
+    let choice = learn::pick(style, seed);
+    let result = build_song_variant(p, style, choice.variant());
+    if result.is_ok() { learn::built(style, choice, before, p.arrangement.clips.len()); }
+    result
+}
+
+/// The history of "Собрать трек из петли": every built song and whether it was kept (file song_builder_history.jsonl,
+/// next to the program). A song counts as kept when it is still there 3 minutes later or the project is saved; as
+/// undone when the button is pressed again soon after, or the loop is back (Ctrl+Z) when the 3 minutes are up.
+pub mod learn {
+    use super::{Choice, Style, SHAPES};
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    const FILE: &str = "song_builder_history.jsonl";
+    const DECIDE_AFTER_SECS: u64 = 180;
+
+    #[derive(serde::Serialize, serde::Deserialize, Clone)]
+    struct Entry { style: String, shape: u32, rolls: bool, long_end: bool, kept: bool }
+
+    struct Pending { style: Style, choice: Choice, at: Instant, before: usize }
+    static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+
+    fn key(style: Style) -> &'static str {
+        match style { Style::Classic => "classic", Style::Bouncy => "bouncy", Style::Rage => "rage", Style::Space => "space" }
+    }
+
+    /// read once, then kept (the menu asks every frame while it is open)
+    static CACHE: Mutex<Option<Vec<Entry>>> = Mutex::new(None);
+    fn history() -> Vec<Entry> {
+        let Ok(mut c) = CACHE.lock() else { return Vec::new() };
+        c.get_or_insert_with(|| std::fs::read_to_string(FILE).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).clone()
+    }
+
+    fn write(style: Style, choice: Choice, kept: bool) {
+        let e = Entry { style: key(style).into(), shape: choice.shape, rolls: choice.rolls, long_end: choice.long_end, kept };
+        let Ok(line) = serde_json::to_string(&e) else { return };
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(FILE) { let _ = writeln!(f, "{line}"); }
+        if let Ok(mut c) = CACHE.lock() { if let Some(list) = c.as_mut() { list.push(e); } }
+    }
+
+    /// The button was pressed again: a song built a moment ago was not what the user wanted.
+    pub fn built_again() {
+        let Ok(mut p) = PENDING.lock() else { return };
+        if let Some(old) = p.take() {
+            write(old.style, old.choice, old.at.elapsed().as_secs() >= DECIDE_AFTER_SECS);
+        }
+    }
+
+    pub fn built(style: Style, choice: Choice, before: usize, _after: usize) {
+        if let Ok(mut p) = PENDING.lock() { *p = Some(Pending { style, choice, at: Instant::now(), before }); }
+    }
+
+    /// Every frame (cheap): 3 minutes after a build, decide; `saved` decides at once (the user saved the song).
+    pub fn tick(clips_now: usize, saved: bool) {
+        let Ok(mut p) = PENDING.try_lock() else { return };
+        let due = p.as_ref().is_some_and(|x| saved || x.at.elapsed().as_secs() >= DECIDE_AFTER_SECS);
+        if !due { return; }
+        let Some(x) = p.take() else { return };
+        // back to the loop (Ctrl+Z): not kept
+        let kept = clips_now != x.before;
+        write(x.style, x.choice, kept);
+    }
+
+    /// (kept + 1) / (tried + 2) for every option of every part of the choice, in this style.
+    fn odds(style: Style) -> ([f32; SHAPES as usize], [f32; 2], [f32; 2], usize) {
+        let mut shape = [[1.0f32, 2.0]; SHAPES as usize];
+        let (mut rolls, mut long_end) = ([[1.0f32, 2.0]; 2], [[1.0f32, 2.0]; 2]);
+        let all = history();
+        let mine: Vec<_> = all.iter().filter(|e| e.style == key(style)).collect();
+        // too few in this style: every style teaches the others a little
+        let use_all = mine.len() < 6;
+        let mut n = 0;
+        for e in all.iter().filter(|e| use_all || e.style == key(style)) {
+            let w = if e.style == key(style) { 1.0 } else { 0.4 };
+            let k = if e.kept { w } else { 0.0 };
+            let s = (e.shape % SHAPES) as usize;
+            shape[s][0] += k; shape[s][1] += w;
+            rolls[e.rolls as usize][0] += k; rolls[e.rolls as usize][1] += w;
+            long_end[e.long_end as usize][0] += k; long_end[e.long_end as usize][1] += w;
+            if e.style == key(style) { n += 1; }
+        }
+        let rate = |x: [f32; 2]| x[0] / x[1];
+        (shape.map(rate), rolls.map(rate), long_end.map(rate), n)
+    }
+
+    /// One option by its odds; a little chance for every option stays, so nothing is ruled out for good.
+    fn draw(odds: &[f32], r: f32) -> usize {
+        let w: Vec<f32> = odds.iter().map(|o| 0.1 + o * o).collect();
+        let total: f32 = w.iter().sum();
+        let mut x = r * total;
+        for (i, v) in w.iter().enumerate() {
+            if x < *v { return i; }
+            x -= v;
+        }
+        w.len() - 1
+    }
+
+    pub fn pick(style: Style, seed: u32) -> Choice {
+        let (shape, rolls, long_end, _) = odds(style);
+        let r = |salt: u32| {
+            let mut x = seed.wrapping_mul(0x9E37_79B9) ^ salt.wrapping_mul(0x85EB_CA6B);
+            x ^= x >> 15; x = x.wrapping_mul(0x2C1B_3C6D); x ^= x >> 12;
+            (x & 0xFFFF) as f32 / 65536.0
+        };
+        Choice { shape: draw(&shape, r(1)) as u32, rolls: draw(&rolls, r(2)) == 1, long_end: draw(&long_end, r(3)) == 1, sound: seed % 97 }
+    }
+
+    /// One line for the menu: how much was learned and what is liked, in this style.
+    pub fn summary(style: Style) -> String {
+        let (shape, rolls, long_end, n) = odds(style);
+        if n == 0 { return "ещё не учился: оставляй то, что нравится".into(); }
+        let best = (0..SHAPES as usize).max_by(|a, b| shape[*a].total_cmp(&shape[*b])).unwrap_or(0);
+        let mut likes = vec![format!("форма {}", best + 1)];
+        if rolls[1] > rolls[0] + 0.1 { likes.push("роллы".into()); } else if rolls[0] > rolls[1] + 0.1 { likes.push("без роллов".into()); }
+        if long_end[1] > long_end[0] + 0.1 { likes.push("длинный финал".into()); }
+        format!("учтено {n}: чаще оставляешь {}", likes.join(", "))
+    }
 }
 
 /// Turns the loop at the start of the arrangement into a whole song in `style`, with a short hole of the drums and the
@@ -259,7 +434,8 @@ pub fn build_song_variant(p: &mut Project, style: Style, variant: u32) -> Result
         .map(|c| Clip { len: c.len.min(loop_len - c.start), ..*c }).collect();
     let kept: Vec<Clip> = a.clips.iter().filter(|c| roles[c.lane] == Role::Skip).copied().collect();
     // a snare one-shot for the rolls (an audio clip only: a MIDI snare would need its own pattern)
-    let roll_with = (variant / 2 % 2 == 1).then(|| source.iter().find(|c| c.audio && roles[c.lane] == Role::Snare).copied()).flatten();
+    let choice = Choice::of(variant);
+    let roll_with = choice.rolls.then(|| source.iter().find(|c| c.audio && roles[c.lane] == Role::Snare).copied()).flatten();
     let scale = if p.bpm >= 130.0 { 2 } else { 1 };
     // rage leaves the 808 out for a whole bar before a hook, the others for half a bar
     let hole = if style == Style::Rage { TICKS_PER_BAR } else { TICKS_PER_BAR / 2 };
@@ -270,7 +446,7 @@ pub fn build_song_variant(p: &mut Project, style: Style, variant: u32) -> Result
     let mut rolls = 0;
     let mut hooks = Vec::new();
     let mut parts = Vec::new();
-    for s in song(style, variant) {
+    for s in song(style, choice) {
         if s.name == "Hook" {
             hooks.push((bar, bar + s.bars * scale));
         }
@@ -332,7 +508,7 @@ pub fn build_song_variant(p: &mut Project, style: Style, variant: u32) -> Result
     if style == Style::Space {
         space_melody(p, &roles);
     }
-    let added = add_layers(p, &roles, &source, &hooks, scale, variant);
+    let added = add_layers(p, &roles, &source, &hooks, scale, choice.sound);
     let roll = if rolls > 0 { ", роллы снейра перед частями" } else { "" };
     let roll = format!("{roll}{edits}");
     let roll = if long { format!("{roll}. Петлёй взяты первые {lb} такт.") } else { roll };
@@ -946,13 +1122,13 @@ mod tests {
     #[test]
     fn every_style_and_variant_builds() {
         for style in Style::ALL {
-            for v in 0..4 {
+            for v in 0..12 {
                 let mut p = beat();
                 let msg = build_song_variant(&mut p, style, v).unwrap();
                 let end = p.arrangement.song_end_bar();
-                assert!((44..=60).contains(&end), "{style:?} {v}: {end} bars, {msg}");
-                // the kick never plays in the intro
-                assert!(!p.arrangement.clips.iter().any(|c| c.lane == 0 && c.start < 4 * TICKS_PER_BAR), "{style:?} {v}");
+                assert!((40..=76).contains(&end), "{style:?} {v}: {end} bars, {msg}");
+                // the kick never plays in the intro (the shortest one, of the third shape, is 2 bars)
+                assert!(!p.arrangement.clips.iter().any(|c| c.lane == 0 && c.start < 2 * TICKS_PER_BAR), "{style:?} {v}");
             }
         }
     }

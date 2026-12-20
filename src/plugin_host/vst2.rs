@@ -103,6 +103,8 @@ struct Shared {
     resize: AtomicU64,
     time: std::cell::UnsafeCell<VstTimeInfo>,
     sample_pos: AtomicI32,
+    /// the parameter moved last in the editor (index + 1; 0 = none yet)
+    touched: AtomicI32,
 }
 
 unsafe impl Sync for Shared {}
@@ -121,6 +123,9 @@ unsafe extern "C" fn host_cb(effect: *mut AEffect, opcode: i32, index: i32, valu
             // automate, begin / end edit: the settings changed
             if let Some(s) = shared {
                 s.dirty.store(true, Ordering::Relaxed);
+                if opcode != 44 && index >= 0 {
+                    s.touched.store(index + 1, Ordering::Relaxed);
+                }
             }
             1
         }
@@ -212,7 +217,7 @@ impl Vst2 {
                 return Err("слишком старый VST-плагин (нет processReplacing)".into());
             }
         }
-        let shared = Box::into_raw(Box::new(Shared { sr, dirty: AtomicBool::new(false), resize: AtomicU64::new(0), time: std::cell::UnsafeCell::new(VstTimeInfo::default()), sample_pos: AtomicI32::new(0) }));
+        let shared = Box::into_raw(Box::new(Shared { sr, dirty: AtomicBool::new(false), resize: AtomicU64::new(0), time: std::cell::UnsafeCell::new(VstTimeInfo::default()), sample_pos: AtomicI32::new(0), touched: AtomicI32::new(0) }));
         unsafe {
             (*effect).resvd1 = shared as isize;
         }
@@ -258,6 +263,30 @@ impl Vst2 {
 }
 
 impl Host for Vst2 {
+    fn last_touched(&self) -> Option<u32> {
+        match unsafe { (*self.shared).touched.load(Ordering::Relaxed) } { 0 => None, i => Some((i - 1) as u32) }
+    }
+
+    fn param_title(&self, id: u32) -> String {
+        let mut buf = [0u8; 64];
+        self.dispatch(8, id as i32, 0, buf.as_mut_ptr() as *mut c_void, 0.0); // effGetParamName
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let t = String::from_utf8_lossy(&buf[..n]).trim().to_owned();
+        if t.is_empty() { format!("Параметр {}", id + 1) } else { t }
+    }
+
+    fn param_value(&self, id: u32) -> f64 {
+        unsafe { ((*self.effect).get_parameter)(self.effect, id as i32) as f64 }
+    }
+
+    fn automate(&self, id: u32, value: f64) {
+        unsafe {
+            if (id as i32) < (*self.effect).num_params {
+                ((*self.effect).set_parameter)(self.effect, id as i32, value as f32);
+            }
+        }
+    }
+
     fn process(&self, inputs: [&[f32]; 2], outputs: [&mut [f32]; 2], events: &[MidiEv], t: &Transport) -> bool {
         let n = outputs[0].len().min(MAX_BLOCK);
         let Ok(mut p) = self.proc.lock() else { return false };

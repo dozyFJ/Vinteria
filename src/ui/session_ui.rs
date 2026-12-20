@@ -426,7 +426,10 @@ fn pattern_pads(ui: &mut Ui, project: &mut Project, shared: &Shared, arr: &mut s
             let fill = if on || (q && blink) { col } else if resp.hovered() { col.gamma_multiply(0.5) } else { col.gamma_multiply(0.28) };
             p.rect_filled(rect, 8.0, fill);
             p.rect_stroke(rect, 8.0, Stroke::new(if q { 2.0 } else { 1.0 }, if q { egui::Color32::WHITE } else { col.gamma_multiply(0.6) }));
-            let label = fit(p, &project.patterns[pi].name, 12.0, rect.width() - 10.0);
+            // the old English default name reads in Russian (the file keeps it as it is)
+            let raw = &project.patterns[pi].name;
+            let shown = raw.strip_prefix("Pattern ").filter(|n| n.starts_with(|c: char| c.is_ascii_digit())).map_or_else(|| raw.clone(), |n| format!("Паттерн {n}"));
+            let label = fit(p, &shown, 12.0, rect.width() - 10.0);
             p.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), egui::Color32::WHITE);
             let resp = resp.on_hover_text("Играть на дорожке · Shift+клик: ещё и положить в свободную ячейку");
             if let (true, Some(lane)) = (resp.clicked(), target) {

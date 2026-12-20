@@ -765,6 +765,21 @@ struct Shared {
     edits: Mutex<Vec<(u32, f64)>>,
     dirty: AtomicBool,
     resize: AtomicU64,
+    /// the parameter the user moved last in the editor (id + 1; 0 = none yet), for «Автоматизировать»
+    touched: AtomicU64,
+}
+
+/// What the edit controller tells about one parameter.
+#[repr(C)]
+struct ParameterInfo {
+    id: u32,
+    title: [u16; 128],
+    short_title: [u16; 128],
+    units: [u16; 128],
+    step_count: i32,
+    default_normalized: f64,
+    unit_id: i32,
+    flags: i32,
 }
 
 #[repr(C)]
@@ -804,6 +819,7 @@ unsafe extern "system" fn h_perform(this: Ptr, id: u32, v: f64) -> i32 {
         }
     }
     s.dirty.store(true, Ordering::Relaxed);
+    s.touched.store(id as u64 + 1, Ordering::Relaxed);
     OK
 }
 unsafe extern "system" fn h_end(this: Ptr, _id: u32) -> i32 {
@@ -854,6 +870,8 @@ struct Proc {
     outs: Vec<Vec<f32>>,
     in_bus: Vec<i32>,
     out_bus: Vec<i32>,
+    /// the input bus that takes the sidechain (an aux bus of an effect, turned on)
+    sc_bus: Option<usize>,
     events: Box<Obj<EventListV, Events>>,
     out_events: Box<Obj<EventListV, Events>>,
     changes: Box<Obj<ChangesV, Changes>>,
@@ -878,6 +896,8 @@ pub struct Vst3 {
     proc: Mutex<Proc>,
     name: String,
     instrument: bool,
+    /// an effect with a sidechain input
+    sidechain: bool,
     _lib: Lib,
 }
 
@@ -984,7 +1004,7 @@ impl Vst3 {
                 }
             }
             /* the factory stays for the life of the program */
-            let shared = Box::new(Shared { edits: Mutex::new(Vec::with_capacity(256)), dirty: AtomicBool::new(false), resize: AtomicU64::new(0) });
+            let shared = Box::new(Shared { edits: Mutex::new(Vec::with_capacity(256)), dirty: AtomicBool::new(false), resize: AtomicU64::new(0), touched: AtomicU64::new(0) });
             let handler = Box::new(HostRef { vtbl: &HANDLER_V as *const HandlerV as *const c_void, shared: &*shared });
             let frame = Box::new(HostRef { vtbl: &FRAME_V as *const FrameV as *const c_void, shared: &*shared });
             let (mut cp_component, mut cp_controller) = (std::ptr::null_mut(), std::ptr::null_mut());
@@ -1030,6 +1050,16 @@ impl Vst3 {
             if let Some(a) = in_arr.first_mut() {
                 *a = 3;
             }
+            // an effect's first aux input is its sidechain: stereo, turned on
+            let sc_bus = if instrument { None } else {
+                (1..n_in).find(|&i| {
+                    let mut info: BusInfo = std::mem::zeroed();
+                    (cv.get_bus_info)(component, AUDIO, INPUT, i as i32, &mut info) == OK && info.bus_type == 1
+                })
+            };
+            if let Some(i) = sc_bus {
+                in_arr[i] = 3;
+            }
             if let Some(a) = out_arr.first_mut() {
                 *a = 3;
             }
@@ -1049,6 +1079,9 @@ impl Vst3 {
             if n_in > 0 {
                 (cv.activate_bus)(component, AUDIO, INPUT, 0, 1);
             }
+            if let Some(i) = sc_bus {
+                (cv.activate_bus)(component, AUDIO, INPUT, i as i32, 1);
+            }
             if n_out > 0 {
                 (cv.activate_bus)(component, AUDIO, OUTPUT, 0, 1);
             }
@@ -1065,6 +1098,7 @@ impl Vst3 {
                 outs: vec![vec![0.0; MAX_BLOCK]; total_out.max(2)],
                 in_bus,
                 out_bus,
+                sc_bus,
                 events: Box::new(Obj { vtbl: &EVENT_LIST_V, refs: AtomicU32::new(1), data: Events { list: Vec::with_capacity(1024) } }),
                 out_events: Box::new(Obj { vtbl: &EVENT_LIST_V, refs: AtomicU32::new(1), data: Events { list: Vec::with_capacity(1024) } }),
                 changes: Box::new(Obj { vtbl: &CHANGES_V, refs: AtomicU32::new(1), data: Changes { queues: (0..MAX_PARAM_CHANGES).map(|_| Queue { vtbl: &QUEUE_V, id: 0, value: 0.0 }).collect(), count: 0 } }),
@@ -1084,6 +1118,7 @@ impl Vst3 {
                 handler,
                 frame,
                 view: Mutex::new(std::ptr::null_mut()),
+                sidechain: proc.sc_bus.is_some(),
                 proc: Mutex::new(proc),
                 name: if name.is_empty() { path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default() } else { name },
                 instrument,
@@ -1094,7 +1129,53 @@ impl Vst3 {
 }
 
 impl Host for Vst3 {
+    fn last_touched(&self) -> Option<u32> {
+        match self.shared.touched.load(Ordering::Relaxed) { 0 => None, id => Some((id - 1) as u32) }
+    }
+
+    fn param_title(&self, id: u32) -> String {
+        if self.controller.is_null() { return format!("Параметр {id}"); }
+        unsafe {
+            let ctl = vt::<ControllerV>(self.controller);
+            let count = (ctl.get_parameter_count)(self.controller).max(0);
+            for i in 0..count {
+                let mut info: ParameterInfo = std::mem::zeroed();
+                if (ctl.get_parameter_info)(self.controller, i, &mut info as *mut ParameterInfo as Ptr) == OK && info.id == id {
+                    let n = info.title.iter().position(|&c| c == 0).unwrap_or(128);
+                    let title = String::from_utf16_lossy(&info.title[..n]);
+                    if !title.trim().is_empty() { return title.trim().to_owned(); }
+                }
+            }
+        }
+        format!("Параметр {id}")
+    }
+
+    fn param_value(&self, id: u32) -> f64 {
+        if self.controller.is_null() { return 0.5; }
+        unsafe { (vt::<ControllerV>(self.controller).get_param_normalized)(self.controller, id) }
+    }
+
+    /// audio thread: the automation's value goes to the processor with the next block, like an edit from the editor
+    fn automate(&self, id: u32, value: f64) {
+        if let Ok(mut e) = self.shared.edits.try_lock() {
+            let n = e.len();
+            if let Some(x) = e[n.saturating_sub(8)..].iter_mut().find(|x| x.0 == id) {
+                x.1 = value;
+            } else if n < e.capacity() {
+                e.push((id, value));
+            }
+        }
+    }
+
+    fn has_sidechain(&self) -> bool {
+        self.sidechain
+    }
+
     fn process(&self, inputs: [&[f32]; 2], outputs: [&mut [f32]; 2], events: &[MidiEv], t: &Transport) -> bool {
+        self.process_key(inputs, [&[], &[]], outputs, events, t)
+    }
+
+    fn process_key(&self, inputs: [&[f32]; 2], key: [&[f32]; 2], outputs: [&mut [f32]; 2], events: &[MidiEv], t: &Transport) -> bool {
         let n = outputs[0].len().min(MAX_BLOCK);
         let Ok(mut p) = self.proc.lock() else { return false };
         let p = &mut *p;
@@ -1158,10 +1239,17 @@ impl Host for Vst3 {
         c.time_sig_denominator = 4;
         p.samples += n as i64;
         // audio
+        // main input: the sound; the sidechain bus: the key (silent without one); other busses silent
         let mut k = 0;
-        for &c in &p.in_bus {
+        for bus in 0..p.in_bus.len() {
+            let c = p.in_bus[bus];
             for chn in 0..c as usize {
-                p.ins[k][..n].copy_from_slice(&inputs[chn.min(1)][..n]);
+                let src: &[f32] = if bus == 0 { inputs[chn.min(1)] } else if Some(bus) == p.sc_bus { key[chn.min(1)] } else { &[] };
+                if src.len() >= n {
+                    p.ins[k][..n].copy_from_slice(&src[..n]);
+                } else {
+                    p.ins[k][..n].fill(0.0);
+                }
                 k += 1;
             }
         }

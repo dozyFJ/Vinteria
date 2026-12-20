@@ -14,6 +14,7 @@ mod patterns;
 mod piano_widgets;
 mod recording;
 mod plugin_picker;
+mod theme_gallery;
 pub(in crate::ui) mod save_sheet;
 pub(in crate::ui) mod notes;
 
@@ -62,6 +63,20 @@ fn esc_now(ctx:&egui::Context)->Option<bool> {
 
 /// Every closable panel calls this while it is open. In the album workspace only the most recently opened one
 /// gets Escape; the other workspaces keep reacting to the key directly.
+/// The count-in that is running: (tick where the recording starts, metronome before it).
+pub(super) const COUNT_IN:&str="album_count_in";
+const COUNT_IN_OFF:&str="count_in_off.txt";
+static COUNT_IN_FLAG:std::sync::atomic::AtomicU8=std::sync::atomic::AtomicU8::new(0); // 0 not read, 1 on, 2 off
+pub(super) fn count_in_on()->bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if COUNT_IN_FLAG.load(Relaxed)==0 {COUNT_IN_FLAG.store(if std::path::Path::new(COUNT_IN_OFF).exists() {2} else {1},Relaxed);}
+    COUNT_IN_FLAG.load(Relaxed)==1
+}
+fn set_count_in(on:bool) {
+    COUNT_IN_FLAG.store(if on {1} else {2},std::sync::atomic::Ordering::Relaxed);
+    if on {let _=std::fs::remove_file(COUNT_IN_OFF);} else {let _=std::fs::write(COUNT_IN_OFF,"");}
+}
+
 pub(super) fn esc_layer(ctx:&egui::Context,id:egui::Id)->bool {
     let Some(pressed)=esc_now(ctx) else {return ctx.input(|i|i.key_pressed(egui::Key::Escape));};
     let pass=ctx.cumulative_pass_nr();
@@ -286,8 +301,10 @@ impl WinteriaApp {
                 ui.menu_button("Собрать трек из петли", |ui| {
                     ui.label(egui::RichText::new("Каждое нажатие — новый вариант (Ctrl+Z и ещё раз)").size(10.5).color(theme::DIM()));
                     for style in crate::beat_tools::Style::ALL {
-                        if ui.button(style.label()).on_hover_text(style.hint()).clicked() { song_style = Some(style); tool = Some(0); }
+                        let learned=crate::beat_tools::learn::summary(style);
+                        if ui.button(style.label()).on_hover_text(format!("{}\nИстория: {learned}",style.hint())).clicked() { song_style = Some(style); tool = Some(0); }
                     }
+                    ui.label(egui::RichText::new("Учится на твоих выборах: что оставляешь — выпадает чаще").size(10.0).color(theme::DIM()));
                 });
                 ui.menu_button("Автосведение", |ui| {
                     if ui.button("Чистый 808").on_hover_text("Шины Drums / 808 / Melody, сайдчейн от кика").clicked() { tool = Some(1); }
@@ -485,7 +502,7 @@ impl WinteriaApp {
             ctx.data_mut(|d|{d.insert_temp(egui::Id::new(MIX_CHANNEL),bus);d.insert_temp(egui::Id::new(MIXER_SHEET),!mixer);});
         }
         let drum=ctx.data(|d|d.get_temp::<bool>(egui::Id::new(DRUM_OPEN))).unwrap_or(false);
-        if header_tool(right,Icon::Steps,"Барабаны","Драм-рак",drum,wide) {
+        if header_tool(right,Icon::Steps,"Драм-рак","пэды, шаги и паттерны",drum,wide) {
             ctx.data_mut(|d|d.insert_temp(egui::Id::new(DRUM_OPEN),!drum));
         }
         right.add_space(8.0);
@@ -539,7 +556,7 @@ impl WinteriaApp {
         let plugins_open=ctx.data(|d|d.get_temp::<bool>(egui::Id::new("m_plugin_picker_open")))==Some(true);
         let lit=options_open || plugins_open || self.album_visual_on(ctx);
         let menu=egui::Id::new("album_panels_menu");
-        let button=ui.add(state_button("Панели",lit)).on_hover_text("Опции плейлиста, плагины, визуал");
+        let button=ui.add(state_button("Панели",lit)).on_hover_text("Опции плейлиста и визуал");
         if button.clicked() {ui.memory_mut(|m|m.toggle_popup(menu));}
         egui::popup::popup_below_widget(ui,menu,&button,egui::PopupCloseBehavior::CloseOnClickOutside,|ui| {
             ui.set_min_width(170.0);
@@ -547,10 +564,7 @@ impl WinteriaApp {
                 ctx.data_mut(|d| {if options_open {d.remove::<bool>(options_id);}else{d.insert_temp(options_id,true);}});
                 ui.memory_mut(|m|m.close_popup());
             }
-            if ui.selectable_label(plugins_open,"Плагины").clicked() {
-                ctx.data_mut(|d|d.insert_temp(egui::Id::new("m_plugin_picker_open"),!plugins_open));
-                ui.memory_mut(|m|m.close_popup());
-            }
+            // plugins are in the Browser ("Плагины"); the picker still opens from a track's +
             ui.menu_button("Визуал",|ui| self.album_visual_menu(ui));
         });
         self.album_plugin_picker(ctx);
@@ -660,11 +674,13 @@ impl WinteriaApp {
                 toggle_button(ui,&mut track.arm,"Запись").on_hover_text(ru("Arm for recording"));
             }
             ui.separator();
-            if ui.button(ru("Play / Pause")).clicked(){
-                if self.m_transport_playing(&ctx){self.m_pause(&ctx);}
+            // the dock plays the song; this one loops only the clip being edited (stop is the dock's)
+            let playing=self.m_transport_playing(&ctx);
+            if ui.add(state_button(if playing {"❚❚ Пауза"} else {"▶ Клип по кругу"},playing))
+                .on_hover_text("Играть только этот клип по кругу, пока правишь ноты").clicked(){
+                if playing{self.m_pause(&ctx);}
                 else{self.m_start_playback(&ctx,false,pattern,true);}
             }
-            if ui.button(ru("Stop")).clicked(){self.m_stop(&ctx);}
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
                 close=close_button(ui);
                 if ui.button(ru(if full{"Restore"}else{"Full view"})).clicked(){ctx.data_mut(|d|d.insert_temp(full_id,!full));}
@@ -719,10 +735,9 @@ impl WinteriaApp {
                     self.album_screen_controls(ui);
                     #[cfg(any(target_os = "android", target_arch = "wasm32"))]
                     self.album_notes_button(ui);
-                    ui.add_space(6.0);
-                    self.m_studio_tempo(ui,68.0,true,false);
                     ui.add_space(10.0);
-                    let width=(ui.available_width()-250.0).max(60.0);
+                    // the right end: tempo, metronome, time, meter with the master level, load
+                    let width=(ui.available_width()-680.0).max(60.0);
                     self.album_seek_bar(ui,ctx,width);
                     ui.add_space(8.0);
                     let tick=self.shared.position.load(Ordering::Relaxed);
@@ -730,13 +745,209 @@ impl WinteriaApp {
                     ui.label(RichText::new(format!("{:02}:{:02}.{:02}",seconds as u64/60,seconds as u64%60,(seconds.fract()*100.0)as u64)).monospace().size(fs(16.0)));
                     let peak=self.shared.peak(crate::mixer::NUM_STRIPS);
                     album_stereo_meter(ui,peak,100.0,26.0);
+                    self.album_output_switch(ui,ctx);
+                    self.album_dock_right(ui,ctx);
                 });
             });
+        self.album_count_in_tick(ctx);
         let pass=ctx.cumulative_pass_nr();
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("m_studio_transport_rect"),dock.response.rect);
             d.insert_temp(egui::Id::new(PLAYLIST_DOCK_PASS),pass);
         });
+    }
+
+    /// The sound output on the dock: its name, and a click lists the outputs to switch to at once, playing on.
+    fn album_output_switch(&mut self,ui:&mut Ui,ctx:&egui::Context) {
+        use crate::ui::device_prefs::{short_name,DevicePrefs};
+        // once: the output picked by hand last time, with its rate and buffer
+        let applied=egui::Id::new("album_device_prefs_applied");
+        if !ctx.data(|d|d.get_temp::<bool>(applied).unwrap_or(false)) {
+            ctx.data_mut(|d|d.insert_temp(applied,true));
+            let prefs=DevicePrefs::load();
+            if let Some(name)=prefs.pinned.clone().filter(|name|self.audio.devices.contains(name) && *name!=self.audio.device_name) {
+                self.album_switch_output(&name);
+            }
+        }
+        // the sound moved by itself (a device plugged in or out): say where it went
+        let last=egui::Id::new("album_last_output");
+        let now_name=self.audio.device_name.clone();
+        if let Some(before)=ctx.data(|d|d.get_temp::<String>(last)) {
+            if before!=now_name && !now_name.is_empty() {
+                self.status=format!("Звук теперь идёт в «{}»",short_name(&now_name));
+                self.dev_sel=now_name.clone();
+            }
+        }
+        ctx.data_mut(|d|d.insert_temp(last,now_name.clone()));
+        let mut shown=short_name(&now_name);
+        if shown.is_empty() {shown="Нет звука".into();}
+        if shown.chars().count()>16 {shown=shown.chars().take(15).collect::<String>()+"…";}
+        let color=if self.audio.error.is_some() {RED} else {ink()};
+        let button=ui.add(egui::Button::new(RichText::new(format!("♪ {shown}")).size(fs(11.0)).color(color)).min_size(vec2(118.0,26.0)))
+            .on_hover_text(format!("Выход звука: {}\nКлик: выбрать другое устройство",if now_name.is_empty() {"нет"} else {now_name.as_str()}));
+        let popup=ui.make_persistent_id("album_output_popup");
+        if button.clicked() {
+            self.audio.refresh_devices();
+            ui.memory_mut(|m|m.toggle_popup(popup));
+        }
+        let mut pick:Option<Option<String>>=None;
+        let mut settings=false;
+        egui::popup::popup_above_or_below_widget(ui,popup,&button,egui::AboveOrBelow::Above,egui::PopupCloseBehavior::CloseOnClickOutside,|ui| {
+            ui.set_min_width(280.0);
+            ui.label(RichText::new("Выход звука").strong());
+            let follow=self.audio.pinned.is_none();
+            if ui.add(egui::SelectableLabel::new(follow,"Как в Windows · само переключается")).on_hover_text("Звук идёт туда, куда Windows: вставил наушники — переключился на них").clicked() {pick=Some(None);}
+            ui.separator();
+            for name in self.audio.devices.clone() {
+                let on=!follow && name==self.audio.device_name;
+                let here=name==self.audio.device_name;
+                let text=if here {format!("{} ·  сейчас",short_name(&name))} else {short_name(&name)};
+                if ui.add(egui::SelectableLabel::new(on,text)).on_hover_text(&name).clicked() {pick=Some(Some(name));}
+            }
+            ui.separator();
+            match &self.audio.error {
+                Some(error)=>{ui.colored_label(RED,error);}
+                None=>{
+                    let ms=self.audio.buffer_frames as f32/self.audio.sample_rate.max(1) as f32*1000.0;
+                    ui.label(RichText::new(format!("{} Гц · буфер {} ({:.0} мс)",self.audio.sample_rate,self.audio.buffer_frames,ms)).size(fs(11.0)).color(muted()));
+                }
+            }
+            ui.label(RichText::new("Выбранное устройство запоминается со своей частотой и буфером; выдернул — звук уйдёт на другое, вставил — вернётся").size(fs(10.5)).color(muted()));
+            settings=ui.button("Все настройки звука…").clicked();
+        });
+        if let Some(choice)=pick {
+            ui.memory_mut(|m|m.close_popup());
+            match choice {
+                Some(name)=>self.album_switch_output(&name),
+                None=>{
+                    self.audio.follow_system();
+                    self.dev_sel=self.audio.device_name.clone();
+                    self.rate_sel=self.audio.sample_rate;
+                    let mut prefs=DevicePrefs::load();
+                    prefs.pinned=None;
+                    prefs.save();
+                }
+            }
+        }
+        if settings {ui.memory_mut(|m|m.close_popup());self.show_audio=true;}
+    }
+
+    /// Plays on through `name`, with the rate and buffer it had last time, and keeps it as the chosen output.
+    pub(in crate::ui) fn album_switch_output(&mut self,name:&str) {
+        use crate::ui::device_prefs::DevicePrefs;
+        let playing=self.shared.playing.load(Ordering::Relaxed);
+        let position=self.shared.position.load(Ordering::Relaxed);
+        let mut prefs=DevicePrefs::load();
+        let (rate,buffer)=prefs.settings(name);
+        let buffer=if buffer==0 {self.buffer_sel} else {buffer};
+        self.audio.open_pinned(name,rate,buffer);
+        self.dev_sel=name.to_string();
+        self.rate_sel=self.audio.sample_rate;
+        if buffer>0 {self.buffer_sel=buffer;}
+        prefs.pinned=self.audio.pinned.clone();
+        if self.audio.error.is_none() {prefs.remember(name,self.audio.sample_rate,buffer);}
+        prefs.save();
+        if playing && self.audio.error.is_none() {self.shared.send(Cmd::PlayFrom(position));}
+    }
+
+    /// The right end of the dock: master level, tempo (drag, click to type, Tap), 4/4, metronome with count-in, load.
+    fn album_dock_right(&mut self,ui:&mut Ui,ctx:&egui::Context) {
+        // track freezes asked for in the "+" menu of a track: started and finished here, once a frame
+        self.track_freeze_jobs(ctx);
+        // master level: a small rail next to the meter
+        let mut master=self.project.master_volume;
+        let hit=rail_slider(ui,&mut master,0.0,1.0,vec2(64.0,26.0),p_accent(),false)
+            .on_hover_text(format!("Громкость мастера · {:+.1} dB",crate::ui::widgets::db(master)));
+        if hit.changed() || (master-self.project.master_volume).abs()>1e-6 {
+            self.project.master_volume=master;
+            self.publish_edits();
+        }
+        if hit.double_clicked() {self.project.master_volume=0.65;self.publish_edits();}
+        ui.add_space(6.0);
+        // tempo: drag up/down or sideways, double click to type; Tap beside it
+        let before=self.project.bpm;
+        ui.add(egui::DragValue::new(&mut self.project.bpm).range(40.0..=300.0).speed(0.3).max_decimals(1).suffix(" BPM"))
+            .on_hover_text("Темп: тяни мышью или дважды кликни и впиши");
+        let tap_id=egui::Id::new("album_tap_tempo");
+        if ui.add(egui::Button::new(RichText::new("Tap").size(fs(11.0))).min_size(vec2(34.0,26.0)))
+            .on_hover_text("Стучи в ритм: темп по последним ударам").clicked() {
+            let now=ui.input(|i|i.time);
+            let mut taps=ctx.data(|d|d.get_temp::<Vec<f64>>(tap_id)).unwrap_or_default();
+            if taps.last().is_some_and(|&t|now-t>2.0) {taps.clear();}
+            taps.push(now);
+            if taps.len()>6 {taps.remove(0);}
+            if taps.len()>=2 {
+                let span=(taps[taps.len()-1]-taps[0])/(taps.len()-1) as f64;
+                if span>0.0 {self.project.bpm=((60.0/span) as f32).clamp(40.0,300.0).round();}
+            }
+            ctx.data_mut(|d|d.insert_temp(tap_id,taps));
+        }
+        if (self.project.bpm-before).abs()>1e-6 {self.publish_edits();}
+        ui.label(RichText::new("4/4").size(fs(12.0)).color(muted())).on_hover_text("Размер такта");
+        // metronome; the count-in is in its right-click menu
+        let on=self.project.metronome;
+        let met=ui.add(state_button("♩",on).min_size(vec2(30.0,26.0)))
+            .on_hover_text(if count_in_on() {"Метроном · правый клик: отсчёт 1 такт перед записью (вкл)"} else {"Метроном · правый клик: отсчёт перед записью (выкл)"});
+        if met.clicked() {self.project.metronome=!on;self.publish_edits();}
+        met.context_menu(|ui| {
+            let mut c=count_in_on();
+            if ui.checkbox(&mut c,"Отсчёт 1 такт перед записью").changed() {set_count_in(c);}
+        });
+        // load of the sound: how much of each buffer's time the engine takes
+        let load=f32::from_bits(self.shared.cpu.load(Ordering::Relaxed)).clamp(0.0,999.0);
+        let (rect,resp)=ui.allocate_exact_size(vec2(40.0,26.0),Sense::hover());
+        let color=if load>85.0 {Color32::from_rgb(235,80,80)} else if load>60.0 {Color32::from_rgb(240,180,60)} else {muted()};
+        let p=ui.painter();
+        let bar=Rect::from_min_size(pos2(rect.left(),rect.bottom()-4.0),vec2(rect.width(),3.0));
+        p.rect_filled(bar,1.5,theme::INSET());
+        p.rect_filled(Rect::from_min_size(bar.min,vec2(bar.width()*(load/100.0).min(1.0),bar.height())),1.5,color);
+        p.text(pos2(rect.center().x,rect.top()+9.0),Align2::CENTER_CENTER,format!("{:.0}%",load),FontId::proportional(fs(11.0)),color);
+        // overloads: a buffer that took (nearly) all its time may have clicked; a red dot stays for a few seconds after one
+        let count=self.shared.overloads.load(Ordering::Relaxed);
+        let seen_id=egui::Id::new("dock_overloads_seen");
+        let (seen,at)=ctx.data(|d|d.get_temp::<(u32,f64)>(seen_id)).unwrap_or((count,f64::NEG_INFINITY));
+        let now=ctx.input(|i|i.time);
+        let at=if count!=seen {now} else {at};
+        ctx.data_mut(|d|d.insert_temp(seen_id,(count,at)));
+        let fresh=now-at<4.0;
+        if fresh {
+            p.circle_filled(pos2(rect.right()-3.0,rect.top()+3.0),3.5,Color32::from_rgb(235,80,80));
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        let hint="Нагрузка звука: сколько времени движок тратит на каждый кусок звука. Выше 85% — возможны щелчки";
+        if count>0 {
+            resp.on_hover_text(format!("{hint}\n\nПерегрузок с запуска: {count}{}. Помогает заморозка тяжёлых дорожек (меню «+» дорожки) или буфер побольше в «Звук и MIDI»",
+                if fresh {" (только что)"} else {""}));
+        } else {
+            resp.on_hover_text(hint);
+        }
+        if self.m_transport_playing(ctx) {ctx.request_repaint_after(std::time::Duration::from_millis(250));}
+    }
+
+    /// Recording with a count-in: one bar of metronome first, the recording itself starts on the next bar.
+    pub(super) fn album_count_in_tick(&mut self,ctx:&egui::Context) {
+        let id=egui::Id::new(COUNT_IN);
+        let Some((target,metronome_before))=ctx.data(|d|d.get_temp::<(u32,bool)>(id)) else {return};
+        if !self.m_transport_playing(ctx) {
+            self.project.metronome=metronome_before;
+            self.publish_edits();
+            ctx.data_mut(|d|d.remove::<(u32,bool)>(id));
+            self.status="Отсчёт отменён".into();
+            return;
+        }
+        let at=self.shared.position.load(Ordering::Relaxed);
+        if at>=target {
+            self.project.metronome=metronome_before;
+            self.publish_edits();
+            ctx.data_mut(|d|d.remove::<(u32,bool)>(id));
+            self.record=true;
+            let lane=self.arr.sel_lane.min(self.project.arrangement.tracks.len().saturating_sub(1));
+            self.status=format!("Пишу MIDI на «{}»: играй",self.project.arrangement.tracks[lane].name);
+        } else {
+            let beats=(target-at).div_ceil(crate::sequencer::PPQ);
+            self.status=format!("Отсчёт… {beats}");
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
     }
 
     /// Song position: click or drag to move the playhead; bar ticks along the track.
@@ -1130,72 +1341,24 @@ impl WinteriaApp {
     /// Look and behaviour of the program: a panel at the right.
     pub(in crate::ui) fn album_settings_panel(&mut self,ctx:&egui::Context) {
         let flag=egui::Id::new("album_settings_open");
+        // Ctrl+, opens and closes the settings (as in most programs)
+        // by the physical key too: on the Russian layout that key types «б»
+        let pressed=ctx.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{key,physical_key,pressed:true,repeat:false,modifiers}
+            if modifiers.command && (*key==egui::Key::Comma || *physical_key==Some(egui::Key::Comma)))));
+        if pressed {
+            let open=ctx.data(|d|d.get_temp::<bool>(flag)).unwrap_or(false);
+            ctx.data_mut(|d|d.insert_temp(flag,!open));
+        }
         if !ctx.data(|d|d.get_temp::<bool>(flag)).unwrap_or(false) {return;}
         let mut open_audio=false;
         let mut open_keys=false;
-        let close=mobile_side_editor(ctx,egui::Id::new("album_settings"),"Настройки",egui::Align::Max,0.24,|ui| {
+        let close=mobile_side_editor(ctx,egui::Id::new("album_settings"),"Настройки",egui::Align::Max,0.30,|ui| {
             mobile_scroll(egui::ScrollArea::vertical()).id_salt("album_settings_body").auto_shrink([false,true]).show(ui,|ui| {
                 ui.spacing_mut().item_spacing=vec2(8.0,8.0);
                 let wide=ui.available_width()-12.0;
                 let cell=|parts:f32| vec2((wide-8.0*(parts-1.0))/parts,32.0);
-                panel_title(ui,"Тема");
-                ui.horizontal(|ui| {
-                    for (light,label) in [(false,"Тёмная"),(true,"Светлая")] {
-                        if ui.add_sized(cell(2.0),state_button(label,theme::ocean_light()==light)).clicked() {
-                            theme::set_ocean_light(light);
-                            theme::apply_visuals(ui.ctx());
-                        }
-                    }
-                });
-                panel_title(ui,if theme::ocean_light() {"Палитра светлой темы"} else {"Палитра тёмной темы"});
-                ui.horizontal_wrapped(|ui| {
-                    for (i,label) in theme::ALBUM_PALETTES.iter().enumerate() {
-                        if ui.add_sized(cell(3.0),state_button(*label,theme::album_palette()==i as u8)).clicked() {
-                            theme::set_album_palette(i as u8);
-                            theme::apply_visuals(ui.ctx());
-                        }
-                    }
-                });
-                // the palettes of the other themes: a colour dot each, its name on hover
-                ui.label(egui::RichText::new("Из других тем").small().color(theme::DIM()));
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing=vec2(6.0,6.0);
-                    for n in theme::ALBUM_PALETTES.len() as u8..theme::neutral_first() {
-                        let (rect,resp)=ui.allocate_exact_size(vec2(24.0,24.0),egui::Sense::click());
-                        let chosen=theme::album_palette()==n;
-                        let p=ui.painter();
-                        p.circle_filled(rect.center(),if resp.hovered() {10.5} else {9.5},theme::palette_swatch(n));
-                        if chosen {
-                            p.circle_stroke(rect.center(),11.5,egui::Stroke::new(2.0,theme::TEXT()));
-                        }
-                        let resp=resp.on_hover_text(theme::palette_name(n));
-                        if resp.clicked() {
-                            theme::set_album_palette(n);
-                            theme::apply_visuals(ui.ctx());
-                        }
-                    }
-                });
-                // the neutral grey pack: plain grey surfaces, only the accent has colour
-                ui.label(egui::RichText::new("Нейтральные серые").small().color(theme::DIM()));
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing=vec2(6.0,6.0);
-                    for n in theme::neutral_first()..theme::palette_count() {
-                        let (rect,resp)=ui.allocate_exact_size(vec2(30.0,30.0),egui::Sense::click());
-                        let chosen=theme::album_palette()==n;
-                        let p=ui.painter();
-                        // a grey tile of the palette's surface with its accent as a dot
-                        let tone=theme::neutral_tone(n).unwrap_or(1.0);
-                        let g=((0x1C as f32)*tone).round().min(255.0) as u8;
-                        p.rect_filled(rect.shrink(2.0),6.0,egui::Color32::from_gray(g));
-                        p.rect_stroke(rect.shrink(2.0),6.0,egui::Stroke::new(if chosen {2.0} else {1.0},if chosen {theme::TEXT()} else if resp.hovered() {theme::MID()} else {egui::Color32::from_gray(70)}));
-                        p.circle_filled(rect.center(),if resp.hovered() {6.5} else {5.5},theme::palette_swatch(n));
-                        let resp=resp.on_hover_text(theme::palette_name(n));
-                        if resp.clicked() {
-                            theme::set_album_palette(n);
-                            theme::apply_visuals(ui.ctx());
-                        }
-                    }
-                });
+                self.album_theme_gallery(ui);
+                ui.separator();
                 panel_title(ui,"Масштаб");
                 ui.horizontal(|ui| {
                     for percent in [80u8,90,100,115,125] {
@@ -1206,6 +1369,22 @@ impl WinteriaApp {
                     }
                 });
                 ui.separator();
+                // plugins that crashed the program: off until let back
+                let banned=crate::plugin_host::blacklist();
+                if !banned.is_empty() {
+                    panel_title(ui,"Плагины в песочнице");
+                    ui.label(RichText::new("Они роняли программу и теперь работают в отдельном процессе: их падение не закроет Winteria. «В программу» — снова запускать внутри").size(fs(11.0)).color(muted()));
+                    for (path,why) in banned {
+                        let name=std::path::Path::new(&path).file_stem().map(|s|s.to_string_lossy().to_string()).unwrap_or_default();
+                        ui.horizontal(|ui| {
+                            if ui.add_sized(vec2(78.0,26.0),egui::Button::new("В программу")).on_hover_text(&path).clicked() {
+                                crate::plugin_host::blacklist_remove(&path);
+                            }
+                            ui.add(egui::Label::new(RichText::new(format!("{name} · {why}")).size(fs(12.0))).truncate());
+                        });
+                    }
+                    ui.separator();
+                }
                 panel_title(ui,"Звук");
                 check(ui,&mut self.project.metronome,"Метроном");
                 let mut sounds=crate::sounds_on();
@@ -1314,6 +1493,11 @@ impl WinteriaApp {
                 if reopen {
                     self.audio.open_pinned(&self.dev_sel,self.rate_sel,self.buffer_sel);
                     self.rate_sel=self.audio.sample_rate;
+                    // kept for next time, and for this device when it is picked again
+                    let mut prefs=crate::ui::device_prefs::DevicePrefs::load();
+                    prefs.pinned=self.audio.pinned.clone();
+                    if self.audio.error.is_none() {prefs.remember(&self.dev_sel,self.audio.sample_rate,self.buffer_sel);}
+                    prefs.save();
                 }
                 match &self.audio.error {
                     Some(error)=>{ui.colored_label(RED,error);}
@@ -1423,6 +1607,7 @@ impl WinteriaApp {
                     Some(index)=>self.album_clip_page(ui,index,body),
                     None=>{
                         if self.album_track_actions(ui){deleted=true;return;}
+                        self.album_quick_rhythm(ui);
                         ui.separator();
                         let body=ui.available_height().max(80.0);
                         // Track Settings owns its scrolling panes and needs a finite viewport.
@@ -1447,6 +1632,97 @@ impl WinteriaApp {
             self.m_track_effect_picker(ctx,picker,self.arr.sel_lane);
         }else{self.m_instrument_panel(ctx);}
         true
+    }
+
+    /// FL's "fill each N steps" for a whole track: a MIDI track gets notes, an audio track copies of its sound,
+    /// every 1/16, 1/8, 1/4, 1/2 or bar, on the offbeats or at random.
+    fn album_quick_rhythm(&mut self,ui:&mut Ui) {
+        let lane=self.arr.sel_lane;
+        let Some(track)=self.project.arrangement.tracks.get(lane) else {return;};
+        if track.playlist_locked {return;}
+        let audio=track.kind==crate::arrangement::TrackKind::Audio;
+        let id=egui::Id::new("album_quick_rhythm");
+        let mut bars=ui.data(|d|d.get_temp::<u32>(id.with("bars"))).unwrap_or(4);
+        let mut pick:Option<(u32,u8)>=None; // (step in ticks, 0 on the grid / 1 offbeats / 2 random / 3 clear)
+        egui::CollapsingHeader::new(RichText::new("Быстрый ритм").strong()).id_salt(id).default_open(false).show(ui,|ui| {
+            ui.label(RichText::new(if audio {"Расставит копии звука дорожки по сетке, начиная с её клипа"} else {"Заполнит ноты дорожки по сетке: та же высота, что у её нот"}).size(fs(10.5)).color(muted()));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Тактов").color(muted()));
+                for n in [1u32,2,4,8] {
+                    if ui.add(state_button(&n.to_string(),bars==n).min_size(vec2(30.0,24.0))).clicked() {bars=n;}
+                }
+            });
+            let beat=TICKS_PER_BAR/4;
+            ui.horizontal_wrapped(|ui| {
+                for (label,step) in [("1/16",beat/4),("1/8",beat/2),("1/4",beat),("1/2",beat*2),("Такт",TICKS_PER_BAR)] {
+                    if ui.add(egui::Button::new(label).min_size(vec2(44.0,26.0))).on_hover_text(format!("Каждые {label}")).clicked() {pick=Some((step,0));}
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Офбиты").on_hover_text("Между долями: хэт, бас в отскок").clicked() {pick=Some((beat,1));}
+                if ui.button("Случайно").on_hover_text("Восьмые, примерно половина из них").clicked() {pick=Some((beat/2,2));}
+                if ui.button("Очистить").clicked() {pick=Some((beat,3));}
+            });
+        });
+        ui.data_mut(|d|d.insert_temp(id.with("bars"),bars));
+        let Some((step,mode))=pick else {return;};
+        let span=bars*TICKS_PER_BAR;
+        // the same choice gives the same "random" each time: seeded by the track and the length
+        let mut seed=(lane as u32+1).wrapping_mul(2654435761)^span;
+        let mut keep=|at:u32| match mode {
+            2=>{seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;at==0 || seed%2==0}
+            _=>true,
+        };
+        let starts:Vec<u32>=if mode==3 {Vec::new()} else {
+            let first=if mode==1 {step/2} else {0};
+            (0..).map(|k|first+k*step).take_while(|&at|at<span).filter(|&at|keep(at)).collect()
+        };
+        self.m_playlist_undo_step();
+        if audio {
+            let Some(source)=self.arr.sel_clip.filter(|&i|self.project.arrangement.clips.get(i).is_some_and(|c|c.audio && c.lane==lane))
+                .or_else(||self.project.arrangement.clips.iter().position(|c|c.audio && c.lane==lane)) else {
+                self.status="Сначала положи звук на эту дорожку".into();
+                return;
+            };
+            let clip=self.project.arrangement.clips[source];
+            let from=clip.start;
+            // the copies of this sound in the span are replaced; other sounds on the track stay
+            self.project.arrangement.clips.retain(|c|!(c.audio && c.lane==lane && c.pattern==clip.pattern && c.start>=from && c.start<from+span));
+            let len=clip.len.min(step).max(1);
+            for at in &starts {
+                self.project.arrangement.clips.push(crate::arrangement::Clip{start:from+at,len,..clip});
+            }
+            self.arr.sel_clip=None;
+            self.arr.sel.clear();
+            self.status=if starts.is_empty() {"Копии звука убраны".into()} else {format!("Звук расставлен: {} раз за {} такт.",starts.len(),bars)};
+        } else {
+            let pi=self.project.lane_pattern(lane);
+            // the note most used on this track, else middle C
+            let pattern=&self.project.patterns[pi];
+            let mut counts=[0u32;128];
+            for note in &pattern.notes {counts[note.pitch as usize & 127]+=1;}
+            let pitch=(0..128).max_by_key(|&p|counts[p]).filter(|&p|counts[p]>0).unwrap_or(60) as u8;
+            let instrument=self.project.arrangement.tracks[lane].instrument.unwrap_or(self.roll.track);
+            let pattern=&mut self.project.patterns[pi];
+            pattern.notes.retain(|note|!(note.pitch==pitch && note.start<span));
+            let len=(step*3/4).max(TICKS_PER_STEP/2);
+            for &at in &starts {
+                pattern.notes.push(crate::piano_roll::Note{start:at,len,pitch,vel:100,track:instrument,slide:false,mute:false,pan:0,chance:100});
+            }
+            pattern.notes.sort_by_key(|note|note.start);
+            let steps_needed=span.div_ceil(TICKS_PER_STEP);
+            if pattern.length_steps<steps_needed {pattern.length_steps=steps_needed;}
+            // the track's clip in the Playlist shows the whole span
+            if let Some(clip)=self.project.arrangement.clips.iter_mut().find(|c|c.lane==lane && !c.audio && c.pattern==pi) {
+                if clip.len<span {clip.len=span;}
+            } else if !starts.is_empty() {
+                let at=self.project.arrangement.clips.iter().filter(|c|c.lane==lane).map(|c|c.start).min().unwrap_or(0);
+                let clip=crate::arrangement::Clip::new(pi,lane,at,span,false);
+                self.project.arrangement.clips.push(clip);
+            }
+            self.status=if starts.is_empty() {"Ноты ритма убраны".into()} else {format!("Ритм заполнен: {} нот за {} такт.",starts.len(),bars)};
+        }
+        self.publish_edits();
     }
 
     /// Mute, solo, lock and delete of the selected track, above its settings. Returns true when the track was deleted.
@@ -1743,7 +2019,9 @@ fn header_tool(ui:&mut Ui,symbol:Icon,label:&str,hint:&str,on:bool,wide:bool)->b
     icon(ui.painter(),symbol,pos2(if wide {hit.rect.left()+19.0} else {hit.rect.center().x},center),color);
     if wide {ui.painter().text(pos2(hit.rect.left()+33.0,center),egui::Align2::LEFT_CENTER,label,font,color);}
     let hint=toolbar_hint(ui,hint);
-    let hit=if wide {hit.on_hover_text(hint)} else {hit.on_hover_ui(|ui| {ui.label(label);ui.label(hint);})};
+    // the name only when the hint does not already say it
+    let text=if wide || hint.to_lowercase().contains(&label.to_lowercase()) {hint.to_string()} else {format!("{label} · {hint}")};
+    let hit=hit.on_hover_text(text);
     hit.clicked()
 }
 

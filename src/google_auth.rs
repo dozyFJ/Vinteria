@@ -68,6 +68,35 @@ fn config_path() -> Option<std::path::PathBuf> {
     dirs.into_iter().map(|d| d.join(CONFIG)).find(|p| p.exists())
 }
 
+fn token_path() -> std::path::PathBuf {
+    user_dir().join("google_token")
+}
+
+/// The user's Winteria folder (`%USERPROFILE%\.winteria`).
+pub fn winteria_dir() -> std::path::PathBuf {
+    user_dir()
+}
+
+/// Whether the signed-in Google account allowed Winteria its files on Google Drive (signed in since syncing came).
+pub fn can_sync() -> bool {
+    profile().is_some_and(|p| !p.email.is_empty()) && token_path().exists()
+}
+
+/// A fresh access token for Google Drive, from the kept refresh token.
+pub fn access_token() -> Result<String, String> {
+    let refresh = std::fs::read_to_string(token_path()).map_err(|_| "войди через Google заново, чтобы включить синхронизацию".to_string())?;
+    let cfg = load_config()?;
+    let tok = curl(&[
+        "https://oauth2.googleapis.com/token",
+        "-d", &format!("client_id={}", enc(&cfg.client_id)),
+        "-d", &format!("client_secret={}", enc(&cfg.client_secret)),
+        "-d", &format!("refresh_token={}", enc(refresh.trim())),
+        "-d", "grant_type=refresh_token",
+    ])?;
+    tok["access_token"].as_str().map(str::to_string)
+        .ok_or_else(|| format!("Google: {}", tok["error_description"].as_str().or(tok["error"].as_str()).unwrap_or("нет доступа")))
+}
+
 fn profile_path() -> std::path::PathBuf {
     user_dir().join(PROFILE)
 }
@@ -104,10 +133,23 @@ pub fn create_config_template() -> std::path::PathBuf {
     std::fs::canonicalize(&path).unwrap_or(path)
 }
 
+/// A local account: only a name, kept on this computer, no internet needed.
+pub fn sign_in_local(name: &str) {
+    let p = Profile { name: name.to_string(), email: String::new(), picture: String::new() };
+    let _ = std::fs::create_dir_all(user_dir());
+    let _ = std::fs::remove_file(user_dir().join("avatar.img"));
+    let _ = std::fs::write(profile_path(), serde_json::to_string(&p).unwrap_or_default());
+    with(|s| {
+        s.profile = Some(p);
+        s.status = Status::SignedOut;
+    });
+}
+
 pub fn sign_out() {
     let _ = std::fs::remove_file(PROFILE);
     let _ = std::fs::remove_file(profile_path());
     let _ = std::fs::remove_file(user_dir().join("avatar.img"));
+    let _ = std::fs::remove_file(token_path());
     with(|s| {
         s.profile = None;
         s.status = Status::SignedOut;
@@ -170,7 +212,7 @@ fn nonce() -> String {
 }
 
 fn curl(args: &[&str]) -> Result<serde_json::Value, String> {
-    let out = Command::new("curl.exe").arg("-sS").args(args).output().map_err(|e| format!("curl.exe: {e}"))?;
+    let out = crate::updater::curl().arg("-sS").args(args).output().map_err(|e| format!("curl.exe: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -209,10 +251,10 @@ fn run(cfg: &Config) -> Result<Profile, String> {
     let redirect = format!("http://127.0.0.1:{port}");
     let state = nonce();
     let url = format!(
-        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&prompt=select_account",
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&access_type=offline&prompt=consent%20select_account",
         enc(&cfg.client_id),
         enc(&redirect),
-        enc("openid email profile"),
+        enc("openid email profile https://www.googleapis.com/auth/drive.file"),
         state
     );
     Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).spawn().map_err(|e| format!("could not open the browser: {e}"))?;
@@ -255,6 +297,11 @@ fn run(cfg: &Config) -> Result<Profile, String> {
             "-d", "grant_type=authorization_code",
         ])?;
         let access = tok["access_token"].as_str().ok_or_else(|| tok["error_description"].as_str().unwrap_or("no access token").to_string())?.to_string();
+        // the key for syncing with Google Drive later on: kept only on this computer, in the user's own folder
+        if let Some(refresh) = tok["refresh_token"].as_str() {
+            let _ = std::fs::create_dir_all(user_dir());
+            let _ = std::fs::write(token_path(), refresh);
+        }
         let info = curl(&["https://openidconnect.googleapis.com/v1/userinfo", "-H", &format!("Authorization: Bearer {access}")])?;
         let picture = info["picture"].as_str().unwrap_or("").to_string();
         if picture.starts_with("https://") {
@@ -262,7 +309,7 @@ fn run(cfg: &Config) -> Result<Profile, String> {
             let sized = match picture.rfind('=') { Some(i) if picture[i..].contains("-c") => format!("{}=s128-c", &picture[..i]), _ => picture.clone() };
             let _ = std::fs::create_dir_all(user_dir());
             let file = user_dir().join("avatar.img");
-            let _ = Command::new("curl.exe").args(["-sS", "-L", "-o"]).arg(&file).arg(&sized).status();
+            let _ = crate::updater::curl().args(["-sS", "-L", "-o"]).arg(&file).arg(&sized).status();
         }
         Ok(Profile {
             name: info["name"].as_str().unwrap_or("").to_string(),

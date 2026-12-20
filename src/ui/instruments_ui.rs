@@ -16,6 +16,7 @@ pub enum Inst {
     Analog,
     Sampler,
     Prism,
+    Sakura,
 }
 
 impl Inst {
@@ -27,6 +28,7 @@ impl Inst {
             Inst::Analog => "Analog",
             Inst::Sampler => "808 Sampler",
             Inst::Prism => "Prism",
+            Inst::Sakura => "Сакура",
         }
     }
     pub fn subtitle(self) -> &'static str {
@@ -37,6 +39,7 @@ impl Inst {
             Inst::Analog => "Diva-style analog synth",
             Inst::Sampler => "plays an 808 sample from the pack on every key",
             Inst::Prism => "additive synth, 256 harmonics",
+            Inst::Sakura => "кото, сямисэн, сякухати, колокол, тайко",
         }
     }
     pub fn from_track(t: Track) -> Inst {
@@ -48,6 +51,7 @@ impl Inst {
             Track::Drums => Inst::Poly,
             Track::Sampler => Inst::Sampler,
             Track::Prism => Inst::Prism,
+            Track::Sakura => Inst::Sakura,
         }
     }
     pub fn track(self) -> Track {
@@ -58,6 +62,7 @@ impl Inst {
             Inst::Analog => Track::Analog,
             Inst::Sampler => Track::Sampler,
             Inst::Prism => Track::Prism,
+            Inst::Sakura => Track::Sakura,
         }
     }
 }
@@ -152,6 +157,7 @@ pub fn show_mobile(ui: &mut Ui, project: &mut Project, inst: &mut Inst, lane: us
                 Inst::Analog => analog_panel(ui, project),
                 Inst::Sampler => sampler_panel(ui, project, lane),
                 Inst::Prism => prism_panel(ui, project),
+                Inst::Sakura => sakura_panel(ui, project),
             }
         });
         ui.data_mut(|d| d.remove::<bool>(egui::Id::new("inst_mobile_layout")));
@@ -192,6 +198,13 @@ const PRESETS: &[Preset] = &[
     Preset { cat: "Keys", name: "Prism Square Keys", engine: Track::Prism, key: "Square Keys" },
     Preset { cat: "Pad", name: "Prism Notch Sweep", engine: Track::Prism, key: "Notch Sweep" },
     Preset { cat: "Bass", name: "Prism Wobble Bass", engine: Track::Prism, key: "Wobble Bass" },
+    Preset { cat: "Pluck", name: "Сакура: Кото", engine: Track::Sakura, key: "Koto" },
+    Preset { cat: "Pluck", name: "Сакура: Кото в хирадзёси", engine: Track::Sakura, key: "Koto Hirajoshi" },
+    Preset { cat: "Pluck", name: "Сакура: Сямисэн", engine: Track::Sakura, key: "Shamisen" },
+    Preset { cat: "Lead", name: "Сакура: Сякухати", engine: Track::Sakura, key: "Shakuhachi" },
+    Preset { cat: "Lead", name: "Сакура: Сякухати в ин-сэн", engine: Track::Sakura, key: "Shakuhachi In-sen" },
+    Preset { cat: "Bell", name: "Сакура: Храмовый колокол", engine: Track::Sakura, key: "Bell" },
+    Preset { cat: "Bass", name: "Сакура: Тайко", engine: Track::Sakura, key: "Taiko" },
     Preset { cat: "Guitar", name: "Acoustic Guitar", engine: Track::Wavetable, key: "Acoustic Guitar" },
     Preset { cat: "Guitar", name: "Nylon Guitar", engine: Track::Wavetable, key: "Nylon Guitar" },
     Preset { cat: "Guitar", name: "Clean Electric", engine: Track::Wavetable, key: "Clean Electric" },
@@ -295,13 +308,14 @@ pub fn presets_of(t: Track) -> Vec<&'static str> {
 /// Put the synth settings of track `lane` where the panels edit them (the project fields), or back: calling it twice is a no-op.
 /// This is how every track gets an independent plugin without the panels knowing about tracks.
 pub fn swap_lane_params(project: &mut Project, lane: usize) {
-    let Project { synth, bass, wt, analog, prism, arrangement, .. } = project;
+    let Project { synth, bass, wt, analog, prism, sakura, arrangement, .. } = project;
     if let Some(t) = arrangement.tracks.get_mut(lane).filter(|t| t.snd.own) {
         std::mem::swap(synth, &mut t.snd.synth);
         std::mem::swap(bass, &mut t.snd.bass);
         std::mem::swap(wt, &mut t.snd.wt);
         std::mem::swap(analog, &mut t.snd.analog);
         std::mem::swap(prism, &mut t.snd.prism);
+        std::mem::swap(sakura, &mut t.snd.sakura);
     }
 }
 
@@ -334,6 +348,7 @@ fn apply_preset(project: &mut Project, p: &Preset) {
         Track::Wavetable => project.wt = WavetableParams::preset(p.key),
         Track::Analog => project.analog = AnalogParams::preset(p.key),
         Track::Prism => project.prism = PrismParams::preset(p.key),
+        Track::Sakura => project.sakura = SakuraParams::preset_key(p.key),
         Track::Bass808 => project.bass = Bass808Params::preset(p.key),
         _ => {}
     }
@@ -385,6 +400,12 @@ pub(super) fn preset_preview(track: Track, name: &str) -> Option<crate::project:
             let mut voice = PrismSynth::new();
             voice.note_on(pitch, velocity, u64::MAX);
             render_voice!(voice, PrismParams::preset(preset.key), voice.note_off(pitch));
+        }
+        Track::Sakura => {
+            let mut voice = crate::instruments::sakura::SakuraSynth::new();
+            let pitch = if preset.key == "Taiko" { 45 } else { pitch };
+            voice.note_on(pitch, velocity, u64::MAX);
+            render_voice!(voice, SakuraParams::preset_key(preset.key), voice.note_off(pitch));
         }
         Track::Synth => {
             let mut voice = Synth::new();
@@ -482,6 +503,7 @@ fn show_engine(ui: &mut Ui, project: &mut Project, inst: &mut Inst, lane: usize)
         Inst::Analog => analog_panel(ui, project),
         Inst::Sampler => sampler_panel(ui, project, lane),
         Inst::Prism => prism_panel(ui, project),
+        Inst::Sakura => sakura_panel(ui, project),
     });
 }
 
@@ -1001,6 +1023,70 @@ fn analog_panel(ui: &mut Ui, project: &mut Project) {
         });
     });
     let _ = Rect::NOTHING;
+}
+
+/// Сакура: pick the instrument, the Japanese scale the keys are held to, then a few knobs that mean something for it.
+fn sakura_panel(ui: &mut Ui, project: &mut Project) {
+    let p = &mut project.sakura;
+    frame().show(ui, |ui| {
+        ui.set_width(fit_w(ui, 760.0));
+        ui.vertical(|ui| {
+            row(ui, |ui| {
+                ui.label(egui::RichText::new("САКУРА").color(TEAL()).strong().size(15.0));
+                ui.label(egui::RichText::new("японские инструменты: щипковые струны, флейта, колокол, барабан").color(DIM()));
+            });
+            section_label(ui, "ИНСТРУМЕНТ");
+            row(ui, |ui| {
+                for kind in SakuraKind::ALL {
+                    if ui.add(state_button(kind.name(), p.kind == kind)).on_hover_text("Сменить инструмент: настройки встанут как у него").clicked() && p.kind != kind {
+                        let (scale, root) = (p.scale, p.root);
+                        *p = SakuraParams { scale, root, ..SakuraParams::preset(kind) };
+                    }
+                }
+            });
+            section_label(ui, "ЛАД");
+            row(ui, |ui| {
+                for scale in SakuraScale::ALL {
+                    ui.selectable_value(&mut p.scale, scale, scale.name());
+                }
+            });
+            if p.scale != SakuraScale::Off {
+                row(ui, |ui| {
+                    ui.label(egui::RichText::new("Тоника").color(DIM()));
+                    const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+                    for (k, name) in NAMES.iter().enumerate() {
+                        ui.selectable_value(&mut p.root, k as u8, *name);
+                    }
+                });
+                let notes: Vec<&str> = p.scale.steps().iter().map(|s| ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"][(*s as usize + p.root as usize) % 12]).collect();
+                ui.label(egui::RichText::new(format!("Любая клавиша играет ближайшую ноту лада: {}", notes.join(" "))).color(DIM()));
+            }
+            section_label(ui, "ЗВУК");
+            let breath = match p.kind {
+                SakuraKind::Shamisen => "Савари",
+                SakuraKind::Shakuhachi => "Дыхание",
+                _ => "",
+            };
+            row(ui, |ui| {
+                lin_knob(ui, "Тон", &mut p.tone, 0.0, 1.0, "");
+                lin_knob(ui, if p.kind == SakuraKind::Shakuhachi { "Длина" } else { "Звучит" }, &mut p.decay, 0.1, 3.0, "");
+                if p.kind != SakuraKind::Shakuhachi {
+                    lin_knob(ui, if p.kind == SakuraKind::Taiko { "Обод" } else { "Корпус" }, &mut p.body, 0.0, 1.0, "");
+                }
+                if matches!(p.kind, SakuraKind::Koto | SakuraKind::Shamisen | SakuraKind::Shakuhachi) {
+                    lin_knob(ui, "Подъезд", &mut p.bend, -3.0, 3.0, "пт");
+                }
+                if p.kind == SakuraKind::Shakuhachi {
+                    lin_knob(ui, "Вибрато", &mut p.vibrato, 0.0, 1.0, "");
+                }
+                if !breath.is_empty() {
+                    lin_knob(ui, breath, &mut p.breath, 0.0, 1.0, "");
+                }
+                time_knob(ui, "Затухание", &mut p.release, 0.02, 5.0);
+                lin_knob(ui, "Громкость", &mut p.volume, 0.0, 1.5, "");
+            });
+        });
+    });
 }
 
 /// Prism: the additive synth. A picture of the harmonics on top (what the filters let through), then timbre, the two

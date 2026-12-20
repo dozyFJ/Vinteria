@@ -71,7 +71,7 @@ pub fn split_clip_midi(project: &mut Project, ci: usize) -> usize {
         project.patterns.push(pat);
         let pi = project.patterns.len() - 1;
         let lane = lane_named(project, &name, TrackKind::Midi, inst);
-        let clip = Clip { pattern: pi, lane, start: c.start, len: c.len, audio: false, offset: c.offset, gain: 1.0, mute: false, reverse: false, fade_in: 0, fade_out: 0, pitch: 0, warp: 0.0, keep: false };
+        let clip = Clip { pattern: pi, lane, start: c.start, len: c.len, audio: false, offset: c.offset, gain: 1.0, mute: false, reverse: false, fade_in: 0, fade_out: 0, pitch: 0, warp: 0.0, keep: false, marks: Default::default() };
         if project.arrangement.can_place(&clip, None) {
             project.arrangement.clips.push(clip);
             count += 1;
@@ -163,7 +163,7 @@ fn render_to_audio_in(project: &mut Project, lane: Option<usize>, dir: &Path) ->
             Some(track) => track.name.clone(),
             None => return Ok(None),
         },
-        None => "Playlist mix".to_owned(),
+        None => "Сведение".to_owned(),
     };
     let mut q = project.clone();
     q.song_mode = true;
@@ -210,6 +210,67 @@ fn render_to_audio_in(project: &mut Project, lane: Option<usize>, dir: &Path) ->
     }
     project.song_mode = true;
     Ok(Some(new_lane))
+}
+
+/// Freezes track `lane` (Ableton's Freeze): its sound is rendered once — its synth or plugin, its own channel and effects,
+/// up to the bus (or the master) it plays into — and from then on the player plays that render instead, so the track costs
+/// no processor. The track keeps its clips and settings; `unfreeze_track` brings them back to life. The track's level and
+/// mute stay live. Returns false when the track has nothing audible (nothing is frozen then).
+pub fn freeze_track(project: &mut Project, lane: usize) -> Result<bool, String> {
+    freeze_track_in(project, lane, Path::new("bounces"))
+}
+
+pub fn freeze_track_in(project: &mut Project, lane: usize, dir: &Path) -> Result<bool, String> {
+    use crate::mixer::NUM_CH;
+    let Some(track) = project.arrangement.tracks.get(lane) else { return Ok(false) };
+    if track.frozen.is_some() { return Ok(true); }
+    let name = track.name.clone();
+    let to = project.track_bus(lane);
+    let mut q = project.clone();
+    q.song_mode = true;
+    q.metronome = false;
+    q.loop_on = false;
+    q.arrangement.clips.retain(|clip| clip.lane == lane && !clip.mute);
+    if q.arrangement.clips.is_empty() { return Ok(false); }
+    for track in &mut q.arrangement.tracks { track.solo = false; }
+    for channel in &mut q.channels { channel.solo = false; }
+    // the live level of the track is applied on playback: rendered at unity, without its level curve
+    let t = &mut q.arrangement.tracks[lane];
+    t.mute = false;
+    t.volume = 1.0;
+    t.auto_vol.clear();
+    // the bus it plays into stays live: in the render it lets the sound through untouched
+    if let Some(bus) = to {
+        if let Some(chain) = q.insert_fx.get_mut(bus) { chain.clear(); }
+        let strip = &mut q.channels[NUM_CH + bus];
+        (strip.volume, strip.pan, strip.mute, strip.solo, strip.output, strip.delay_send) = (1.0, 0.0, false, false, None, 0.0);
+        if let Some(duck) = q.duck.get_mut(bus) { *duck = 0.0; }
+    }
+    q.master_fx = crate::project::MasterFx::default();
+    q.master_volume = 1.0;
+    q.master_chain.clear();
+    q.master_auto.clear();
+    q.punch = 0.0;
+    let bars = export::default_bars(&q).max(1);
+    let settings = ExportSettings { sample_rate: 48000, depth: BitDepth::Float32, bars, tail_secs: 2.0 };
+    let data = export::render_raw(&q, &settings);
+    if data.iter().fold(0.0f32, |m, v| m.max(v.abs())) < 1e-5 { return Ok(false); }
+    let (file, writer) = reserve_wav(project, dir, &name, "freeze")?;
+    if let Err(error) = export::write_wav_to(std::io::BufWriter::new(writer), &data, &settings) {
+        let _ = std::fs::remove_file(&file);
+        return Err(error);
+    }
+    let sound = SampleData::from_frames(settings.sample_rate, 2, &data);
+    let secs = sound.mono.len() as f32 / settings.sample_rate as f32;
+    let pool = project.pool_index(&format!("{name} · заморожено"), &file.to_string_lossy(), Arc::new(sound));
+    let len = ((secs * project.bpm.max(20.0) / 60.0 * PPQ as f32).ceil() as u32).max(1);
+    project.arrangement.tracks[lane].frozen = Some(crate::arrangement::Frozen { pool, to, len });
+    Ok(true)
+}
+
+/// The track plays its own synths and effects again (the render stays in the pool and on disk).
+pub fn unfreeze_track(project: &mut Project, lane: usize) {
+    if let Some(track) = project.arrangement.tracks.get_mut(lane) { track.frozen = None; }
 }
 
 /// A new file for a rendered sound: existing ones are never overwritten.
@@ -386,10 +447,12 @@ fn store_render(project: &mut Project, dir: &Path, name: &str, data: &[f32], set
     }
     let sound = SampleData::from_frames(settings.sample_rate, 2, data);
     let secs = sound.mono.len() as f32 / settings.sample_rate as f32;
-    let idx = project.pool_index(&format!("{name} (render)"), &file.to_string_lossy(), Arc::new(sound));
+    // a whole-playlist render is just «Сведение»; a track's render says whose it is, short enough for a chip
+    let title = if name == "Сведение" { name.to_owned() } else { format!("{name} · аудио") };
+    let idx = project.pool_index(&title, &file.to_string_lossy(), Arc::new(sound));
     project.arrangement.add_track(TrackKind::Audio);
     let new_lane = project.arrangement.tracks.len() - 1;
-    project.arrangement.tracks[new_lane].name = format!("{name} (render)");
+    project.arrangement.tracks[new_lane].name = title;
     let len = duration.unwrap_or_else(|| ((secs * project.bpm / 60.0 * PPQ as f32).floor() as u32).max(24));
     project.arrangement.clips.push(Clip::new(idx, new_lane, start, len, true));
     project.arrangement.tracks[new_lane].audio_brush = Some(idx);
@@ -443,7 +506,7 @@ pub fn render_selection_to_audio(project: &mut Project, indices: &[usize]) -> Re
 
 /// A fresh Beat track for a pattern: first in the list, plays whatever the pattern holds (drums and per-note instruments).
 pub fn beat_track(name: &str) -> ArrTrack {
-    ArrTrack { name: name.to_string(), kind: TrackKind::Midi, mute: false, instrument: None, output: None, transpose: 0, blank: false, sampler: Default::default(), snd: Default::default(), auto_vol: Vec::new(), sidechain_src: false, audio_brush: None, rendered_mix: false, solo: false, arm: false, input: 0, volume: 1.0, group: 0, playlist_locked: false, fx_automation: Vec::new(), plugin: None }
+    ArrTrack { name: name.to_string(), kind: TrackKind::Midi, mute: false, instrument: None, output: None, transpose: 0, blank: false, sampler: Default::default(), snd: Default::default(), auto_vol: Vec::new(), sidechain_src: false, audio_brush: None, rendered_mix: false, solo: false, arm: false, input: 0, volume: 1.0, group: 0, playlist_locked: false, fx_automation: Vec::new(), plugin: None, frozen: None }
 }
 
 #[cfg(test)]
@@ -470,6 +533,93 @@ mod render_tests {
         assert_eq!(p.arrangement.tracks[lane].kind, TrackKind::Audio);
         assert!(p.arrangement.clips.iter().any(|c| c.audio && c.lane == lane && c.len > 0), "no audio clip on the new track");
         assert!(p.arrangement.tracks[0].mute, "the source is muted so the render replaces it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A project with a synth track through its own channel (with an effect) into a bus (with an effect), and a second
+    /// track straight to the master.
+    fn freeze_project() -> Project {
+        use crate::mixer::{NUM_CH, ROLE_BUS, ROLE_CHANNEL};
+        let mut p = Project::default();
+        p.arrangement.tracks = Arrangement::default_tracks();
+        p.arrangement.tracks[0].instrument = Some(Track::Wavetable);
+        p.arrangement.tracks[1].instrument = Some(Track::Bass808);
+        let mut a = Pattern::new("a", 16);
+        a.clip_only = true;
+        for (i, pitch) in [60u8, 64, 67, 72].into_iter().enumerate() {
+            a.notes.push(Note { start: i as u32 * 96, len: 80, pitch, vel: 110, track: Track::Wavetable, slide: false, mute: false, pan: 0, chance: 100 });
+        }
+        let mut b = Pattern::new("b", 16);
+        b.clip_only = true;
+        b.notes.push(Note { start: 0, len: 300, pitch: 36, vel: 100, track: Track::Bass808, slide: false, mute: false, pan: 0, chance: 100 });
+        p.patterns = vec![a, b];
+        p.arrangement.clips.push(Clip::bars(0, 0, 0, 2, false));
+        p.arrangement.clips.push(Clip::bars(1, 1, 0, 2, false));
+        p.adopt_track_params();
+        p.insert_roles.resize(crate::mixer::NUM_INSERTS, 0);
+        p.insert_roles[0] = ROLE_CHANNEL;
+        p.insert_roles[1] = ROLE_BUS;
+        p.channels[NUM_CH].output = Some(1);
+        p.channels[NUM_CH + 1].output = None;
+        p.insert_fx.resize_with(crate::mixer::NUM_INSERTS, Vec::new);
+        p.insert_fx[0].push(crate::fx::FxSlot::new(crate::fx::FxKind::Filter));
+        p.insert_fx[1].push(crate::fx::FxSlot::new(crate::fx::FxKind::Compressor));
+        p.arrangement.tracks[0].output = Some(0);
+        p.arrangement.tracks[0].volume = 0.8;
+        p.song_mode = true;
+        p
+    }
+
+    /// The own synths of tracks render a piece ahead (on other cores): the sound must be the same, bit for bit,
+    /// as one sample at a time.
+    #[test]
+    fn own_synths_in_pieces_sound_exactly_as_sample_by_sample() {
+        let mut p = freeze_project();
+        for track in p.arrangement.tracks.iter_mut().take(2) {
+            track.snd.own = true;
+        }
+        let p = std::sync::Arc::new(p);
+        let play = |block: usize| {
+            let mut e = crate::audio_engine::Engine::new(48000.0);
+            e.set_project(p.clone());
+            e.play();
+            let mut out = vec![0.0f32; 48000 * 3 * 2];
+            for c in out.chunks_mut(block * 2) {
+                e.render(c);
+            }
+            out
+        };
+        let one = play(1);
+        assert!(one.iter().any(|v| v.abs() > 0.05), "the tracks play");
+        for block in [64, 512, 4096] {
+            assert!(play(block) == one, "blocks of {block} sound the same");
+        }
+    }
+
+    #[test]
+    fn a_frozen_track_sounds_as_before_and_thaws() {
+        let mut p = freeze_project();
+        let settings = ExportSettings { sample_rate: 48000, depth: BitDepth::Float32, bars: 2, tail_secs: 0.5 };
+        let before = export::render(&p, &settings);
+        let dir = std::env::temp_dir().join("wynteria_freeze_test");
+        assert!(freeze_track_in(&mut p, 0, &dir).unwrap(), "the track has sound");
+        let frozen = p.arrangement.tracks[0].frozen.expect("frozen");
+        assert_eq!(frozen.to, Some(1), "the render plays into the bus the track's channel went to");
+        let after = export::render(&p, &settings);
+        let loud = before.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        // up to the end of the song (there the player stops and cuts audio, frozen or not, while synths ring out)
+        let song = (settings.bars as f32 * 4.0 * 60.0 / p.bpm * 48000.0) as usize * 2;
+        // and after the first 50 ms, while the mixer's level smoothing settles from the start
+        let diff = before[4800..song].iter().zip(&after[4800..song]).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(loud > 0.05, "the project is audible ({loud})");
+        assert!(diff < loud * 0.02, "frozen sounds like the live track: difference {diff} of {loud}");
+        // the level of a frozen track stays live
+        p.arrangement.tracks[0].volume = 0.0;
+        p.arrangement.tracks[1].mute = true;
+        let silent = export::render(&p, &settings).iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(silent < 1e-3, "level 0 silences the frozen render ({silent})");
+        unfreeze_track(&mut p, 0);
+        assert!(p.arrangement.tracks[0].frozen.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

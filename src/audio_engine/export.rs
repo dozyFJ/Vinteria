@@ -50,6 +50,16 @@ pub fn default_bars(p: &Project) -> u32 {
 
 /// Render the project offline (interleaved stereo f32).
 pub fn render(project: &Project, s: &ExportSettings) -> Vec<f32> {
+    render_with(project, s, false)
+}
+
+/// The song as it reaches the master, before the master's punch and limiter: what a frozen track is made of
+/// (the limiter would also delay it by its look-ahead, and the live master limits it once more anyway).
+pub fn render_raw(project: &Project, s: &ExportSettings) -> Vec<f32> {
+    render_with(project, s, true)
+}
+
+fn render_with(project: &Project, s: &ExportSettings, raw: bool) -> Vec<f32> {
     let mut p = project.clone();
     p.loop_bars = if p.song_mode { s.bars.max(1) } else { p.loop_bars };
     if p.song_mode {
@@ -60,6 +70,7 @@ pub fn render(project: &Project, s: &ExportSettings) -> Vec<f32> {
     super::stretch::prepare_now(&p);
     let mut e = Engine::new(s.sr());
     e.offline_plugins();
+    e.raw_master = raw;
     let _plugins = crate::plugin_host::OfflineGuard::new();
     e.set_project(Arc::new(p));
     e.play();

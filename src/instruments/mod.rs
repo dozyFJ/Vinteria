@@ -9,6 +9,8 @@ pub mod wavetable;
 pub mod analog;
 pub mod prism;
 pub use prism::{PrismFilter, PrismFilterParams, PrismParams};
+pub mod sakura;
+pub use sakura::{SakuraKind, SakuraParams, SakuraScale};
 pub use params::*;
 use serde::{Deserialize, Serialize};
 

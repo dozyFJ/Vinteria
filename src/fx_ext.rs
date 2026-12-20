@@ -1,6 +1,6 @@
 //! Extra built-in processors: the remaining Essentials FX and the Winteria signature effects (ViHalla, ViGross).
 //! Every processor allocates in `new()` only; `run()` is allocation-free and safe for the audio thread.
-use crate::effects::{saturate, Biquad};
+use crate::effects::{saturate, Biquad, Os2};
 use std::f32::consts::{PI, TAU};
 
 /// Parameters of one slot, flattened: `a[0..4]` = `FxSlot::p`, `a[4..12]` = `FxSlot::x`.
@@ -8,6 +8,8 @@ pub type Params = [f32; 12];
 
 pub trait Stereo: Send {
     fn run(&mut self, l: f32, r: f32, a: &Params, sr: f32, bpm: f32) -> (f32, f32);
+    /// samples the sound comes out late (plugin delay compensation lines the other paths up with it)
+    fn latency(&self) -> u32 { 0 }
 }
 
 #[inline]
@@ -62,7 +64,13 @@ impl Stereo for Limit {
     }
 }
 
-pub struct Clip;
+/// clipper, 2x oversampled (a hard clip makes overtones far above half the sample rate)
+pub struct Clip([Os2; 2]);
+impl Clip {
+    pub fn new() -> Self {
+        Clip([Os2::new(); 2])
+    }
+}
 impl Stereo for Clip {
     fn run(&mut self, l: f32, r: f32, a: &Params, _: f32, _: f32) -> (f32, f32) {
         let t = db(a[0]).max(1e-3);
@@ -73,7 +81,9 @@ impl Stereo for Clip {
             let soft = t * (x / t).tanh();
             (hard + (soft - hard) * shape) * out
         };
-        (mixf(l, f(l), a[3]), mixf(r, f(r), a[3]))
+        let (wl, l) = self.0[0].run(l, f);
+        let (wr, r) = self.0[1].run(r, f);
+        (mixf(l, wl, a[3]), mixf(r, wr, a[3]))
     }
 }
 
@@ -104,10 +114,11 @@ impl Stereo for Gate {
 pub struct Saturator {
     lp: [f32; 2],
     dc: [(f32, f32); 2],
+    os: [Os2; 2],
 }
 impl Saturator {
     pub fn new() -> Self {
-        Saturator { lp: [0.0; 2], dc: [(0.0, 0.0); 2] }
+        Saturator { lp: [0.0; 2], dc: [(0.0, 0.0); 2], os: [Os2::new(); 2] }
     }
 }
 impl Stereo for Saturator {
@@ -117,18 +128,20 @@ impl Stereo for Saturator {
         let k = onepole(a[2], sr);
         let out = db(a[4]);
         let mut res = [l, r];
+        let shape = |x: f32| match kind {
+            1 => {
+                let b = 0.25;
+                ((x * drive + b).tanh() - b.tanh()) * 0.9
+            }
+            2 => {
+                let v = x * drive;
+                (v * 1.2).sin() * 0.8 / drive.max(1.0).sqrt()
+            }
+            _ => saturate(x, drive) * 0.95,
+        };
         for (ch, x) in [l, r].into_iter().enumerate() {
-            let y = match kind {
-                1 => {
-                    let b = 0.25;
-                    ((x * drive + b).tanh() - b.tanh()) * 0.9
-                }
-                2 => {
-                    let v = x * drive;
-                    (v * 1.2).sin() * 0.8 / drive.max(1.0).sqrt()
-                }
-                _ => saturate(x, drive) * 0.95,
-            };
+            // the curve runs 2x oversampled; `x` is the dry input, delayed as much as the shaped sound
+            let (y, x) = self.os[ch].run(x, shape);
             // DC blocker (asymmetric tube curves create offset), then tone low-pass
             let (ref mut x1, ref mut y1) = self.dc[ch];
             let dcb = y - *x1 + 0.995 * *y1;

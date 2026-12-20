@@ -73,13 +73,28 @@ pub(in crate::ui::mobile) fn lane_controls(ui: &mut Ui, project: &crate::project
             });
         }
         ui.separator();
+        // the same folders as the Browser's effects: a short menu instead of one list of every effect
         ui.menu_button("Добавить эффект", |ui| {
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                for kind in crate::fx::ALL {
-                    pick(ui, kind.name(), LaneAction::AddFx(kind));
-                }
-            });
+            for (category, title) in [("EQ / Filter", "Эквалайзеры и фильтры"), ("Dynamics", "Динамика"), ("Space", "Пространство"),
+                ("Modulation", "Модуляция"), ("Colour", "Перегруз и окраска"), ("Utility", "Утилиты"), ("", "Время и громкость")] {
+                let known = ["EQ / Filter", "Dynamics", "Space", "Modulation", "Colour", "Utility"];
+                let members: Vec<_> = crate::fx::ALL.into_iter()
+                    .filter(|kind| if category.is_empty() { !known.contains(&kind.category()) } else { kind.category() == category }).collect();
+                if members.is_empty() { continue; }
+                ui.menu_button(format!("{title} · {}", members.len()), |ui| {
+                    for kind in members { pick(ui, kind.name(), LaneAction::AddFx(kind)); }
+                });
+            }
         });
+        ui.separator();
+        // Freeze (as in Ableton): the track is rendered once and plays that, its synths and effects rest
+        let frozen = track.frozen.is_some();
+        let (text, hint) = if frozen { ("Разморозить", "Дорожка снова играет своими синтами и эффектами") }
+            else { ("❄ Заморозить", "Один раз свести дорожку в аудио: её синты и эффекты перестанут нагружать процессор. Громкость и mute работают") };
+        if ui.button(text).on_hover_text(hint).clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(FREEZE_REQUEST), (lane, !frozen)));
+            ui.close_menu();
+        }
     });
     let painter = ui.painter().with_clip_rect(clip_rect);
     let color = if menu.response.hovered() { ink() } else { muted() };
@@ -91,7 +106,62 @@ pub(in crate::ui::mobile) fn lane_controls(ui: &mut Ui, project: &crate::project
     action
 }
 
+const FREEZE_REQUEST: &str = "track_freeze_request";
+
+/// What a freeze in the background brings back: the track (and its name, to find it again), the render, the sound.
+type FreezeDone = (usize, String, Result<Option<(crate::arrangement::Frozen, crate::project::SampleRef)>, String>);
+
 impl WinteriaApp {
+    /// Freezing and thawing tracks asked for in the "+" menu. A freeze renders in the background; the result lands
+    /// in the project when it is ready (the track is found again by its place and name).
+    pub(in crate::ui::mobile) fn track_freeze_jobs(&mut self, ctx: &egui::Context) {
+        let job = egui::Id::new("track_freeze_job");
+        if let Some((lane, freeze)) = ctx.data_mut(|d| d.remove_temp::<(usize, bool)>(egui::Id::new(FREEZE_REQUEST))) {
+            if lane < self.project.arrangement.tracks.len() && !freeze {
+                self.m_playlist_undo_step();
+                crate::bounce::unfreeze_track(&mut self.project, lane);
+                self.arr.msg = format!("{}: разморожена", self.project.arrangement.tracks[lane].name);
+                self.publish_edits();
+            } else if lane < self.project.arrangement.tracks.len()
+                && ctx.data(|d| d.get_temp::<crossbeam_channel::Receiver<FreezeDone>>(job)).is_none()
+            {
+                let mut project = self.project.clone();
+                let name = project.arrangement.tracks[lane].name.clone();
+                let (tx, rx) = crossbeam_channel::bounded::<FreezeDone>(1);
+                let spawned = std::thread::Builder::new().name("winteria-freeze".into()).spawn(move || {
+                    let result = crate::bounce::freeze_track(&mut project, lane).map(|done| done.then(|| {
+                        let frozen = project.arrangement.tracks[lane].frozen.expect("frozen");
+                        (frozen, project.audio_pool[frozen.pool].clone())
+                    }));
+                    let _ = tx.send((lane, name.clone(), result));
+                });
+                if spawned.is_ok() {
+                    ctx.data_mut(|d| d.insert_temp(job, rx));
+                    self.arr.msg = format!("Замораживаю {}…", self.project.arrangement.tracks[lane].name);
+                }
+            }
+        }
+        let Some(rx) = ctx.data(|d| d.get_temp::<crossbeam_channel::Receiver<FreezeDone>>(job)) else { return };
+        let Ok((lane, name, result)) = rx.try_recv() else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            return;
+        };
+        ctx.data_mut(|d| d.remove::<crossbeam_channel::Receiver<FreezeDone>>(job));
+        self.arr.msg = match result {
+            Ok(Some((mut frozen, sound))) if self.project.arrangement.tracks.get(lane).is_some_and(|t| t.name == name) => {
+                self.m_playlist_undo_step();
+                let Some(data) = sound.data.clone() else { return };
+                frozen.pool = self.project.pool_index(&sound.name, &sound.path, data);
+                self.project.arrangement.tracks[lane].frozen = Some(frozen);
+                self.publish_edits();
+                format!("{name}: заморожена ❄ — играет готовое аудио")
+            }
+            Ok(Some(_)) => "Дорожки поменялись, пока шла заморозка: заморозь ещё раз".into(),
+            Ok(None) => format!("{name}: нечего замораживать, дорожка молчит"),
+            Err(error) => format!("Не получилось заморозить: {error}"),
+        };
+    }
+
     fn song_ticks(&self) -> u32 {
         self.project.arrangement.song_end_bar().max(4).saturating_mul(TICKS_PER_BAR)
     }

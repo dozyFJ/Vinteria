@@ -202,7 +202,8 @@ pub(super) fn duplicate_clip(project: &mut Project, i: usize) -> Option<usize> {
             // a MIDI clip's notes belong to the clip: the copy gets notes of its own (editing one must not change the other)
             if !c.audio && project.patterns.get(c.pattern).map_or(false, |p| p.clip_only) {
                 let mut q = project.patterns[c.pattern].clone();
-                q.name = format!("{} copy", q.name);
+                // a clip's copy keeps its name: it is the same part of the song
+
                 project.patterns.push(q);
                 n.pattern = project.patterns.len() - 1;
             }
@@ -218,7 +219,8 @@ pub(super) fn independent_copy(project: &mut Project, c: Clip) -> Clip {
     let mut n = c;
     if !c.audio && project.patterns.get(c.pattern).map_or(false, |p| p.clip_only) {
         let mut q = project.patterns[c.pattern].clone();
-        q.name = format!("{} copy", q.name);
+        // a clip's copy keeps its name: it is the same part of the song
+
         project.patterns.push(q);
         n.pattern = project.patterns.len() - 1;
     }
@@ -626,9 +628,14 @@ fn split_clip(project: &mut Project, i: usize, at: u32) -> bool {
     if at <= c.start || at >= c.end_tick() {
         return false;
     }
-    let played = (f64::from(at - c.start) * project.content_per_tick(&c)).round() as u32;
+    let mut played = (f64::from(at - c.start) * project.content_per_tick(&c)).round() as u32;
     project.arrangement.clips[i].len = at - c.start;
-    let mut right = Clip { start: at, len: c.end_tick() - at, offset: c.offset + played, ..c };
+    // warp markers do not survive a cut (the pieces play straight on from where the cut fell)
+    if !c.marks.is_empty() {
+        played = c.warp_src_at(at - c.start).saturating_sub(c.offset);
+        project.arrangement.clips[i].marks.clear();
+    }
+    let mut right = Clip { start: at, len: c.end_tick() - at, offset: c.offset + played, marks: Default::default(), ..c };
     // a reversed clip is heard from its far end: the left piece gets the later part of the sound, the right one the earlier
     if c.audio && c.reverse {
         project.arrangement.clips[i].offset = c.offset + (f64::from(right.len) * project.content_per_tick(&c)).round() as u32;
@@ -674,7 +681,7 @@ pub fn clip_options(ui: &mut Ui, project: &mut Project, st: &mut ArrState, lib: 
                     let cur = project.arrangement.tracks.get(lane).and_then(|t| t.instrument);
                     ui.menu_button(format!("Plugin: {}", cur.map_or("none".to_string(), |t| super::instruments_ui::Inst::from_track(t).title().to_string())), |ui| {
                         ui.label(egui::RichText::new("which instrument plays this track").size(10.5).color(DIM()));
-                        for t in [crate::piano_roll::Track::Wavetable, crate::piano_roll::Track::Synth, crate::piano_roll::Track::Bass808, crate::piano_roll::Track::Analog, crate::piano_roll::Track::Prism, crate::piano_roll::Track::Sampler, crate::piano_roll::Track::Drums] {
+                        for t in [crate::piano_roll::Track::Wavetable, crate::piano_roll::Track::Synth, crate::piano_roll::Track::Bass808, crate::piano_roll::Track::Analog, crate::piano_roll::Track::Prism, crate::piano_roll::Track::Sakura, crate::piano_roll::Track::Sampler, crate::piano_roll::Track::Drums] {
                             let name = if t == crate::piano_roll::Track::Drums { "Drums (MIDI)" } else { super::instruments_ui::Inst::from_track(t).title() };
                             if ui.selectable_label(cur == Some(t), name).clicked() {
                                 if let Some(tr) = project.arrangement.tracks.get_mut(lane) {
@@ -839,9 +846,10 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut ArrState, shared: &Shar
     project.arrangement.ensure_tracks();
     // on a wide window the track headers live in the right sidebar; on a narrow one they stay next to the lanes
     let inline = false; // Track headers always live in the fixed column to the left.
-    let total = if inline { ui.available_width() - 14.0 - HEADER_W - 8.0 } else { ui.available_width() - 14.0 };
+    // no gutter on the right: the lanes run to the edge (the scroll bar is hidden, the wheel and the track list scroll)
+    let total = if inline { ui.available_width() - HEADER_W - 8.0 } else { ui.available_width() };
     let height = TOP_H + RULER_H + project.arrangement.tracks.len() as f32 * lane_h() + lane_h() + 8.0 + extra_h(st, project.arrangement.tracks.len());
-    let scrolled = egui::ScrollArea::vertical().id_salt("arr_vscroll").auto_shrink([false, false]).vertical_scroll_offset(st.scroll_y).show(ui, |ui| {
+    let scrolled = egui::ScrollArea::vertical().id_salt("arr_vscroll").auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).vertical_scroll_offset(st.scroll_y).show(ui, |ui| {
     ui.horizontal_top(|ui| {
         // timeline
         ui.allocate_ui_with_layout(vec2(total.max(200.0), height), egui::Layout::top_down(egui::Align::LEFT), |ui| {
@@ -1159,6 +1167,12 @@ pub(super) fn edit_items(ui: &mut Ui, project: &mut Project, st: &mut ArrState) 
                 });
                 ui.menu_button(super::ru("Repeat"), |ui| {
                     let ids = st.selection();
+                    // the copy right after itself is the first way to repeat
+                    if ui.button(super::ru("Dup")).on_hover_text(super::ru("Duplicate the selected clips (Ctrl+D)")).clicked() {
+                        duplicate_selection(project, st);
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     ui.label(egui::RichText::new(super::ru("the selected clips play longer: MIDI loops its notes, audio is copied (Ctrl+R = x2)")).size(10.5).color(DIM()));
                     for n in [2u32, 3, 4, 8, 16] {
                         if ui.button(format!("x {n}")).clicked() {
@@ -1174,14 +1188,11 @@ pub(super) fn edit_items(ui: &mut Ui, project: &mut Project, st: &mut ArrState) 
                         ui.close_menu();
                     }
                 });
-                if ui.button(super::ru("Dup")).on_hover_text(super::ru("Duplicate the selected clips (Ctrl+D)")).clicked() {
-                    duplicate_selection(project, st);
-                }
                 if ui.button(super::ru("Del")).on_hover_text(super::ru("Delete the selected clips (Delete)")).clicked() {
                     delete_selection(project, st);
                 }
                 ui.separator();
-                if ui.button(super::ru("Clear all clips")).on_hover_text(super::ru("Remove every clip from the Playlist")).clicked() {
+                if ui.button(egui::RichText::new(super::ru("Clear all clips")).color(egui::Color32::from_rgb(230, 95, 95))).on_hover_text(super::ru("Remove every clip from the Playlist")).clicked() {
                     project.arrangement.clips.clear();
                     ui.close_menu();
                 }
@@ -1236,7 +1247,8 @@ pub fn copy_clip_after(project: &mut Project, i: usize) {
     if project.arrangement.can_place(&n, None) {
         if !c.audio && project.patterns.get(c.pattern).map_or(false, |p| p.clip_only) {
             let mut q = project.patterns[c.pattern].clone();
-            q.name = format!("{} copy", q.name);
+            // a clip's copy keeps its name: it is the same part of the song
+
             project.patterns.push(q);
             n.pattern = project.patterns.len() - 1;
         }
@@ -1428,7 +1440,7 @@ fn track_headers(ui: &mut Ui, project: &mut Project, st: &mut ArrState, dc: &mut
             p.rect_stroke(card_r, 2.0, Stroke::new(1.0, border()));
             p.rect_filled(Rect::from_min_size(card_r.min + vec2(4.0, 6.0), vec2(3.0, card_r.height() - 12.0)), 1.5, if muted { MID() } else { col });
             // number, colour tab with the number again, name
-            let name_s = project.arrangement.tracks[l].name.clone();
+            let name_s = project.track_title(l);
             let ink = if muted { DIM() } else { TEXT() };
             let idx_box = Rect::from_min_size(pos2(card_r.left() + 14.0, card_r.top() + 5.0), vec2(22.0, card_r.height() - 10.0));
             p.rect_filled(idx_box, 2.0, if muted { MID() } else { col });
@@ -1723,7 +1735,8 @@ fn track_headers(ui: &mut Ui, project: &mut Project, st: &mut ArrState, dc: &mut
     }
     if let Some(l) = clone_req {
         let mut t = project.arrangement.tracks[l].clone();
-        t.name = format!("{} copy", t.name);
+        let taken: Vec<String> = project.arrangement.tracks.iter().map(|t| t.name.clone()).collect();
+        t.name = crate::project::copy_name(&t.name, &taken);
         project.arrangement.tracks.push(t);
         let nl = project.arrangement.tracks.len() - 1;
         let copies: Vec<_> = project.arrangement.clips.iter().filter(|c| c.lane == l).cloned().map(|mut c| { c.lane = nl; c }).collect();
@@ -1818,6 +1831,12 @@ fn timeline(ui: &mut Ui, project: &mut Project, st: &mut ArrState, shared: &Shar
         let gy = rect.top() + RULER_H;
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 0.0, BG());
+        // the theme's scene behind the lanes, as the AOS wallpaper: it stays put while the Playlist scrolls
+        let scene = landscape_ocean() && super::theme::playlist_scene_on();
+        if scene {
+            let view = rect.intersect(ui.clip_rect());
+            super::theme::paint_scene(&p, view, super::theme::album_palette(), super::theme::ocean_light(), 0.8);
+        }
         p.rect_filled(Rect::from_min_size(rect.min, vec2(size.x, RULER_H)), 0.0, PANEL2());
         for l in 0..lanes {
             if hid[l] {
@@ -1825,6 +1844,8 @@ fn timeline(ui: &mut Ui, project: &mut Project, st: &mut ArrState, shared: &Shar
             }
             let r = Rect::from_min_size(pos2(rect.left(), gy + y_of(l)), vec2(size.x, lane_h() - 1.0 + if l == sel_l { ex } else { 0.0 }));
             let base = if l % 2 == 0 { SIDE() } else { BG() };
+            // over the scene the rows are glass: the scene shows through, the stripes stay
+            let base = if scene { base.gamma_multiply(if l % 2 == 0 { 0.55 } else { 0.35 }) } else { base };
             p.rect_filled(r, 0.0, if project.arrangement.tracks[l].mute { tint(base, MID(), 0.12) } else { base });
             p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, border()));
         }
@@ -2628,8 +2649,14 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
                 let speed = clip_speed(project, c);
                 let secs_per_px = 60.0 / bpm * 4.0 / bar_w * speed;
                 let off_secs = c.offset as f32 / PPQ as f32 * 60.0 / cbpm;
-                let mut x = body.left();
-                while x < body.right() {
+                // only the columns on screen: a long clip zoomed in is mostly off it
+                let vis = p.clip_rect();
+                let mut x = body.left() + (((vis.left() - body.left()) / 2.0).floor() * 2.0).max(0.0);
+                let right = body.right().min(vis.right() + 2.0);
+                // one mesh of thin bars: a line per column, each with its own smoothing, cost whole frames in a big song
+                let mut wave = egui::epaint::Mesh::default();
+                let cy = body.center().y;
+                while x < right {
                     // a reversed clip longer than the sound starts from the sound's end, as the engine plays it
                     let whole = d.mono.len() as f32 / d.rate.max(1) as f32;
                     let clip_secs = (c.len as f32 / PPQ as f32 * 60.0 / bpm * speed).min(if c.reverse { (whole - off_secs).max(0.0) } else { f32::MAX });
@@ -2648,10 +2675,11 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
                         pk = pk.max(d.mono[i].abs());
                         i += stride;
                     }
-                    let h = pk.min(1.0) * body.height() * 0.5;
-                    p.line_segment([pos2(x, body.center().y - h), pos2(x, body.center().y + h)], Stroke::new(1.5, mark));
+                    let h = (pk.min(1.0) * body.height() * 0.5).max(0.5);
+                    wave.add_colored_rect(Rect::from_min_max(pos2(x - 0.75, cy - h), pos2(x + 0.75, cy + h)), mark);
                     x += 2.0;
                 }
+                p.add(egui::Shape::mesh(wave));
             }
         }
         return;
@@ -2671,8 +2699,14 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
         let (lo, hi) = pat.notes.iter().fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
         let span = (hi.saturating_sub(lo)).max(7) as f32;
         let total = c.len as f32 + c.offset as f32;
-        let mut rep = -((c.offset as f32) % plen);
-        while rep < total {
+        let (vis_l, vis_r) = (p.clip_rect().left(), p.clip_rect().right());
+        // the repeats of the pattern off screen are skipped, not drawn and thrown away
+        let first = |rep: f32| rep + (((vis_l - r.left()) / px_per_tick - rep) / plen - 1.0).floor().max(0.0) * plen;
+        let mut rep = first(-((c.offset as f32) % plen));
+        // the notes as one mesh of bars (not a smoothed line each)
+        let mut bars = egui::epaint::Mesh::default();
+        let thick = if album { 2.5 } else { 1.5 };
+        while rep < total && r.left() + rep * px_per_tick <= vis_r {
             for n in &pat.notes {
                 let x0 = r.left() + (rep + n.start as f32) * px_per_tick;
                 if x0 >= r.right() {
@@ -2684,7 +2718,7 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
                 }
                 let x0 = x0.max(r.left());
                 let y = body.bottom() - (n.pitch.saturating_sub(lo)) as f32 / span * (body.height() - 3.0) - 2.0;
-                p.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(if album { 2.5 } else { 1.5 }, mark));
+                bars.add_colored_rect(Rect::from_min_max(pos2(x0, y - thick * 0.5), pos2(x1, y + thick * 0.5)), mark);
                 let start = rep + n.start as f32;
                 if let Some(now) = now.filter(|&now| !muted && !n.mute && now >= start && now < start + n.len as f32) {
                     light_playing_note(&p, pos2(x0, y), x1, r.left() + now * px_per_tick, 1.0 - (now - start) / n.len.max(1) as f32);
@@ -2702,12 +2736,12 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
             let wide = (px_per_tick * (PPQ / 4) as f32 * 0.6).clamp(2.0, 4.0);
             for (row, &lane) in used.iter().enumerate() {
                 let y = body.top() + row_h * (row as f32 + 0.5);
-                let mut rep = -((c.offset as f32) % plen);
-                while rep < total {
+                let mut rep = first(-((c.offset as f32) % plen));
+                while rep < total && r.left() + rep * px_per_tick <= vis_r {
                     for (s, step) in pat.drums[lane].iter().take(pat.length_steps as usize).enumerate() {
                         let x = r.left() + (rep + (s as u32 * (PPQ / 4)) as f32) * px_per_tick;
                         if step.on && x < r.right() && x >= r.left() {
-                            p.rect_filled(Rect::from_min_size(pos2(x + 1.0, y - tall * 0.5), vec2(wide, tall)), 1.0, mark);
+                            bars.add_colored_rect(Rect::from_min_size(pos2(x + 1.0, y - tall * 0.5), vec2(wide, tall)), mark);
                             let start = rep + (s as u32 * (PPQ / 4)) as f32;
                             if now.is_some_and(|now| !muted && now >= start && now < start + (PPQ / 4) as f32) {
                                 let hit = Rect::from_center_size(pos2(x + 1.0 + wide * 0.5, y), vec2(wide + 3.0, tall + 3.0));
@@ -2722,22 +2756,24 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
         }
         // otherwise drum hits are small ticks along the bottom edge
         for lane in 0..if big { 0 } else { pat.drums.len() } {
-            let mut rep = -((c.offset as f32) % plen);
-            while rep < total {
+            let mut rep = first(-((c.offset as f32) % plen));
+            while rep < total && r.left() + rep * px_per_tick <= vis_r {
                 for (s, step) in pat.drums[lane].iter().take(pat.length_steps as usize).enumerate() {
                     if step.on {
                         let x = r.left() + (rep + (s as u32 * (PPQ / 4)) as f32) * px_per_tick;
                         if x < r.right() && x >= r.left() {
                             let start = rep + (s as u32 * (PPQ / 4)) as f32;
                             let lit = now.is_some_and(|now| !muted && now >= start && now < start + (PPQ / 4) as f32);
-                            p.line_segment([pos2(x, r.bottom() - 3.0 - lane as f32), pos2(x + 2.0, r.bottom() - 3.0 - lane as f32)],
-                                if lit { Stroke::new(3.0, PLAYING_NOTE) } else { Stroke::new(1.0, DARK().linear_multiply(0.5)) });
+                            let (w, col) = if lit { (3.0, PLAYING_NOTE) } else { (1.0, DARK().linear_multiply(0.5)) };
+                            let y = r.bottom() - 3.0 - lane as f32;
+                            bars.add_colored_rect(Rect::from_min_max(pos2(x, y - w * 0.5), pos2(x + 2.0, y + w * 0.5)), col);
                         }
                     }
                 }
                 rep += plen;
             }
         }
+        p.add(egui::Shape::mesh(bars));
     }
     if c.pitch != 0 {
         p.with_clip_rect(r).text(r.right_top() + vec2(-4.0, 1.0), Align2::RIGHT_TOP, format!("{:+}st", c.pitch), FontId::proportional(9.5), if album && !muted { DARK_INK() } else if album { TEXT() } else { Color32::WHITE });
@@ -2821,6 +2857,11 @@ fn album_clip_title(p: &egui::Painter, r: Rect, view_left: f32, project: &Projec
         }
         _ => name,
     };
+    // a default name ("MIDI clip 3") tells nothing: the track's name is on the left already
+    let mut base = name;
+    while let Some(rest) = base.strip_suffix(" copy") { base = rest; }
+    if base.strip_prefix("MIDI clip ").is_some_and(|n| n.parse::<usize>().is_ok()) { return; }
+    let name = base;
     // while scrolled, the name stays in the visible part
     let left = (r.left() + 5.0).max(view_left + 5.0);
     // the clip's own marks (REV, pitch, MUTE) keep the right end

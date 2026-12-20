@@ -177,6 +177,8 @@ pub struct Vst3Fx {
     last: [f32; MAX_P],
     primed: bool,
     pub error: Option<String>,
+    /// how late the sound comes out: the block this adapter gathers plus the plugin's own look-ahead (for PDC)
+    latency: u32,
 }
 
 unsafe impl Send for Vst3Fx {}
@@ -298,8 +300,9 @@ impl Vst3Fx {
         // the knobs start at the plugin's own defaults, so loading changes nothing until one is moved
         let mut last = [0.5f32; MAX_P];
         if let Some(p) = &plugin { for (i, d) in p.param_defaults.iter().enumerate() { last[i] = *d as f32; } }
+        let latency = plugin.as_ref().map_or(0, |p| BLOCK as u32 + unsafe { p.processor.getLatencySamples() }.min(48_000));
         Vst3Fx { plugin, in_l: vec![0.0; BLOCK], in_r: vec![0.0; BLOCK], out_l: vec![0.0; BLOCK], out_r: vec![0.0; BLOCK],
-            pos: 0, last, primed: false, error }
+            pos: 0, last, primed: false, error, latency }
     }
 
     pub fn param_defaults(&self) -> Vec<f64> { self.plugin.as_ref().map_or(vec![], |p| p.param_defaults.clone()) }
@@ -352,6 +355,7 @@ impl Vst3Fx {
 }
 
 impl Stereo for Vst3Fx {
+    fn latency(&self) -> u32 { self.latency }
     fn run(&mut self, l: f32, r: f32, a: &Params, _sr: f32, _bpm: f32) -> (f32, f32) {
         if self.plugin.is_none() { return (l, r); }
         let out = (self.out_l[self.pos], self.out_r[self.pos]);

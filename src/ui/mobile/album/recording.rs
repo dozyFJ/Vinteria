@@ -41,7 +41,7 @@ impl WinteriaApp {
         let p = ui.painter();
         p.rect_filled(body, rr(10.0), if lit_any { p_accent() } else { theme::INSET().gamma_multiply(0.8) });
         p.rect_stroke(body, rr(10.0), Stroke::new(1.0, surface_edge()));
-        if button.hovered() && !lit_any { p.rect_filled(body, rr(10.0), Color32::WHITE.gamma_multiply(0.06)); }
+        if button.hovered() && !lit_any { p.rect_filled(body, rr(10.0), ink().gamma_multiply(0.06)); }
         let dots = if lit_any { on_accent() } else if open { p_accent() } else { ink() };
         for k in [-1.0f32, 0.0, 1.0] { p.circle_filled(body.center() + vec2(k * 7.0, 0.0), 2.2, dots); }
         let button = button.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(toolbar_hint(ui, "Запись экрана, папка, заметки"));
@@ -62,7 +62,7 @@ impl WinteriaApp {
                 let hit = ui.interact(cell, egui::Id::new(("album_media", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                 let lit = (i == 0 && on) || (i == 2 && notes_open);
                 if lit { ui.painter().rect_filled(cell.shrink(2.0), rr(8.0), p_accent()); }
-                else if hit.hovered() { ui.painter().rect_filled(cell.shrink(2.0), rr(8.0), Color32::WHITE.gamma_multiply(0.08)); }
+                else if hit.hovered() { ui.painter().rect_filled(cell.shrink(2.0), rr(8.0), ink().gamma_multiply(0.08)); }
                 icon(ui.painter(), symbols[i], cell.center(), if lit { on_accent() } else { ink() });
                 if hit.on_hover_text(toolbar_hint(ui, &tips[i])).clicked() { clicked = Some(i); }
             }
@@ -104,6 +104,11 @@ impl WinteriaApp {
 
     /// Start recording what was chosen, or stop it.
     fn album_record(&mut self, ctx: &egui::Context) {
+        if ctx.data(|d| d.get_temp::<(u32, bool)>(egui::Id::new(super::COUNT_IN))).is_some() {
+            self.m_pause(ctx);
+            self.album_count_in_tick(ctx);
+            return;
+        }
         if self.record {
             self.record = false;
             if self.rec_mode == 1 && self.m_transport_playing(ctx) { self.m_pause(ctx); }
@@ -124,6 +129,19 @@ impl WinteriaApp {
                 self.rec.take = None;
                 self.rec_mode = 0;
                 self.m_playlist_undo_step();
+                // a count-in from a stop: one bar of metronome, then the recording (at the start of the song the
+                // first bar is the count-in and the notes go from the second)
+                if !self.m_transport_playing(ctx) && super::count_in_on() && self.m_sec == SEC_PLAYLIST {
+                    let at = self.playhead_tick(ctx);
+                    let target = at.max(TICKS_PER_BAR);
+                    let before = self.project.metronome;
+                    self.project.metronome = true;
+                    self.m_seek(ctx, target - TICKS_PER_BAR);
+                    self.m_toggle_play(ctx);
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new(super::COUNT_IN), (target, before)));
+                    self.status = "Отсчёт… 4".into();
+                    return;
+                }
                 if !self.m_transport_playing(ctx) { self.m_toggle_play(ctx); }
                 self.record = true;
                 self.status = format!("Пишу MIDI на «{}»: играй", self.project.arrangement.tracks[lane].name);

@@ -63,6 +63,123 @@ pub fn neutral_tone(n: u8) -> Option<f32> { neutral(n as usize).map(|(.., tone)|
 pub fn palette_swatch(n: u8) -> Color32 {
     rgb(palette_accents(n as usize, ocean_light())[0])
 }
+/// The primary accent of palette `n` in the dark or the light look (for previews of either look).
+pub fn palette_accent(n: u8, light: bool) -> Color32 { rgb(palette_accents(n as usize, light)[0]) }
+
+/// The scene of palette `n` as AOS paints it: [top, bottom, glow] of the background, by day or by night.
+/// AOS themes with a scene use theirs; the others are made from the accent (the greys from their tone).
+pub fn palette_scene(n: u8, light: bool) -> [Color32; 3] {
+    let pal = n as usize;
+    if let Some((.., tone)) = neutral(pal) {
+        let g = |v: f32| Color32::from_gray((v * if light { 1.0 } else { tone }).round().clamp(0.0, 255.0) as u8);
+        return if light { [g(236.0), g(214.0), g(198.0)] } else { [g(34.0), g(18.0), g(52.0)] };
+    }
+    if pal == 0 {
+        // the own Ocean is AOS Ocean
+        let t = &AOS_THEMES[0];
+        if let Some(sc) = t.scene { return if light { [rgb(sc[0]), rgb(sc[1]), rgb(sc[2])] } else { [rgb(sc[3]), rgb(sc[4]), rgb(sc[5])] }; }
+    }
+    if let Some(sc) = pal.checked_sub(ALBUM_PALETTES.len()).and_then(|k| AOS_THEMES.get(k)).and_then(|t| t.scene) {
+        return if light { [rgb(sc[0]), rgb(sc[1]), rgb(sc[2])] } else { [rgb(sc[3]), rgb(sc[4]), rgb(sc[5])] };
+    }
+    let (h, s, _) = hsv(palette_accents(pal, false)[0]);
+    if light {
+        [from_hsv(h, s * 0.14, 0.99), from_hsv(h, s * 0.32, 0.93), from_hsv(h, s * 0.5, 0.96)]
+    } else {
+        [from_hsv(h, s * 0.75, 0.20), from_hsv(h, s * 0.8, 0.09), from_hsv(h, s * 0.85, 0.55)]
+    }
+}
+
+/// The scene of the theme behind the Playlist (as the AOS wallpaper): on unless switched off in the settings.
+static SCENE_FLAG: AtomicU8 = AtomicU8::new(0); // 0 not read yet, 1 on, 2 off (read once, not every frame)
+pub fn playlist_scene_on() -> bool {
+    if SCENE_FLAG.load(Ordering::Relaxed) == 0 {
+        SCENE_FLAG.store(if std::path::Path::new("playlist_scene_off.txt").exists() { 2 } else { 1 }, Ordering::Relaxed);
+    }
+    SCENE_FLAG.load(Ordering::Relaxed) == 1
+}
+pub fn set_playlist_scene(on: bool) {
+    SCENE_FLAG.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+    if on { let _ = std::fs::remove_file("playlist_scene_off.txt"); } else { let _ = std::fs::write("playlist_scene_off.txt", "off"); }
+}
+
+/// A rectangle filled with a vertical gradient (egui has no gradient fill: a mesh with coloured corners).
+pub fn paint_gradient(p: &egui::Painter, r: egui::Rect, top: Color32, bottom: Color32) {
+    let mut mesh = egui::epaint::Mesh::default();
+    mesh.colored_vertex(r.left_top(), top);
+    mesh.colored_vertex(r.right_top(), top);
+    mesh.colored_vertex(r.right_bottom(), bottom);
+    mesh.colored_vertex(r.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// A soft round glow: rings of a faint colour, denser towards the middle.
+pub fn paint_glow(p: &egui::Painter, centre: egui::Pos2, radius: f32, color: Color32, strength: f32) {
+    // one mesh with the colour fading out from the middle (it looks like 28 stacked faint circles did, at a fraction of
+    // the drawing: those covered the whole Playlist 28 times over, every frame)
+    const STEPS: f32 = 28.0;
+    let per = (strength * 0.04).clamp(0.0, 1.0);
+    let at = |f: f32| color.gamma_multiply(1.0 - (1.0 - per).powf(STEPS * (1.0 - f)));
+    const RINGS: usize = 10;
+    const SEGS: usize = 64;
+    let mut mesh = egui::epaint::Mesh::default();
+    mesh.colored_vertex(centre, at(0.0));
+    for ring in 1..=RINGS {
+        let f = ring as f32 / RINGS as f32;
+        let colour = at(f);
+        for s in 0..SEGS {
+            let angle = s as f32 / SEGS as f32 * std::f32::consts::TAU;
+            mesh.colored_vertex(centre + egui::vec2(angle.cos(), angle.sin()) * radius * f, colour);
+        }
+    }
+    let idx = |ring: usize, s: usize| if ring == 0 { 0 } else { (1 + (ring - 1) * SEGS + s % SEGS) as u32 };
+    for s in 0..SEGS {
+        mesh.add_triangle(0, idx(1, s), idx(1, s + 1));
+        for ring in 1..RINGS {
+            mesh.add_triangle(idx(ring, s), idx(ring + 1, s), idx(ring + 1, s + 1));
+            mesh.add_triangle(idx(ring, s), idx(ring + 1, s + 1), idx(ring, s + 1));
+        }
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// The scene of palette `n` as AOS paints a theme: its gradient, two soft glows and the accent's glow up right.
+/// `calm` (0..1) lowers the glows, so a busy view on top stays readable.
+pub fn paint_scene(p: &egui::Painter, r: egui::Rect, n: u8, light: bool, calm: f32) {
+    let [top, bottom, shine] = palette_scene(n, light);
+    let accent = palette_accent(n, light);
+    paint_gradient(p, r, top, bottom);
+    let size = r.width().max(r.height());
+    paint_glow(p, r.lerp_inside(egui::vec2(0.2, 0.25)), size * 0.55, shine, calm);
+    paint_glow(p, r.lerp_inside(egui::vec2(0.85, 0.8)), size * 0.5, shine, calm * 0.8);
+    paint_glow(p, r.lerp_inside(egui::vec2(0.8, 0.3)), size * 0.45, accent, calm * 0.45);
+}
+
+/// The family of palette `n`, as AOS sorts its themes: classic, nature, calm, dreamy, cyber, energy, minimal;
+/// "own" for Winteria's five, "grey" for the neutral pack.
+pub fn palette_family(n: u8) -> &'static str {
+    let pal = n as usize;
+    if pal < ALBUM_PALETTES.len() { return "own"; }
+    if neutral(pal).is_some() { return "grey"; }
+    let id = AOS_THEMES.get(pal - ALBUM_PALETTES.len()).map_or("", |t| t.id);
+    match id {
+        _ if id.starts_with("flat_") || id == "graphite" => "minimal",
+        _ if id.starts_with("bokeh_") || ["aurora", "twilight", "dawn", "sunrise", "rose"].contains(&id) => "dreamy",
+        "neon" | "synth" | "matrix" | "circuit" | "space" | "x_blocks" => "cyber",
+        "ember" | "volcano" | "inferno" | "hornet" | "royal" => "energy",
+        "forest" | "forestowl" | "forest_peaks" | "jungle" | "meadow" | "sakura" | "alps" | "desert" => "nature",
+        "fog" | "storm" | "snow" | "glacier" | "lagoon" => "calm",
+        _ => "classic",
+    }
+}
+
+/// The id of an AOS palette ("ocean", "neon"…), empty for the own and the grey ones.
+pub fn palette_id(n: u8) -> &'static str {
+    (n as usize).checked_sub(ALBUM_PALETTES.len()).and_then(|k| AOS_THEMES.get(k)).map_or("", |t| t.id)
+}
+
 fn hsv(colour: u32) -> (f32, f32, f32) {
     let part = |shift: u32| ((colour >> shift) & 0xFF) as f32 / 255.0;
     let (r, g, b) = (part(16), part(8), part(0));
@@ -120,14 +237,15 @@ fn palette_accents(pal: usize, light: bool) -> [u32; 3] {
     };
     [base, second, third]
 }
-/// The palette the album workspace shows now.
+/// The palette the album workspace shows: one theme for both looks, as in AOS (the day look is the same theme, lighter).
 pub fn album_palette() -> u8 {
-    if ocean_light() { PAL_LIGHT.load(Ordering::Relaxed) } else { PAL_DARK.load(Ordering::Relaxed) }
+    PAL_DARK.load(Ordering::Relaxed)
 }
-/// Choose the palette of the look shown now.
+/// Choose the theme (for the night and the day look alike).
 pub fn set_album_palette(n: u8) {
     let n = n.min(palette_count() - 1);
-    if ocean_light() { PAL_LIGHT.store(n, Ordering::Relaxed) } else { PAL_DARK.store(n, Ordering::Relaxed) }
+    PAL_DARK.store(n, Ordering::Relaxed);
+    PAL_LIGHT.store(n, Ordering::Relaxed);
     save_prefs();
 }
 /// Turn the hue of a dark ocean colour to the dark palette's; greys stay grey.
@@ -173,13 +291,100 @@ fn redden(colour: u32) -> u32 {
     (to(f(5.0)) << 16) | (to(f(3.0)) << 8) | to(f(1.0))
 }
 pub fn ocean_light() -> bool { landscape_ocean() && OCEAN_LIGHT.load(Ordering::Relaxed) }
+
+// ---- day and night as in AOS: Auto follows the system (Windows' light or dark apps), or the look is set by hand;
+// the change cross-fades instead of flashing ("theme_fade" of AOS)
+static DAY_AUTO: AtomicBool = AtomicBool::new(false);
+static DAY_AUTO_READ: std::sync::Once = std::sync::Once::new();
+static FADE: std::sync::Mutex<Option<(std::time::Instant, Color32)>> = std::sync::Mutex::new(None);
+const FADE_SECONDS: f32 = 0.45;
+
+/// The look follows Windows (file theme_day_auto.txt next to the program).
+pub fn day_auto() -> bool {
+    DAY_AUTO_READ.call_once(|| DAY_AUTO.store(std::path::Path::new("theme_day_auto.txt").exists(), Ordering::Relaxed));
+    DAY_AUTO.load(Ordering::Relaxed)
+}
+pub fn set_day_auto(on: bool) {
+    day_auto();
+    DAY_AUTO.store(on, Ordering::Relaxed);
+    if on { let _ = std::fs::write("theme_day_auto.txt", "auto"); } else { let _ = std::fs::remove_file("theme_day_auto.txt"); }
+}
+/// Windows' choice for apps: Some(true) light, Some(false) dark.
+#[cfg(windows)]
+pub fn windows_light() -> Option<bool> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(key: isize, sub: *const u16, value: *const u16, flags: u32, ty: *mut u32, data: *mut std::ffi::c_void, len: *mut u32) -> i32;
+    }
+    const HKCU: isize = 0x8000_0001u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x10;
+    let wide = |t: &str| t.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (sub, val) = (wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), wide("AppsUseLightTheme"));
+    let (mut data, mut len) = (0u32, 4u32);
+    let r = unsafe { RegGetValueW(HKCU, sub.as_ptr(), val.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut data as *mut u32 as *mut std::ffi::c_void, &mut len) };
+    (r == 0).then_some(data != 0)
+}
+#[cfg(not(windows))]
+pub fn windows_light() -> Option<bool> { None }
+
+/// Switch day or night with the cross-fade.
+pub fn switch_day(ctx: &Context, light: bool) {
+    if light == OCEAN_LIGHT.load(Ordering::Relaxed) { return; }
+    if let Ok(mut f) = FADE.lock() { *f = Some((std::time::Instant::now(), BG())); }
+    set_ocean_light(light);
+    apply_visuals(ctx);
+    ctx.request_repaint();
+}
+/// Every frame: in Auto the look follows Windows (looked up every 2 s); the fade of a change is drawn over everything.
+pub fn day_frame(ctx: &Context) {
+    if day_auto() {
+        let id = egui::Id::new("day_auto_checked");
+        // the time is read first: `ctx.input` inside `ctx.data` locks the context twice and hangs the program
+        let now = ctx.input(|i| i.time);
+        let due = ctx.data(|d| d.get_temp::<f64>(id)).map_or(true, |t| now - t > 2.0);
+        if due {
+            ctx.data_mut(|d| d.insert_temp(id, now));
+            if let Some(light) = windows_light() { switch_day(ctx, light); }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(2));
+    }
+    let fade = FADE.lock().ok().and_then(|f| *f);
+    if let Some((at, colour)) = fade {
+        let t = at.elapsed().as_secs_f32() / FADE_SECONDS;
+        if t >= 1.0 {
+            if let Ok(mut f) = FADE.lock() { *f = None; }
+        } else {
+            let k = 1.0 - t * t * (3.0 - 2.0 * t);
+            let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("day_fade"));
+            ctx.layer_painter(layer).rect_filled(ctx.screen_rect(), 0.0, colour.gamma_multiply(k));
+            ctx.request_repaint();
+        }
+    }
+}
 pub fn set_ocean_light(on: bool) {
     OCEAN_LIGHT.store(on, Ordering::Relaxed);
     save_prefs();
 }
 /// A colour of the album workspace: (dark, light). Dark is the ocean (or its red turn); light is neutral grey with
 /// orange accents, whatever palette the dark look has.
-fn ocean(dark: u32, light: u32) -> Color32 { rgb(if ocean_light() { greyed(light) } else { redden(dark) }) }
+fn ocean(dark: u32, light: u32) -> Color32 { if ocean_light() { day_tint(greyed(light)) } else { rgb(redden(dark)) } }
+/// The day look is the same theme as the night one, lighter: its greys take a little of the theme's colour (the pale
+/// day scene), surfaces more than inks, so text stays neutral and readable.
+fn day_tint(grey: u32) -> Color32 {
+    let g = rgb(grey);
+    let luma = 0.299 * g.r() as f32 + 0.587 * g.g() as f32 + 0.114 * g.b() as f32;
+    if luma < 130.0 { return g; }
+    let pal = PAL_DARK.load(Ordering::Relaxed);
+    if neutral(pal as usize).is_some() { return g; }
+    let [top, bottom, _] = palette_scene(pal, true);
+    let hue = lerp_rgb(top, bottom, 0.6);
+    // keep the brightness of the grey, take the colour of the scene
+    let hl = 0.299 * hue.r() as f32 + 0.587 * hue.g() as f32 + 0.114 * hue.b() as f32;
+    let scale = if hl > 1.0 { luma / hl } else { 1.0 };
+    let shade = |c: u8| (c as f32 * scale).clamp(0.0, 255.0) as u8;
+    let toned = Color32::from_rgb(shade(hue.r()), shade(hue.g()), shade(hue.b()));
+    lerp_rgb(g, toned, 0.32)
+}
 /// The light look is grey, not white: a nearly white window glares. Pale surfaces and edges are turned down and
 /// lose almost all their blue (a neutral grey); inks and strong colours stay as they are.
 pub fn greyed(colour: u32) -> u32 {
@@ -191,8 +396,17 @@ pub fn greyed(colour: u32) -> u32 {
         let ink = |c: f32| ((c * 0.35 + luma * 0.65).round() as u32).min(255);
         return (ink(r) << 16) | (ink(g) << 8) | ink(b);
     }
-    let dim = |c: f32| ((c * 0.04 + luma * 0.96) * 0.78).round() as u32;
-    (dim(r) << 16) | (dim(g) << 8) | dim(b)
+    // as AOS's day look: the work area a soft light grey (#E8), panels nearly white, raised parts and edges a step
+    // darker each, so the layers stay apart. Mid tones (edges, quiet marks) go down to a calm grey.
+    let grey = if luma < 185.0 {
+        128.0 + (luma - 130.0) / 55.0 * (0xC6 as f32 - 128.0)
+    } else {
+        0xC6 as f32 + (luma - 185.0).min(65.0) / 65.0 * (0xFA as f32 - 0xC6 as f32)
+    };
+    // a breath of AOS's cool green-grey (#F1F3F2), no blue
+    let g = grey.round().clamp(0.0, 255.0) as u32;
+    let (r, b) = (g.saturating_sub(2), g.saturating_sub(1));
+    (r << 16) | (g << 8) | b
 }
 /// Window title bar of the album workspace: fill, text, edge.
 pub fn title_bar() -> (u32, u32, u32) {
@@ -201,8 +415,13 @@ pub fn title_bar() -> (u32, u32, u32) {
     }
     (redden(0x1F364A), redden(0xF0F7FB), redden(0x3E6480))
 }
-/// Text and marks on the accent colour.
-pub fn ON_ACCENT() -> Color32 { if ocean_light() { Color32::WHITE } else { INSET() } }
+/// Text and marks on the accent colour: dark on a bright accent, white on a deep one (as AOS's onAccent).
+pub fn ON_ACCENT() -> Color32 {
+    if !ocean_light() { return INSET(); }
+    let a = palette_accent(album_palette(), true);
+    let luma = 0.299 * a.r() as f32 + 0.587 * a.g() as f32 + 0.114 * a.b() as f32;
+    if luma > 158.0 { rgb(0x14181B) } else { Color32::WHITE }
+}
 /// Dark ink for bright fills (clip headers, amber and red buttons) in both looks.
 pub fn DARK_INK() -> Color32 { rgb(0x08131D) }
 /// Warning and success text, readable on the light look too.
@@ -298,7 +517,8 @@ pub fn load_prefs() {
             if ver == Some("v3") && v.len() >= 6 { OCEAN_LIGHT.store(v[5] == 1, Ordering::Relaxed); }
             // the dark palette (the old file's 1 = red stays red), then the light one
             if ver == Some("v3") && v.len() >= 7 { PAL_DARK.store(v[6].min(palette_count() - 1), Ordering::Relaxed); }
-            if ver == Some("v3") && v.len() >= 8 { PAL_LIGHT.store(v[7].min(palette_count() - 1), Ordering::Relaxed); }
+            // one theme for both looks now: the day one follows the night one
+            PAL_LIGHT.store(PAL_DARK.load(Ordering::Relaxed), Ordering::Relaxed);
             if v.len() >= 3 {
                 DARK_MODE.store(v[0] == 1, Ordering::Relaxed);
                 ACCENT.store(v[1].min(ACCENTS.len() as u8 - 1), Ordering::Relaxed);
@@ -374,6 +594,14 @@ pub fn border_w() -> f32 {
 
 // ------------------------------------------------------------------ colour tokens
 
+pub fn from_hsv(h: f32, s: f32, v: f32) -> Color32 {
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let (r, g, b) = match (h / 60.0) as u32 { 0 => (c, x, 0.0), 1 => (x, c, 0.0), 2 => (0.0, c, x), 3 => (0.0, x, c), 4 => (x, 0.0, c), _ => (c, 0.0, x) };
+    let m = v - c;
+    let ch = |t: f32| ((t + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(ch(r), ch(g), ch(b))
+}
 fn rgb(c: u32) -> Color32 {
     Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
@@ -423,7 +651,7 @@ pub fn MID() -> Color32 { if landscape_ocean() { return ocean(0x52768D, 0x7C909F
 /// faint text, icons, hairlines on top of surfaces
 pub fn LIGHT() -> Color32 { if landscape_ocean() { return ocean(0x8EABBD, 0x25343E); } aos_tok(0.55, -0.50).unwrap_or_else(|| pk(0x6B7783, 0x7E8995)) }
 pub fn TEXT() -> Color32 { if landscape_ocean() { return ocean(0xF0F7FB, 0x070E13); } aos_tok(0.92, -0.88).unwrap_or_else(|| pk(0x11181E, 0xEEF3F6)) }
-pub fn DIM() -> Color32 { if landscape_ocean() { return ocean(0xB6C9D5, 0x1A2831); } aos_tok(0.68, -0.62).unwrap_or_else(|| pk(0x4A5560, 0xA3AEB8)) }
+pub fn DIM() -> Color32 { if landscape_ocean() { return ocean(0xB6C9D5, 0x5F6368); } aos_tok(0.68, -0.62).unwrap_or_else(|| pk(0x4A5560, 0xA3AEB8)) }
 /// "ink": outlines and marks that must contrast with the surfaces
 pub fn DARK() -> Color32 { aos_tok(0.92, -0.80).unwrap_or_else(|| pk(0x11181E, 0xEEF3F6)) }
 /// dark display used for meters and scopes (both modes)
@@ -505,6 +733,20 @@ pub const SKY: Color32 = Color32::from_rgb(0x4F, 0xD8, 0xF5);
 /// Track colour `i`: the fixed palette, pulled a third of the way towards the accent of an AOS theme so the tracks wear its palette.
 pub fn lane_col(i: usize) -> Color32 {
     let base = LANE_COLORS[i % LANE_COLORS.len()];
+    // PC: tracks and clips take the colours of the chosen palette: hues around its accent, a grey palette gives
+    // quiet greyed colours
+    if landscape_ocean() {
+        let light = ocean_light();
+        let accent = palette_accents(album_palette() as usize, light)[0];
+        let (h, s, _) = hsv(accent);
+        if s < 0.15 {
+            return lerp_rgb(base, Color32::from_gray(if light { 120 } else { 170 }), 0.62);
+        }
+        const TURN: [f32; 10] = [0.0, 32.0, -32.0, 64.0, -64.0, 16.0, -16.0, 96.0, -96.0, 48.0];
+        let hue = (h + TURN[i % TURN.len()]).rem_euclid(360.0);
+        let (sat, val) = if light { (0.62, 0.72) } else { (0.55, 0.92) };
+        return from_hsv(hue, sat, val);
+    }
     match aos() {
         Some(t) => lerp_rgb(base, rgb(if is_dark() { t.accent_dark } else { t.accent_light }), if landscape_ocean() { 0.08 } else { 0.33 }),
         None => base,

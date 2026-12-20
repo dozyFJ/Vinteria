@@ -15,6 +15,8 @@ pub mod slicer_ui;
 pub mod visualizer;
 pub mod session_ui;
 pub mod theme;
+mod scene_fx;
+mod device_prefs;
 pub mod track_ui;
 pub mod widgets;
 mod rec_session;
@@ -188,6 +190,19 @@ fn hub_projects(recent: &[PathBuf]) -> Vec<(PathBuf, std::time::SystemTime, u64)
                     files.push(p);
                 }
             }
+        }
+    }
+    // unpacked projects (a .wpack opened, or what came from Google Drive) live in their own folders with their sounds
+    let mut folders: Vec<PathBuf> = std::fs::read_dir(&hub).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    folders.extend(std::fs::read_dir(hub.join(crate::cloud::DOWN_DIR)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+    // only an unpacked project: the folder and its project share a name ("Бит/Бит.wd"); Backups, Recordings and
+    // other folders are not projects of the gallery
+    for dir in folders {
+        let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if crate::project::is_project_file(&p) && p.file_stem().is_some_and(|s| s.to_string_lossy() == name) { files.push(p); }
         }
     }
     files.extend(recent.iter().cloned());
@@ -1296,11 +1311,24 @@ impl WinteriaApp {
             return;
         }
 
-        let Some(path) = rfd::FileDialog::new().add_filter("Winteria DAW project (*.w3d, *.wd)", &crate::project::PROJECT_EXTS).pick_file() else { return };
+        let Some(path) = rfd::FileDialog::new().add_filter("Winteria DAW project (*.w3d, *.wd, *.wpack)", &[&crate::project::PROJECT_EXTS[..], &[crate::pack::EXT]].concat()).pick_file() else { return };
         self.open_path(path);
     }
 
     fn open_path(&mut self, path: PathBuf) -> bool {
+        // a packed project (with its sounds) is unpacked into the projects folder first, then opened from there
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        let path = if crate::pack::is_pack(&path) {
+            match crate::pack::unpack(&path, &hub_dir()) {
+                Ok(unpacked) => unpacked,
+                Err(e) => {
+                    self.status = format!("Не открылся пакет: {e}");
+                    return false;
+                }
+            }
+        } else {
+            path
+        };
         match Project::load(&path) {
             Ok((p, warns)) => {
                 self.shared.send(Cmd::Stop);
@@ -1331,6 +1359,8 @@ impl WinteriaApp {
     }
 
     fn save_to(&mut self, mut path: PathBuf) {
+        // a song built from the loop that the user saves is a song they keep
+        crate::beat_tools::learn::tick(self.project.arrangement.clips.len(), true);
         if path.extension().is_none() {
             path.set_extension("w3d");
         }
@@ -2562,27 +2592,35 @@ impl eframe::App for WinteriaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         theme::set_landscape_ocean(cfg!(not(any(target_os = "android", target_arch = "wasm32")))
             && self.desktop_layout == desktop_layout::DesktopLayout::Landscape);
+        theme::day_frame(ctx);
+        crate::beat_tools::learn::tick(self.project.arrangement.clips.len(), false);
         // without vsync a fast mouse would ask for hundreds of frames a second: at most ~120 are drawn
         #[cfg(windows)]
         {
             let id = egui::Id::new("last_frame_started");
-            // with VST plugins running the audio thread needs the processor more than the screen does: ~60 frames a second
+            // while the song plays (the playhead moves every frame) and with VST plugins running, the audio needs the
+            // processor more than the screen does: ~60 frames a second; otherwise ~120 for a quick mouse
             let plugins = !crate::plugin_host::running().is_empty();
-            let gap = std::time::Duration::from_millis(if plugins { 16 } else { 8 });
+            let gap = std::time::Duration::from_millis(if plugins || self.playing() { 16 } else { 8 });
             if let Some(wait) = ctx.data(|d| d.get_temp::<web_time::Instant>(id)).and_then(|at| gap.checked_sub(at.elapsed())) {
                 std::thread::sleep(wait);
             }
             ctx.data_mut(|d| d.insert_temp(id, web_time::Instant::now()));
         }
+        // with frame_log_on.txt next to the program: how long the frames take, written to frame_times.txt every 5 s
+        let _frame_timer = frame_log::Timer::start();
         let frame_no = ctx.cumulative_pass_nr();
-        if frame_no < 4 {
+        // TEMP: frames 0..400 traced on the PC, to find a hang
+        if frame_no < 400 {
             crate::boot_log(&format!("frame {frame_no}"));
-        } else if frame_no == 4 {
+        } else if frame_no == 400 {
             crate::boot_done();
         }
         if self.splash_ui(ctx) {
+            if frame_no < 400 { crate::boot_log("  splash drawn"); }
             return;
         }
+        if frame_no < 400 { crate::boot_log("  past splash"); }
         // a Winteria account (Google sign-in) opens the program; only when the program has its sign-in key
         #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
         if SIGN_IN_REQUIRED && crate::google_auth::configured() && crate::google_auth::profile().is_none() {
@@ -3544,4 +3582,49 @@ fn only_view_changed(old: &Project, new: &Project) -> bool {
     same.current_pattern = old.current_pattern;
     for (track, before) in same.arrangement.tracks.iter_mut().zip(&old.arrangement.tracks) { track.audio_brush = before.audio_brush; }
     same == *old
+}
+
+/// Frame times for tracking down a slow screen: build (update) time and the time between frames (build + drawing).
+mod frame_log {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    struct Stats { on: Option<bool>, since: Option<Instant>, last_start: Option<Instant>, n: u32, build: f64, build_max: f64, gap: f64, gap_max: f64, slow: u32 }
+    static STATS: Mutex<Stats> = Mutex::new(Stats { on: None, since: None, last_start: None, n: 0, build: 0.0, build_max: 0.0, gap: 0.0, gap_max: 0.0, slow: 0 });
+    pub struct Timer(Option<Instant>);
+    impl Timer {
+        pub fn start() -> Self {
+            let Ok(mut s) = STATS.lock() else { return Timer(None) };
+            if s.on.is_none() { s.on = Some(std::path::Path::new("frame_log_on.txt").exists()); }
+            if s.on != Some(true) { return Timer(None); }
+            let now = Instant::now();
+            if let Some(prev) = s.last_start {
+                let gap = now.duration_since(prev).as_secs_f64() * 1000.0;
+                s.gap += gap;
+                s.gap_max = s.gap_max.max(gap);
+                if gap > 33.0 { s.slow += 1; }
+            }
+            s.last_start = Some(now);
+            s.since.get_or_insert(now);
+            Timer(Some(now))
+        }
+    }
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            let Some(at) = self.0 else { return };
+            let Ok(mut s) = STATS.lock() else { return };
+            let ms = at.elapsed().as_secs_f64() * 1000.0;
+            s.n += 1;
+            s.build += ms;
+            s.build_max = s.build_max.max(ms);
+            if s.since.map_or(false, |t| t.elapsed().as_secs() >= 5) && s.n > 0 {
+                let n = s.n as f64;
+                let line = format!("{} кадров за 5 с: сборка кадра {:.1} мс (макс {:.1}), между кадрами {:.1} мс (макс {:.1}), медленных (>33 мс) {}\n",
+                    s.n, s.build / n, s.build_max, s.gap / n, s.gap_max, s.slow);
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("frame_times.txt") { let _ = f.write_all(line.as_bytes()); }
+                let on = s.on;
+                *s = Stats { on, since: Some(Instant::now()), last_start: s.last_start, n: 0, build: 0.0, build_max: 0.0, gap: 0.0, gap_max: 0.0, slow: 0 };
+            }
+        }
+    }
 }

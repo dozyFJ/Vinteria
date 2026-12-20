@@ -21,9 +21,9 @@ impl WinteriaApp {
         let mut folded = ctx.data(|d| d.get_temp::<bool>(folded_id)).unwrap_or(false);
         let mut renaming = ctx.data(|d| d.get_temp::<usize>(rename_id));
         let mut action = None;
-        // hidden at every start: it opens with the arrow at the edge
+        // open at every start; the arrow at its top folds it to the edge
         let hidden_id = egui::Id::new("album_patterns_hidden");
-        let hidden = ctx.data(|d| d.get_temp::<bool>(hidden_id)).unwrap_or(true);
+        let hidden = ctx.data(|d| d.get_temp::<bool>(hidden_id)).unwrap_or(false);
         if hidden {
             egui::SidePanel::right("album_patterns_strip").exact_width(34.0).resizable(false)
                 .frame(Frame::none().fill(bar_fill()).inner_margin(Margin::symmetric(3.0, 10.0))).show(ctx, |ui| {
@@ -57,7 +57,6 @@ impl WinteriaApp {
                 ui.painter().hline(ui.clip_rect().x_range(), top + 39.5, Stroke::new(1.0, surface_edge()));
                 ui.add_space(12.0);
                 let count = self.project.pattern_count();
-                let main_open = self.project.scenes.get(self.project.active_scene).is_some_and(|scene| scene.main);
                 // the same list head as in the browser
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(ru("Name")).size(fs(11.0)).color(muted()));
@@ -77,8 +76,7 @@ impl WinteriaApp {
                             let (row, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
                             let color = lane_col(number);
                             number += 1;
-                                                        let inset = row;
-                            let card = row_card(ui.painter(), inset, color, current, hit.hovered());
+                            let card = row_card(ui.painter(), row, color, current, hit.hovered());
                             // the live arrangement belongs to the open pattern, its slot in the list is empty
                             let arrangement = if current { &self.project.arrangement } else { &self.project.scenes[index].arrangement };
                             let bars = arrangement.clips.iter().map(|clip| clip.end_tick()).max().unwrap_or(0).div_ceil(TICKS_PER_BAR);
@@ -96,7 +94,9 @@ impl WinteriaApp {
                                     edit.request_focus();
                                 }
                             } else {
-                                fit_label(ui.painter(), text, card.top() + 13.0, &self.project.scenes[index].name, ink(), fs(12.0));
+                                let name = &self.project.scenes[index].name;
+                                let shown = name.strip_prefix("Pattern ").filter(|n| n.starts_with(|c: char| c.is_ascii_digit())).map_or_else(|| name.clone(), |n| format!("Паттерн {n}"));
+                                fit_label(ui.painter(), text, card.top() + 13.0, &shown, ink(), fs(12.0));
                             }
                             fit_label(ui.painter(), text, card.top() + 29.0, &info, muted(), fs(10.0));
                             let more = Rect::from_min_size(pos2(card.right() - 30.0, card.top() + 4.0), vec2(28.0, 32.0));

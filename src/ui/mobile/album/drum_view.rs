@@ -94,7 +94,9 @@ impl WinteriaApp {
                         // the length of the pattern by beats: 4 steps each; the lanes scroll sideways
                         if ui.button("+ Бит").on_hover_text("Добавить бит (4 шага) в конец").clicked() { beats = 1; }
                         if ui.add_enabled(steps > 16, egui::Button::new("− Бит")).on_hover_text("Убрать последний бит").clicked() { beats = -1; }
-                        ui.label(RichText::new(format!("{} шагов · {} бит", steps, steps / 4)).size(fs(11.0)).color(muted()));
+                        // only where there is room: on a narrow rack it must not run under "Следовать"
+                        let text = RichText::new(format!("{} шагов · {} бит", steps, steps / 4)).size(fs(11.0)).color(muted());
+                        if ui.available_width() > 110.0 { ui.add(egui::Label::new(text).truncate()); }
                     });
                     if beats != 0 { self.drum_change_beats(ui.ctx(), beats); }
                 });
@@ -410,26 +412,37 @@ impl WinteriaApp {
                 let odd_beat = (step / 4) % 2 == 1;
                 let hovered = pointer_at.is_some_and(|point| row.contains(point) && point.x >= x && point.x < x + step_w);
                 let st = self.project.patterns[pi].drums[lane][step];
+                // the steps as flat tiles (Synkopa), in the colours of the theme: a lit one is the pad's colour, bright,
+                // quieter by velocity; the off ones are the theme's surface tinted with the accent, beat by beat
+                let base = if light { card_fill() } else { p_bg() };
+                let lit = if light { color } else { tint(color, Color32::WHITE, 0.18) };
+                let accent = p_accent();
+                let off = |odd: bool| tint(base, accent, match (odd, light) { (false, false) => 0.20, (true, false) => 0.11, (false, true) => 0.24, (true, true) => 0.13 });
                 if st.on {
-                    let strength = 0.6 + 0.4 * f32::from(st.vel) / 127.0;
-                    let body = if muted_pad { muted().gamma_multiply(0.6) } else { tint(p_bg(), color, strength) };
-                    gp.rect_filled(key, rr(5.0), body);
-                    // a lit top edge and a darker foot make the key look pressed in
-                    gp.hline(key.shrink2(vec2(4.0, 0.0)).x_range(), key.top() + 3.0, Stroke::new(2.0, Color32::from_white_alpha(110)));
-                    gp.hline(key.shrink2(vec2(4.0, 0.0)).x_range(), key.bottom() - 3.0, Stroke::new(2.0, Color32::from_black_alpha(70)));
-                    if st.is_smart() { gp.circle_filled(key.center_bottom() - vec2(0.0, 9.0), 2.5, Color32::WHITE); }
+                    let strength = 0.55 + 0.45 * f32::from(st.vel) / 127.0;
+                    let body = if muted_pad { muted().gamma_multiply(0.6) } else { tint(off(odd_beat), lit, strength) };
+                    gp.rect_filled(key, rr(3.0), body);
+                    if st.is_smart() { gp.circle_filled(key.center_bottom() - vec2(0.0, 7.0), 2.5, if light { Color32::WHITE } else { theme::DARK_INK() }); }
                 } else {
-                    let shade = match (odd_beat, light) { (false, false) => 0.32, (true, false) => 0.20, (false, true) => 0.42, (true, true) => 0.16 };
-                    let base = if light { card_fill() } else { p_bg() };
-                    let neutral = if odd_beat { muted() } else { color };
-                    gp.rect_filled(key, rr(5.0), tint(base, neutral, shade));
-                    gp.rect_stroke(key, rr(5.0), Stroke::new(1.0, neutral.gamma_multiply(if light { 0.60 } else { 0.45 })));
+                    gp.rect_filled(key, rr(3.0), off(odd_beat));
                 }
                 // a hit written by pitch says how far from the plain sound it is
                 if st.on && st.pitch != 0 && step_w >= 22.0 {
-                    gp.text(key.center(), Align2::CENTER_CENTER, format!("{:+}", st.pitch), FontId::proportional(fs(9.0)), theme::DARK_INK());
+                    gp.text(key.center(), Align2::CENTER_CENTER, format!("{:+}", st.pitch), FontId::proportional(fs(9.0)), if light { Color32::WHITE } else { theme::DARK_INK() });
                 }
-                if hovered { gp.rect_stroke(key, rr(5.0), Stroke::new(1.6, ink())); }
+                if hovered { gp.rect_stroke(key, rr(3.0), Stroke::new(1.4, color)); }
+            }
+            // past the end of the pattern the steps go on faint and do not play, so the length can be seen
+            {
+                let base = if light { card_fill() } else { p_bg() };
+                let ghost = tint(base, p_accent(), if light { 0.07 } else { 0.06 });
+                let mut step = len;
+                while step < MAX_STEPS {
+                    let x = x_of(step);
+                    if x > grid.right() { break; }
+                    if x + step_w >= grid.left() { gp.rect_filled(step_key(x, step, step_w, row), rr(3.0), ghost); }
+                    step += 1;
+                }
             }
             gp.hline(row.x_range(), row.bottom(), Stroke::new(1.0, surface_edge()));
         }
@@ -437,7 +450,7 @@ impl WinteriaApp {
         for step in (0..=len).step_by(16) {
             let x = x_of(step);
             if x < grid.left() || x > grid.right() { continue; }
-            gp.vline(x, grid.y_range(), Stroke::new(1.6, outline()));
+            gp.vline(x, grid.y_range(), Stroke::new(1.0, outline().gamma_multiply(0.7)));
         }
 
         // the tools: the pencil switches a step and paints the same way along the lane, the brush puts hits on the grid,
@@ -1169,8 +1182,14 @@ impl WinteriaApp {
 
 /// The key of one step: a wider gap opens before every beat, so fours can be counted at a glance.
 fn step_key(x: f32, step: usize, step_w: f32, row: Rect) -> Rect {
-    let beat = if step % 4 == 0 { 3.0 } else { 1.5 };
-    let end = if step % 4 == 3 { 3.0 } else { 1.5 };
-    let inset = (row.height() * 0.14).clamp(6.0, 11.0);
-    Rect::from_min_max(pos2(x + beat, row.top() + inset), pos2(x + step_w - end, row.bottom() - inset))
+    // tiles with a small gap between them and a wider one between beats
+    let gap = (step_w * 0.12).clamp(1.5, 3.0);
+    let beat = if step % 4 == 0 { gap + 1.5 } else { gap };
+    let end = if step % 4 == 3 { gap + 1.5 } else { gap };
+    // a tile at most about half again as tall as it is wide, in the middle of the row (tall rows made long bars)
+    let inset = (row.height() * 0.16).clamp(5.0, 12.0);
+    let width = (step_w - beat - end).max(1.0);
+    let height = (row.height() - inset * 2.0).min((width * 1.45).max(18.0));
+    let top = row.center().y - height * 0.5;
+    Rect::from_min_max(pos2(x + beat, top), pos2(x + step_w - end, top + height))
 }

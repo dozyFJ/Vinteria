@@ -26,6 +26,8 @@ pub struct Shared {
     pub position: AtomicU32,
     /// audio engine load in percent (f32 bits)
     pub cpu: AtomicU32,
+    /// buffers the engine nearly missed (took 95% of their time or more): each one may have clicked
+    pub overloads: AtomicU32,
     /// progress of the sound preview player (f32 bits, above 1.0 = not playing)
     pub preview_pos: AtomicU32,
     pub playing: AtomicBool,
@@ -35,6 +37,8 @@ pub struct Shared {
     pub live_track: AtomicU8,
     /// per lane: running clip code and queued (next bar) code, see `session::code`; QUEUED_STOP = stop requested
     pub session_run: Vec<AtomicU32>,
+    /// load of each track's own synth and plugin, percent of the buffer time (f32 bits, smoothed)
+    pub lane_load: Vec<AtomicU32>,
     pub session_queue: Vec<AtomicU32>,
     scope: Vec<AtomicU32>,
     wave: Vec<AtomicU32>,
@@ -55,15 +59,17 @@ impl Shared {
             cmd_rx,
             garbage_tx,
             garbage_rx,
-            peaks: (0..=NUM_STRIPS).map(|_| [AtomicU32::new(0), AtomicU32::new(0)]).collect(),
+            peaks: (0..=NUM_STRIPS + crate::mixer::NUM_INSERTS).map(|_| [AtomicU32::new(0), AtomicU32::new(0)]).collect(),
             position: AtomicU32::new(0),
             cpu: AtomicU32::new(0),
+            overloads: AtomicU32::new(0),
             preview_pos: AtomicU32::new(2.0f32.to_bits()),
             playing: AtomicBool::new(false),
             callbacks: AtomicU64::new(0),
             gr: AtomicU32::new(0),
             live_track: AtomicU8::new(0),
             session_run: (0..crate::session::MAX_LANES).map(|_| AtomicU32::new(0)).collect(),
+            lane_load: (0..crate::session::MAX_LANES).map(|_| AtomicU32::new(0)).collect(),
             session_queue: (0..crate::session::MAX_LANES).map(|_| AtomicU32::new(0)).collect(),
             scope: (0..SCOPE_LEN).map(|_| AtomicU32::new(0)).collect(),
             wave: (0..WAVE_LEN).map(|_| AtomicU32::new(0)).collect(),
@@ -75,6 +81,10 @@ impl Shared {
     }
     pub fn send(&self, c: Cmd) {
         let _ = self.cmd_tx.try_send(c);
+    }
+    /// level of mixer insert `i` (a bus or a track channel) after its effects and fader
+    pub fn insert_peak(&self, i: usize) -> [f32; 2] {
+        self.peak(NUM_STRIPS + 1 + i)
     }
     pub fn peak(&self, ch: usize) -> [f32; 2] {
         [f32::from_bits(self.peaks[ch][0].load(Ordering::Relaxed)), f32::from_bits(self.peaks[ch][1].load(Ordering::Relaxed))]
@@ -136,6 +146,9 @@ mod io {
         /// device the user picked by hand (PC settings); None = follow the system default output
         pub pinned: Option<String>,
         last_default_check: web_time::Instant,
+        /// names of the outputs found by a background look (the device list takes a while: not on the UI thread)
+        probe: Arc<std::sync::Mutex<Option<Vec<String>>>>,
+        last_probe: web_time::Instant,
     }
 
     impl AudioIo {
@@ -159,6 +172,8 @@ mod io {
                 reopens: 0,
                 pinned: None,
                 last_default_check: web_time::Instant::now(),
+                probe: Arc::new(std::sync::Mutex::new(None)),
+                last_probe: web_time::Instant::now(),
             };
             a.refresh_devices();
             let default = cpal::default_host().default_output_device().and_then(|d| d.name().ok());
@@ -190,6 +205,8 @@ mod io {
                 reopens: 0,
                 pinned: None,
                 last_default_check: web_time::Instant::now(),
+                probe: Arc::new(std::sync::Mutex::new(None)),
+                last_probe: web_time::Instant::now(),
             }
         }
 
@@ -248,8 +265,25 @@ mod io {
                     default_moved = !def.is_empty() && def != self.device_name;
                 }
             }
+            // PC: the device picked by hand was unplugged and the sound went to another one: when it is plugged in again,
+            // go back to it. The outputs are listed on a thread every 3 s, only while that is the case.
+            let mut pinned_back = false;
+            #[cfg(not(target_os = "android"))]
+            if let Some(pin) = self.pinned.clone().filter(|pin| *pin != self.device_name) {
+                if let Some(names) = self.probe.lock().ok().and_then(|mut found| found.take()) {
+                    pinned_back = names.contains(&pin);
+                }
+                if now.duration_since(self.last_probe).as_secs_f32() > 3.0 {
+                    self.last_probe = now;
+                    let probe = Arc::clone(&self.probe);
+                    std::thread::spawn(move || {
+                        let names: Vec<String> = Self::outputs(&cpal::default_host()).iter().filter_map(|d| d.name().ok()).collect();
+                        if let Ok(mut found) = probe.lock() { *found = Some(names); }
+                    });
+                }
+            }
             let due = self.last_reopen.map_or(true, |at| now.duration_since(at).as_secs_f32() > 2.0);
-            if (errored || stalled || missing || default_moved) && due {
+            if (errored || stalled || missing || default_moved || pinned_back) && due {
                 self.last_reopen = Some(now);
                 self.last_progress = now;
                 self.reopens += 1;
@@ -262,12 +296,20 @@ mod io {
                 // PC: keep the chosen rate only when the new device supports it (open() falls back to its default)
                 let rate = self.sample_rate;
                 self.open(&name, rate, self.buffer_pref);
-                crate::boot_log(&format!("audio reopened ({}): errored={errored} stalled={stalled} default_moved={default_moved} -> {:?}", self.reopens, self.error));
+                crate::boot_log(&format!("audio reopened ({}): errored={errored} stalled={stalled} default_moved={default_moved} pinned_back={pinned_back} -> {:?}", self.reopens, self.error));
                 if playing {
                     // the new engine starts stopped at 0: carry on where the old one was
                     self.shared.send(Cmd::PlayFrom(position));
                 }
             }
+        }
+
+        /// Stop keeping a device picked by hand: the sound follows the system output again, and plays on from where it was.
+        pub fn follow_system(&mut self) {
+            self.pinned = None;
+            self.last_reopen = None;
+            self.stream = None;
+            self.keep_alive();
         }
 
         /// Open the default output again now, with `buffer` frames (the phone's "Restart audio").
@@ -740,6 +782,10 @@ mod io {
                 self.shared.peaks[i][0].store(p[0].to_bits(), Ordering::Relaxed);
                 self.shared.peaks[i][1].store(p[1].to_bits(), Ordering::Relaxed);
             }
+            for (i, p) in self.engine.take_insert_peaks().iter().enumerate() {
+                self.shared.peaks[NUM_STRIPS + 1 + i][0].store(p[0].to_bits(), Ordering::Relaxed);
+                self.shared.peaks[NUM_STRIPS + 1 + i][1].store(p[1].to_bits(), Ordering::Relaxed);
+            }
             self.shared.position.store(self.engine.position, Ordering::Relaxed);
             self.shared.preview_pos.store(self.engine.preview_progress().unwrap_or(2.0).to_bits(), Ordering::Relaxed);
             self.shared.playing.store(self.engine.playing, Ordering::Relaxed);
@@ -754,8 +800,16 @@ mod io {
             // load: time spent on this buffer / time the buffer lasts, smoothed
             let avail = (out.len() / channels.max(1)) as f32 / self.engine.sr.max(1.0);
             let load = started.elapsed().as_secs_f32() / avail.max(1e-6) * 100.0;
+            if load >= 95.0 { self.shared.overloads.fetch_add(1, Ordering::Relaxed); }
             let old = f32::from_bits(self.shared.cpu.load(Ordering::Relaxed));
             self.shared.cpu.store((old * 0.9 + load * 0.1).to_bits(), Ordering::Relaxed);
+            // per track: what its own synth and plugin took (they may run on other cores, so these can add up past 100%)
+            for lane in 0..crate::session::MAX_LANES {
+                let ns = std::mem::take(&mut self.engine.lane_ns[lane]) + self.engine.plugs.take_lane_ns(lane);
+                let load = ns as f32 * 1e-9 / avail.max(1e-6) * 100.0;
+                let old = f32::from_bits(self.shared.lane_load[lane].load(Ordering::Relaxed));
+                self.shared.lane_load[lane].store((old * 0.9 + load * 0.1).to_bits(), Ordering::Relaxed);
+            }
             self.shared.callbacks.fetch_add(1, Ordering::Relaxed);
         }
     }

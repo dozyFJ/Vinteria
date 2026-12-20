@@ -38,6 +38,36 @@ impl Svf {
     }
 }
 
+/// 2x oversampling around a waveshaper (distortion, saturation, clipping): the curve runs at twice the rate, so the
+/// overtones it makes above half the sample rate are filtered away instead of folding back as harsh aliasing.
+/// Up: a 4-point midpoint between samples; down: the 7-tap half-band [-1 0 9 16 9 0 -1] / 32. The sound comes out
+/// 3 samples late; `run` gives the dry input delayed the same, for the dry/wet mix.
+#[derive(Clone, Copy)]
+pub struct Os2 {
+    x: [f32; 4],
+    d: [f32; 8],
+}
+
+impl Os2 {
+    pub const fn new() -> Self { Os2 { x: [0.0; 4], d: [0.0; 8] } }
+
+    /// (shaped, dry), both 3 samples late
+    #[inline]
+    pub fn run(&mut self, input: f32, f: impl Fn(f32) -> f32) -> (f32, f32) {
+        let x = &mut self.x;
+        x.copy_within(1..4, 0);
+        x[3] = input;
+        let mid = (-x[0] + 9.0 * x[1] + 9.0 * x[2] - x[3]) * (1.0 / 16.0);
+        let d = &mut self.d;
+        d.copy_within(2..8, 0);
+        d[6] = f(mid);
+        d[7] = f(x[2]);
+        // d[3] holds the shaped x[0]; the even taps around it are zero in a half-band
+        let y = (-d[0] + 9.0 * d[2] + 16.0 * d[3] + 9.0 * d[4] - d[6]) * (1.0 / 32.0);
+        (y, x[0])
+    }
+}
+
 /// Normalised tanh saturation. `drive` >= 1.
 #[inline]
 pub fn saturate(x: f32, drive: f32) -> f32 {
@@ -54,18 +84,23 @@ pub struct Limiter {
     sr: f32,
     att: f32,
     rel: f32,
+    /// the loudest sample inside the window, and how many samples ago it came in (the window is scanned again only
+    /// when that one leaves it)
+    peak: f32,
+    peak_age: usize,
 }
 
 const LOOKAHEAD: usize = 96;
 
 impl Limiter {
     pub fn new() -> Self {
-        Limiter { buf: vec![[0.0; 2]; LOOKAHEAD], pos: 0, gain: 1.0, sr: 0.0, att: 0.0, rel: 0.0 }
+        Limiter { buf: vec![[0.0; 2]; LOOKAHEAD], pos: 0, gain: 1.0, sr: 0.0, att: 0.0, rel: 0.0, peak: 0.0, peak_age: 0 }
     }
     /// Takes over the sound that is inside `other`, without allocating.
     pub fn copy_from(&mut self, other: &Limiter) {
         self.buf.copy_from_slice(&other.buf);
         (self.pos, self.gain, self.sr, self.att, self.rel) = (other.pos, other.gain, other.sr, other.att, other.rel);
+        (self.peak, self.peak_age) = (other.peak, other.peak_age);
     }
     #[inline]
     pub fn process(&mut self, l: f32, r: f32, sr: f32) -> (f32, f32) {
@@ -73,10 +108,22 @@ impl Limiter {
         let ceiling = 0.9;
         self.buf[self.pos] = [l, r];
         // loudest sample inside the look-ahead window
-        let mut peak = 0.0f32;
-        for s in self.buf.iter() {
-            peak = peak.max(s[0].abs()).max(s[1].abs());
+        let level = l.abs().max(r.abs());
+        if level >= self.peak {
+            (self.peak, self.peak_age) = (level, 0);
+        } else {
+            self.peak_age += 1;
+            if self.peak_age >= LOOKAHEAD {
+                // the loudest one has left the window: find the next, and how old it is
+                (self.peak, self.peak_age) = (0.0, 0);
+                for age in 0..LOOKAHEAD {
+                    let s = self.buf[(self.pos + LOOKAHEAD - age) % LOOKAHEAD];
+                    let v = s[0].abs().max(s[1].abs());
+                    if v > self.peak { (self.peak, self.peak_age) = (v, age); }
+                }
+            }
         }
+        let peak = self.peak;
         let target = if peak > ceiling { ceiling / peak } else { 1.0 };
         if sr != self.sr {
             self.sr = sr;
@@ -287,6 +334,37 @@ impl Biquad {
 }
 
 #[cfg(test)]
+mod limiter_tests {
+    use super::*;
+
+    /// the window peak that is kept up to date gives the same sound as looking at the whole window every sample
+    #[test]
+    fn running_peak_matches_full_scan() {
+        let mut fast = Limiter::new();
+        let mut buf = vec![[0.0f32; 2]; LOOKAHEAD];
+        let (mut pos, mut gain, sr) = (0usize, 1.0f32, 48000.0f32);
+        let att = 1.0 - (-1.0 / (0.0005 * sr)).exp();
+        let rel = 1.0 - (-1.0 / (0.12 * sr)).exp();
+        let mut seed = 12345u32;
+        for n in 0..20000 {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            let burst = if (n / 700) % 3 == 0 { 2.5 } else { 0.4 };
+            let l = ((seed % 2000) as f32 / 1000.0 - 1.0) * burst;
+            let r = (((seed >> 11) % 2000) as f32 / 1000.0 - 1.0) * burst * 0.7;
+            let got = fast.process(l, r, sr);
+            buf[pos] = [l, r];
+            let peak = buf.iter().fold(0.0f32, |m, s| m.max(s[0].abs()).max(s[1].abs()));
+            let target = if peak > 0.9 { 0.9 / peak } else { 1.0 };
+            gain += (target - gain) * if target < gain { att } else { rel };
+            pos = (pos + 1) % LOOKAHEAD;
+            let d = buf[pos];
+            let sat = |x: f32| if x.abs() > 0.97 { x.signum() * (0.97 + 0.03 * ((x.abs() - 0.97) * 8.0).ftanh()) } else { x };
+            assert_eq!(got, (sat(d[0] * gain), sat(d[1] * gain)), "sample {n}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod punch_tests {
     use super::*;
 
@@ -335,5 +413,47 @@ mod punch_tests {
             if n > 9600 { diff = diff.max((l - r).abs()); }
         }
         assert!(diff < 0.1, "side bass still {diff}");
+    }
+}
+
+#[cfg(test)]
+mod os_tests {
+    use super::Os2;
+
+    /// level of one frequency in a signal (a single DFT bin)
+    fn level(x: &[f32], freq: f32, sr: f32) -> f32 {
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for (i, v) in x.iter().enumerate() {
+            let p = std::f64::consts::TAU * f64::from(freq) * i as f64 / f64::from(sr);
+            re += f64::from(*v) * p.cos();
+            im += f64::from(*v) * p.sin();
+        }
+        ((re * re + im * im).sqrt() * 2.0 / x.len() as f64) as f32
+    }
+
+    #[test]
+    fn oversampling_keeps_the_sound_and_cuts_aliasing() {
+        let sr = 48000.0;
+        let n = 48000;
+        // a straight line through: the same sound 3 samples late, the dry part exactly so
+        let mut os = Os2::new();
+        let sine = |f: f32, i: usize| (std::f32::consts::TAU * f * i as f32 / sr).sin();
+        let mut worst = 0.0f32;
+        for i in 0..n {
+            let (y, dry) = os.run(sine(1000.0, i), |v| v);
+            if i >= 3 {
+                assert_eq!(dry, sine(1000.0, i - 3));
+                worst = worst.max((y - dry).abs());
+            }
+        }
+        assert!(worst < 0.01, "a 1 kHz tone passes unchanged ({worst})");
+        // a hard clip of 7 kHz: its 5th overtone (35 kHz) folds back to 13 kHz without oversampling
+        let clip = |v: f32| (v * 4.0).clamp(-1.0, 1.0);
+        let plain: Vec<f32> = (0..n).map(|i| clip(sine(7000.0, i))).collect();
+        let mut os = Os2::new();
+        let over: Vec<f32> = (0..n).map(|i| os.run(sine(7000.0, i), clip).0).collect();
+        let (a, b) = (level(&plain, 13000.0, sr), level(&over, 13000.0, sr));
+        assert!(b < a * 0.6, "aliasing at 13 kHz: {a} plain, {b} oversampled");
+        assert!(level(&over, 7000.0, sr) > level(&plain, 7000.0, sr) * 0.8, "the tone itself stays");
     }
 }

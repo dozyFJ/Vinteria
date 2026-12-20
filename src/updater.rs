@@ -56,7 +56,7 @@ fn base() -> Option<String> {
     None
 }
 
-fn curl() -> std::process::Command {
+pub(crate) fn curl() -> std::process::Command {
     let mut c = std::process::Command::new("curl.exe");
     #[cfg(windows)]
     {

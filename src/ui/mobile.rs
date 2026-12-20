@@ -147,7 +147,7 @@ enum AddWhat { Midi, Audio, Rack, Instrument(Track), NewFolder, IntoFolder(u16) 
 /// The "create" sections under the Playlist's track list.
 fn add_menu(arrangement: &crate::arrangement::Arrangement) -> Vec<(&'static str, Vec<(String, AddWhat)>)> {
     let tracks = vec![("MIDI".to_owned(), AddWhat::Midi), ("Аудио".to_owned(), AddWhat::Audio), ("Драм-рак".to_owned(), AddWhat::Rack)];
-    let instruments = [Track::Synth, Track::Wavetable, Track::Analog, Track::Prism, Track::Bass808, Track::Sampler]
+    let instruments = [Track::Synth, Track::Wavetable, Track::Analog, Track::Prism, Track::Sakura, Track::Bass808, Track::Sampler]
         .into_iter().map(|instrument| (instrument.name().to_owned(), AddWhat::Instrument(instrument))).collect();
     let mut folders = vec![("Из выбранной".to_owned(), AddWhat::NewFolder)];
     folders.extend(arrangement.groups.iter().map(|group| (format!("В «{}»", group.name), AddWhat::IntoFolder(group.id))));
@@ -1975,7 +1975,7 @@ impl WinteriaApp {
                     let grip = Rect::from_min_size(card.min, vec2(19.0, card.height()));
                     p.rect_filled(Rect::from_min_size(card.min + vec2(5.0, 10.0), vec2(4.0, card.height() - 20.0)), 2.0, color);
                     let name = Rect::from_min_max(card.min + vec2(16.0, 3.0), card.max - vec2(28.0, 20.0));
-                    fit_label(p, name, name.center().y, &track.name, if track.mute { muted() } else { ink() }, fs(12.0));
+                    fit_label(p, name, name.center().y, &self.project.track_title(lane), if track.mute { muted() } else { ink() }, fs(12.0));
                     // a narrow PC card keeps that room for its mute and solo buttons
                     if card.width() >= 112.0 || vertical || !theme::landscape_ocean() || track.playlist_locked { p.text(card.left_bottom() + vec2(16.0, -11.0), Align2::LEFT_CENTER,
                         ru(if track.playlist_locked { "Locked" } else if track.kind == TrackKind::Audio { "Audio" } else { "MIDI" }),
@@ -2553,18 +2553,13 @@ impl WinteriaApp {
                                     });
                                     return;
                                 }
-                                ui.add(egui::Label::new(RichText::new(&project_name).size(fs(17.0)).strong()).truncate());
+                                let title = if theme::landscape_ocean() { "Меню".to_string() } else { project_name.clone() };
+                                ui.add(egui::Label::new(RichText::new(title).size(fs(17.0)).strong()).truncate());
                             });
                             close |= p_button(ui, "×", false, vec2(TOUCH, TOUCH)).clicked();
                         });
                         ui.separator();
-                        if account.is_some() {
-                            // the project's name under the account
-                            ui.add(egui::Label::new(RichText::new("Проект").size(fs(11.5)).color(theme::DIM())));
-                            ui.add(egui::Label::new(RichText::new(&project_name).size(fs(16.0)).strong()).truncate());
-                            ui.add_space(4.0);
-                            ui.separator();
-                        }
+                        let _ = &account;
                         close |= self.m_studio_project_actions(ui, ctx);
                     });
             });
@@ -2572,6 +2567,241 @@ impl WinteriaApp {
             ctx.data_mut(|d| d.insert_temp(id, false));
             ctx.request_repaint();
         }
+    }
+
+    /// The open project as a card; pressed, it opens a search over the user's other projects, newest first. A click on
+    /// one saves the open project if it needs it and opens that one here, in the studio.
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    fn m_drawer_project_picker(&mut self, ui: &mut Ui, ctx: &egui::Context) -> bool {
+        let open_id = egui::Id::new("m_drawer_picker_open");
+        let query_id = egui::Id::new("m_drawer_picker_query");
+        let mut open = ctx.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+        let name = if self.project.name == "Untitled" { "Без названия".to_string() } else { self.project.name.clone() };
+        let width = ui.available_width();
+        let (rect, hit) = ui.allocate_exact_size(vec2(width, 58.0), Sense::click());
+        let p = ui.painter();
+        p.rect_filled(rect, rr(12.0), if hit.hovered() || open { selected_fill() } else { card_fill() });
+        p.rect_stroke(rect, rr(12.0), Stroke::new(1.0, if open { p_accent() } else { surface_edge() }));
+        p.text(pos2(rect.left() + 14.0, rect.top() + 17.0), Align2::LEFT_CENTER, "Проект", FontId::proportional(fs(11.0)), muted());
+        fit_label(p, Rect::from_min_max(pos2(rect.left() + 14.0, rect.top()), pos2(rect.right() - 34.0, rect.bottom())), rect.top() + 38.0, &name, ink(), fs(16.0));
+        let c = pos2(rect.right() - 18.0, rect.center().y);
+        let arrow = if open { [vec2(-5.0, 3.0), vec2(5.0, 3.0), vec2(0.0, -4.0)] } else { [vec2(-5.0, -3.0), vec2(5.0, -3.0), vec2(0.0, 4.0)] };
+        p.add(Shape::convex_polygon(arrow.map(|o| c + o).to_vec(), muted(), Stroke::NONE));
+        if hit.on_hover_text("Другие проекты").clicked() {
+            open = !open;
+            ctx.data_mut(|d| d.insert_temp(open_id, open));
+            if open { ui.memory_mut(|m| m.request_focus(egui::Id::new("m_drawer_picker_search"))); }
+        }
+        if !open { return false; }
+        ui.add_space(6.0);
+        let mut query = ctx.data(|d| d.get_temp::<String>(query_id)).unwrap_or_default();
+        ui.add_sized([width, 32.0], egui::TextEdit::singleline(&mut query).id(egui::Id::new("m_drawer_picker_search")).hint_text("Поиск проекта").vertical_align(egui::Align::Center));
+        ctx.data_mut(|d| d.insert_temp(query_id, query.clone()));
+        let wanted = query.trim().to_lowercase();
+        let current = self.path.clone();
+        let list: Vec<(PathBuf, std::time::SystemTime)> = self.hub_cache.get_or_insert_with(|| hub_projects(&self.recent)).iter()
+            .filter(|(path, ..)| Some(path) != current.as_ref())
+            .filter(|(path, ..)| wanted.is_empty() || path.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase().contains(&wanted)))
+            .map(|(path, time, _)| (path.clone(), *time)).take(200).collect();
+        let mut chosen = None;
+        egui::ScrollArea::vertical().id_salt("m_drawer_picker_list").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+            if list.is_empty() {
+                ui.label(RichText::new(if wanted.is_empty() { "Других проектов пока нет" } else { "Ничего не найдено" }).size(fs(12.0)).color(muted()));
+            }
+            for (index, (path, time)) in list.iter().enumerate() {
+                let (row, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+                let p = ui.painter();
+                if hit.hovered() { p.rect_filled(row, rr(8.0), selected_fill()); }
+                p.rect_filled(Rect::from_min_size(row.min + vec2(8.0, 10.0), vec2(4.0, 20.0)), 2.0, lane_col(index));
+                let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                fit_label(p, Rect::from_min_max(pos2(row.left() + 20.0, row.top()), pos2(row.right() - 90.0, row.bottom())), row.center().y, &stem, ink(), fs(13.0));
+                let age = time.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+                let when = match age { 0..=3599 => format!("{} мин", age / 60), 3600..=86399 => format!("{} ч", age / 3600), _ => format!("{} дн", age / 86400) };
+                p.text(pos2(row.right() - 8.0, row.center().y), Align2::RIGHT_CENTER, when, FontId::proportional(fs(11.0)), muted());
+                if hit.on_hover_text(path.display().to_string()).clicked() { chosen = Some(path.clone()); }
+            }
+        });
+        if let Some(path) = chosen {
+            if self.m_save_pending_project(ctx) && self.m_open_project_file(ctx, path, false) {
+                ctx.data_mut(|d| { d.insert_temp(open_id, false); d.remove::<String>(query_id); });
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The drawer's actions as a bento grid of tiles: two columns, a few tiles across both.
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    fn m_drawer_tiles(&mut self, ui: &mut Ui, ctx: &egui::Context) -> bool {
+        let mut close = false;
+        let auto = crate::updater::auto_enabled();
+        let update = self.album_update_label(ctx);
+        let account = crate::google_auth::profile();
+        let google = crate::google_auth::configured();
+        let waiting = crate::google_auth::status() == crate::google_auth::Status::Waiting;
+        if waiting { ctx.request_repaint_after(std::time::Duration::from_millis(300)); }
+        // (id, icon, title, under it, across both columns, lit)
+        let (account_title, account_sub) = match (&account, waiting) {
+            (Some(p), _) => ("Выйти".to_string(), if p.email.is_empty() { p.name.clone() } else { p.email.clone() }),
+            (None, true) => ("Жду Google…".to_string(), "Вернись сюда после входа".to_string()),
+            (None, false) => ("Войти".to_string(), if google { "Аккаунт Google".to_string() } else { "Нет ключа Google".to_string() }),
+        };
+        let tiles: Vec<(u8, Icon, String, String, bool, bool)> = vec![
+            (0, Icon::Pencil, "Сохранить".into(), "Ctrl+S".into(), false, false),
+            (1, Icon::Folder, "Открыть файл".into(), "Ctrl+O".into(), false, false),
+            (2, Icon::Share, "Экспорт".into(), "WAV, стемы, поделиться".into(), true, false),
+            (3, Icon::Settings, "Настройки".into(), String::new(), false, false),
+            (4, Icon::Wave, "Звук и MIDI".into(), String::new(), false, false),
+            (5, Icon::Repeat, "Обновления".into(), update, false, false),
+            (6, Icon::Settings, "Автообновление".into(), if auto { "вкл".into() } else { "выкл".into() }, false, auto),
+            (7, Icon::Exit, account_title, account_sub, false, account.is_some()),
+            (8, Icon::Layout, "Все проекты".into(), String::new(), false, false),
+        ];
+        let width = ui.available_width();
+        let gap = 8.0;
+        let half = ((width - gap) / 2.0).max(40.0);
+        let height = 74.0;
+        let mut pressed = None;
+        let mut i = 0;
+        while i < tiles.len() {
+            let row: Vec<usize> = if tiles[i].4 || i + 1 == tiles.len() || tiles[i + 1].4 { vec![i] } else { vec![i, i + 1] };
+            let (line, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+            for (k, &t) in row.iter().enumerate() {
+                let (id, symbol, title, sub, _, lit) = &tiles[t];
+                let rect = if row.len() == 1 { line } else { Rect::from_min_size(pos2(line.left() + k as f32 * (half + gap), line.top()), vec2(half, height)) };
+                let hit = ui.interact(rect, egui::Id::new(("drawer_tile", *id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let hover = ui.ctx().animate_bool_with_time(hit.id, hit.hovered(), 0.10);
+                // every tile in the theme's own accent (a colour per tile fell out of the theme)
+                let color = p_accent();
+                let p = ui.painter();
+                p.rect_filled(rect, rr(12.0), theme::tint(card_fill(), color, if *lit { 0.30 } else { 0.06 + 0.12 * hover }));
+                p.rect_stroke(rect, rr(12.0), Stroke::new(1.0, color.gamma_multiply(0.25 + 0.45 * hover)));
+                icon(p, *symbol, rect.min + vec2(22.0, 22.0), color);
+                let text = Rect::from_min_max(pos2(rect.left() + 12.0, rect.top()), pos2(rect.right() - 8.0, rect.bottom()));
+                fit_label(p, text, rect.bottom() - (if sub.is_empty() { 18.0 } else { 30.0 }), title, ink(), fs(13.5));
+                if !sub.is_empty() { fit_label(p, text, rect.bottom() - 13.0, sub, muted(), fs(11.0)); }
+                if hit.clicked() { pressed = Some(*id); }
+            }
+            ui.add_space(gap);
+            i += row.len();
+        }
+        if let crate::google_auth::Status::Failed(e) = crate::google_auth::status() {
+            if account.is_none() { ui.label(RichText::new(format!("Вход не вышел: {e}")).size(fs(11.5)).color(muted())); }
+        }
+        self.m_drawer_project_info(ui);
+        match pressed {
+            Some(0) => { self.m_save_project_to_list(ctx); close = true; }
+            Some(1) => { self.open_project(); close = true; }
+            Some(2) => { self.m_export.open = true; self.m_export.song = self.m_sec == SEC_PLAYLIST; close = true; }
+            Some(3) => { ctx.data_mut(|d| d.insert_temp(egui::Id::new("album_settings_open"), true)); close = true; }
+            Some(4) => { self.show_audio = true; close = true; }
+            Some(5) => self.album_update_click(),
+            Some(6) => crate::updater::set_auto(!auto),
+            Some(7) => match account {
+                Some(_) => { crate::google_auth::sign_out(); close = true; }
+                None if google && !waiting => crate::google_auth::sign_in(),
+                None => {}
+            },
+            Some(8) => { self.m_leave_studio(ctx); close = true; }
+            _ => {}
+        }
+        close
+    }
+
+    /// Under the menu tiles, as FL's Project info and Project picker: what the project is, and the sounds, plugins and
+    /// effects it uses (each a section that opens).
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    fn m_drawer_project_info(&mut self, ui: &mut Ui) {
+        let p = &self.project;
+        let a = &p.arrangement;
+        let bars = a.song_end_bar();
+        let secs = bars as f32 * 4.0 * 60.0 / p.bpm.max(1.0);
+        let used = |lane: usize| a.clips.iter().any(|c| c.lane == lane);
+        let midi = a.tracks.iter().enumerate().filter(|(l, t)| t.kind == crate::arrangement::TrackKind::Midi && used(*l)).count();
+        let audio = a.tracks.iter().enumerate().filter(|(l, t)| t.kind == crate::arrangement::TrackKind::Audio && used(*l)).count();
+        // sounds: the audio pool, how many clips play each
+        let mut sounds: Vec<(String, usize)> = p.audio_pool.iter().enumerate().map(|(i, s)| {
+            let name = if s.name.is_empty() { std::path::Path::new(&s.path).file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() } else { s.name.clone() };
+            (name, a.clips.iter().filter(|c| c.audio && c.pattern == i).count())
+        }).filter(|(_, n)| *n > 0).collect();
+        sounds.sort_by(|x, y| y.1.cmp(&x.1));
+        // plugins: instruments of the tracks, the master's, the VST3 effects in the mixer
+        let mut plugins: Vec<(String, String)> = Vec::new();
+        for t in &a.tracks {
+            if let Some(r) = &t.plugin { plugins.push((r.name.clone(), format!("инструмент · {}", t.name))); }
+        }
+        for r in &p.master_plugins { plugins.push((r.name.clone(), "мастер".into())); }
+        let mut effects: std::collections::BTreeMap<&'static str, usize> = Default::default();
+        for (insert, chain) in p.insert_fx.iter().enumerate() {
+            for slot in chain.iter().filter(|s| !s.empty) {
+                match (&slot.plugin, slot.kind) {
+                    (Some(path), crate::fx::FxKind::Vst3) => {
+                        let name = std::path::Path::new(path).file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        plugins.push((name, p.insert_name(insert)));
+                    }
+                    _ => *effects.entry(slot.kind.name()).or_default() += 1,
+                }
+            }
+        }
+        for slot in p.master_chain.iter().filter(|s| !s.empty) { *effects.entry(slot.kind.name()).or_default() += 1; }
+        let file = self.path.as_ref().and_then(|path| std::fs::metadata(path).ok().map(|m| (path.clone(), m.len())));
+
+        ui.add_space(6.0);
+        let head = |ui: &mut Ui, title: &str, count: Option<usize>| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).size(fs(13.5)).strong().color(ink()));
+                if let Some(n) = count { ui.label(RichText::new(n.to_string()).size(fs(11.5)).color(muted())); }
+            })
+        };
+        let row = |ui: &mut Ui, left: &str, right: &str| {
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new(left).size(fs(12.0)).color(ink())).truncate());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(right).size(fs(11.0)).color(muted()));
+                });
+            });
+        };
+        let card = |ui: &mut Ui, id: &str, title: &str, count: Option<usize>, body: &mut dyn FnMut(&mut Ui)| {
+            egui::Frame::none().fill(card_fill()).stroke(Stroke::new(1.0, surface_edge())).rounding(rr(12.0)).inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let open_id = egui::Id::new(("drawer_info", id));
+                    let open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(id == "project");
+                    let header = head(ui, &format!("{} {title}", if open { "▾" } else { "▸" }), count);
+                    if ui.interact(header.response.rect, open_id.with("hit"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        ui.ctx().data_mut(|d| d.insert_temp(open_id, !open));
+                    }
+                    if open { ui.add_space(4.0); body(ui); }
+                });
+            ui.add_space(8.0);
+        };
+        card(ui, "project", "О проекте", None, &mut |ui| {
+            row(ui, "Название", if p.name.is_empty() { "без названия" } else { &p.name });
+            row(ui, "Темп", &format!("{:.0} BPM", p.bpm));
+            row(ui, "Длина", &format!("{bars} такт. · {}:{:02}", secs as u32 / 60, secs as u32 % 60));
+            row(ui, "Дорожки", &format!("{midi} MIDI · {audio} аудио"));
+            row(ui, "Клипы", &a.clips.len().to_string());
+            row(ui, "Паттерны", &p.patterns.len().to_string());
+            if let Some((path, size)) = &file {
+                row(ui, "Файл", &format!("{:.1} МБ", *size as f64 / 1_048_576.0));
+                ui.add(egui::Label::new(RichText::new(path.display().to_string()).size(fs(10.0)).color(muted())).truncate());
+            } else {
+                row(ui, "Файл", "ещё не сохранён");
+            }
+        });
+        card(ui, "sounds", "Звуки в проекте", Some(sounds.len()), &mut |ui| {
+            if sounds.is_empty() { ui.label(RichText::new("Аудиоклипов нет").size(fs(11.5)).color(muted())); }
+            for (name, n) in sounds.iter().take(30) { row(ui, name, &format!("{n} клип.")); }
+            if sounds.len() > 30 { ui.label(RichText::new(format!("и ещё {}", sounds.len() - 30)).size(fs(11.0)).color(muted())); }
+        });
+        card(ui, "plugins", "Плагины", Some(plugins.len()), &mut |ui| {
+            if plugins.is_empty() { ui.label(RichText::new("Сторонних плагинов нет").size(fs(11.5)).color(muted())); }
+            for (name, at) in &plugins { row(ui, name, at); }
+        });
+        card(ui, "effects", "Встроенные эффекты", Some(effects.values().sum()), &mut |ui| {
+            if effects.is_empty() { ui.label(RichText::new("Эффектов нет").size(fs(11.5)).color(muted())); }
+            for (name, n) in &effects { row(ui, name, &format!("×{n}")); }
+        });
     }
 
     fn m_studio_project_actions(&mut self, ui: &mut Ui, ctx: &egui::Context) -> bool {
@@ -2593,48 +2823,11 @@ impl WinteriaApp {
                         self.desktop_layout_changed(ctx, before);
                         ui.separator();
                     }
-                    // PC: one even list, without what the transport bar already has
+                    // PC: the project (a picker with search over the other projects), then quick-access tiles
                     if theme::landscape_ocean() {
-                        if drawer_row(ui, Icon::Pencil, "Сохранить проект · Ctrl+S", false).clicked() { self.m_save_project_to_list(ctx); close = true; }
-                        if drawer_row(ui, Icon::Folder, "Открыть проект… · Ctrl+O", false).clicked() { self.open_project(); close = true; }
-                        ui.separator();
-                        if drawer_row(ui, Icon::Share, "Export or share", false).clicked() {
-                            self.m_export.open = true;
-                            self.m_export.song = self.m_sec == SEC_PLAYLIST;
-                            close = true;
-                        }
-                        ui.separator();
-                        if drawer_row(ui, Icon::Settings, "Настройки", false).clicked() {
-                            ctx.data_mut(|d| d.insert_temp(egui::Id::new("album_settings_open"), true));
-                            close = true;
-                        }
-                        if drawer_row(ui, Icon::Wave, "Звук и MIDI", false).clicked() { self.show_audio = true; close = true; }
-                        if drawer_row(ui, Icon::Repeat, &self.album_update_label(ctx), false).clicked() { self.album_update_click(); }
-                        // automatic updates can be switched off: then nothing is fetched unless asked for above
-                        let auto = crate::updater::auto_enabled();
-                        if drawer_row(ui, Icon::Settings, if auto { "Автообновление: вкл · выключить" } else { "Автообновление: выкл · включить" }, !auto)
-                            .on_hover_text("Выключено: программа сама не ищет и не скачивает новые версии. Проверить вручную можно строкой выше")
-                            .clicked() { crate::updater::set_auto(!auto); }
-                        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-                        if crate::google_auth::profile().is_none() && crate::google_auth::configured() {
-                            let waiting = crate::google_auth::status() == crate::google_auth::Status::Waiting;
-                            if drawer_row(ui, Icon::Exit, if waiting { "Жду ответа от Google…" } else { "Войти через Google" }, false).clicked() && !waiting {
-                                crate::google_auth::sign_in();
-                            }
-                            if waiting { ctx.request_repaint_after(std::time::Duration::from_millis(300)); }
-                            if let crate::google_auth::Status::Failed(e) = crate::google_auth::status() {
-                                ui.label(RichText::new(format!("Вход не вышел: {e}")).size(fs(12.0)).color(theme::DIM()));
-                            }
-                        }
-                        if let Some(p) = crate::google_auth::profile() {
-                            let who = if p.email.is_empty() { p.name.clone() } else { p.email.clone() };
-                            if drawer_row(ui, Icon::Exit, &format!("Выйти из аккаунта · {who}"), false).clicked() {
-                                crate::google_auth::sign_out();
-                                close = true;
-                            }
-                        }
-                        ui.separator();
-                        if drawer_row(ui, Icon::Layout, "Все проекты", false).clicked() { self.m_leave_studio(ctx); close = true; }
+                        close |= self.m_drawer_project_picker(ui, ctx);
+                        ui.add_space(10.0);
+                        close |= self.m_drawer_tiles(ui, ctx);
                         return;
                     }
                     if ui.button("Открыть проект…  Ctrl+O").clicked() { self.open_project(); close = true; }
@@ -5633,7 +5826,7 @@ impl WinteriaApp {
                         ui.add_space(6.0);
                         match kind {
                             0 => { mobile_scroll(egui::ScrollArea::vertical()).id_salt("m_inst_list").show(ui, |ui| {
-                                for t in [Track::Synth, Track::Wavetable, Track::Analog, Track::Prism, Track::Bass808, Track::Sampler, Track::Drums] {
+                                for t in [Track::Synth, Track::Wavetable, Track::Analog, Track::Prism, Track::Sakura, Track::Bass808, Track::Sampler, Track::Drums] {
                                     let name = if current == Some(t) { format!("{}  ✓", t.name()) } else { t.name().to_owned() };
                                     if devices_ui::mobile_action(ui, &name, devices_ui::instrument_blurb(t)).clicked() {
                                         pick_instrument = Some(t);
@@ -6177,7 +6370,7 @@ impl WinteriaApp {
             // the Drum Rack is a left sidebar too: it stands in the Browser's place while open
             if self.album_drum_sidebar(ctx) { return; }
             egui::SidePanel::left("m_desktop_browser_docked").resizable(true)
-                .default_width(300.0).min_width(240.0).max_width(600.0)
+                .default_width(240.0).min_width(240.0).max_width(600.0)
                 .frame(Frame::none().fill(bar_fill()).inner_margin(10.0))
                 .show(ctx, |ui| {
                     mobile_visuals(ui);
@@ -6266,11 +6459,12 @@ impl WinteriaApp {
         let category = ui.data(|d| d.get_temp::<u8>(cat_id)).unwrap_or(0);
         let width = ui.available_width();
         let (row, _) = ui.allocate_exact_size(vec2(width, 62.0), Sense::hover());
-        let cell = width / 3.0;
+        let cell = width / 2.0;
         // one solid head across the whole sidebar, down to the hairline under it
         let head = Rect::from_min_max(ui.clip_rect().min, pos2(ui.clip_rect().right(), row.top() + 71.0));
         ui.painter().rect_filled(head, 0.0, surface_fill());
-        let modes = [(Icon::Folder, "Браузер", category < 2, 0u8), (Icon::Search, "Поиск", category == 4, 4), (Icon::Plug, "Плагины", category == 2 || category == 3, 2)];
+        // the search is the field under these: it looks through everything
+        let modes = [(Icon::Folder, "Браузер", category < 2, 0u8), (Icon::Plug, "Плагины", category == 2 || category == 3, 2)];
         for (i, (symbol, caption, on, to)) in modes.into_iter().enumerate() {
             let area = Rect::from_min_size(pos2(row.left() + cell * i as f32, row.top()), vec2(cell, 62.0));
             let hit = ui.interact(area, egui::Id::new(("browser_mode", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -6366,6 +6560,10 @@ impl WinteriaApp {
             ui.label(RichText::new(status).size(fs(11.0)).color(muted()));
         }
         let filter = query.trim().to_lowercase();
+        // PC: the search field looks through everything (sounds, instruments, effects); emptied, the tab comes back
+        let chosen_category = category;
+        if self.m_desktop_landscape() && !filter.is_empty() { category = 4; }
+        if self.m_desktop_landscape() && filter.is_empty() && category == 4 { category = 0; }
         let plugins = category == 2 || category == 3;
         // packs = first folder under a library root
         #[cfg(target_arch = "wasm32")]
@@ -6450,7 +6648,7 @@ impl WinteriaApp {
                         self.action_sound(crate::Chime::Done);
                         self.status = format!("Загружено звуков: {count}, папка «{pack}»{}", if whole { "" } else { ". Часть архива не распаковалась" });
                         category = 0;
-                        ui.data_mut(|d| d.insert_temp(egui::Id::new(("browser_folder", 0u8, pack.clone())), true));
+                        ui.data_mut(|d| d.insert_temp(egui::Id::new(BROWSER_PAGE), (0u8, pack.clone())));
                     }
                     Err(error) => {
                         self.action_sound(crate::Chime::Error);
@@ -6478,12 +6676,11 @@ impl WinteriaApp {
                 }
             });
             #[cfg(windows)]
-            if category == 0 {
-                ui.add_space(6.0);
+            if category == 0 { ui.add_space(6.0); ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let plus = egui::Button::new(RichText::new(if zip_busy { "Распаковываю…" } else { "+ ZIP" }).size(fs(12.0)))
                     .rounding(rr(12.0)).min_size(vec2(0.0, 24.0));
                 add_zip |= ui.add_enabled(!zip_busy, plus).on_hover_text("Загрузить свой ZIP со звуками (WAV)").clicked();
-                ui.add_space(4.0);
                 let folder = egui::Button::new(RichText::new("+ Папка").size(fs(12.0))).rounding(rr(12.0)).min_size(vec2(0.0, 24.0));
                 let folder = ui.add(folder).on_hover_text("Показать в браузере свою папку со звуками (WAV, MP3, FLAC, OGG, AIFF, M4A).\nФайлы остаются на месте. Правый клик: убрать папку");
                 if folder.clicked() {
@@ -6501,7 +6698,7 @@ impl WinteriaApp {
                         }
                     }
                 });
-            }
+            }); }
             place.clear();
         }
         let body = ui.available_rect_before_wrap();
@@ -6588,7 +6785,7 @@ impl WinteriaApp {
                 let count = self.lib.files.iter().filter(|f| f.starts_with(&dir)).count();
                 self.status = format!("Папка «{name}»: звуков {count}");
                 category = 0;
-                ui.data_mut(|d| d.insert_temp(egui::Id::new(("browser_folder", 0u8, name)), true));
+                ui.data_mut(|d| d.insert_temp(egui::Id::new(BROWSER_PAGE), (0u8, name)));
             }
         }
         let _ = add_folder;
@@ -6630,6 +6827,24 @@ impl WinteriaApp {
             .auto_shrink([false, false]).show(&mut list, |ui| {
                 // PC: each section keeps its own folders; a search shows what it found as one list
                 let folders = desktop_preview && filter.is_empty() && category != 4;
+                // PC: the folders are a bento grid of tiles; a tile opens its page, the arrow goes back to the grid
+                if folders {
+                    let page_id = egui::Id::new(BROWSER_PAGE);
+                    let page = ui.data(|d| d.get_temp::<(u8, String)>(page_id));
+                    match page {
+                        Some((section, title)) if section % 20 == category => {
+                            let (rect, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                            ui.painter().rect_filled(rect, rr(8.0), if hit.hovered() { selected_fill() } else { card_fill() });
+                            ui.painter().text(pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER, "‹", FontId::proportional(fs(20.0)), p_accent());
+                            fit_label(ui.painter(), Rect::from_min_max(pos2(rect.left() + 30.0, rect.top()), pos2(rect.right() - 10.0, rect.bottom())), rect.center().y, &title, ink(), fs(14.0));
+                            if hit.on_hover_text("Назад к папкам").clicked() { ui.data_mut(|d| d.remove::<(u8, String)>(page_id)); }
+                            ui.add_space(6.0);
+                        }
+                        Some(_) => ui.data_mut(|d| d.remove::<(u8, String)>(page_id)),
+                        None => {}
+                    }
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new(BROWSER_TILES), Vec::<(u8, String, usize)>::new()));
+                }
                 if idle {
                     ui.add_space(8.0);
                     ui.label(RichText::new("Начни печатать: найду звуки, инструменты и эффекты").size(fs(12.0)).color(muted()));
@@ -6646,7 +6861,8 @@ impl WinteriaApp {
                         if !title.is_empty() && !browser_folder(ui, category, &title, members.len()) { continue; }
                         for track in members {
                             if browser_list_row(ui, track.name(), None, browser::DragItem::Instrument(track),
-                                desktop_preview.then(|| lane_col(Track::ALL.iter().position(|&other| other == track).unwrap_or(0)))).0.clicked()
+                                desktop_preview.then(|| lane_col(Track::ALL.iter().position(|&other| other == track).unwrap_or(0)))).0
+                                .on_hover_text("Встроенный инструмент. Нажми: поставить на выбранную MIDI-дорожку · или перетащи на дорожку").clicked()
                             {
                                 instrument = Some(track);
                             }
@@ -6657,9 +6873,17 @@ impl WinteriaApp {
                         for (title, members) in grouped(&found, |(_, format, _)| if folders { format.to_string() } else { String::new() }) {
                             if !title.is_empty() && !browser_folder(ui, 20 + category, &title, members.len()) { continue; }
                             for (index, (name, format, path)) in members.into_iter().enumerate() {
-                                let label = if folders { name.clone() } else { format!("{name} · {format}") };
-                                if browser_list_row(ui, &label, None, path.clone(), desktop_preview.then(|| lane_col(index + 2))).0
-                                    .on_hover_text(format!("Нажми: инструмент выбранной MIDI-дорожки, откроется окно плагина\n{}", path.display())).clicked() {
+                                // VST2 is listed, but cannot be loaded yet: said on the row itself, not only in the hint
+                                let soon = *format == "VST2" && outside_is_32bit(path);
+                                let banned = crate::plugin_host::blacklisted(&path.to_string_lossy());
+                                let label = match (folders, soon) { (_, true) => format!("{name} · 32-бит"), (true, false) => name.clone(), (false, false) => format!("{name} · {format}") };
+                                let label = if banned.is_some() { format!("{label} · песочница") } else { label };
+                                
+                                let hint = match &banned { Some(why) => format!("Плагин {why}: работает в отдельном процессе (песочнице), его падение не закроет программу. Настройки → Плагины в песочнице"),
+                                    None if soon => "32-битный плагин: в 64-битной программе не откроется".into(),
+                                    None => "Нажми: инструмент выбранной MIDI-дорожки, откроется окно плагина".into() };
+                                if browser_list_row(ui, &label, None, path.clone(), desktop_preview.then(|| if soon { muted() } else { lane_col(index + 2) })).0
+                                    .on_hover_text(format!("{hint}\n{}", path.display())).clicked() && !soon {
                                     outside_instrument = Some(path.clone());
                                 }
                             }
@@ -6681,7 +6905,8 @@ impl WinteriaApp {
                         if !title.is_empty() && !browser_folder(ui, category, &title, members.len()) { continue; }
                         for kind in members {
                             if browser_list_row(ui, kind.name(), None, kind,
-                                desktop_preview.then(|| lane_col(crate::fx::ALL.iter().position(|&other| other == kind).unwrap_or(0)))).0.clicked() {
+                                desktop_preview.then(|| lane_col(crate::fx::ALL.iter().position(|&other| other == kind).unwrap_or(0)))).0
+                                .on_hover_text("Встроенный эффект. Нажми: добавить на выбранную дорожку · или перетащи на дорожку").clicked() {
                                 effect = Some(kind);
                             }
                         }
@@ -6691,10 +6916,16 @@ impl WinteriaApp {
                     for (title, members) in grouped(&found, |(_, format, _)| if folders { format.to_string() } else { String::new() }) {
                         if !title.is_empty() && !browser_folder(ui, category, &title, members.len()) { continue; }
                         for (index, (name, format, path)) in members.into_iter().enumerate() {
-                            let label = if folders { name.clone() } else { format!("{name} · {format}") };
-                            let hint = if *format == "VST3" { "Нажми, чтобы поставить на выбранную дорожку" } else { "VST2 найден, но пока только показывается: загрузка VST2 ещё не готова" };
-                            if browser_list_row(ui, &label, None, path.clone(), desktop_preview.then(|| lane_col(index + 5))).0
-                                .on_hover_text(format!("{hint}\n{}", path.display())).clicked() {
+                            let soon = *format == "VST2" && outside_is_32bit(path);
+                            let banned = crate::plugin_host::blacklisted(&path.to_string_lossy());
+                            let label = match (folders, soon) { (_, true) => format!("{name} · 32-бит"), (true, false) => name.clone(), (false, false) => format!("{name} · {format}") };
+                            let label = if banned.is_some() { format!("{label} · песочница") } else { label };
+                            
+                            let hint = match &banned { Some(why) => format!("Плагин {why}: работает в отдельном процессе (песочнице), его падение не закроет программу. Настройки → Плагины в песочнице"),
+                                None if *format == "VST3" => "Нажми, чтобы поставить на выбранную дорожку".into(),
+                                None => "VST2: эффект встанет на мастер (на дорожку пока только VST3)".into() };
+                            if browser_list_row(ui, &label, None, path.clone(), desktop_preview.then(|| if soon { muted() } else { lane_col(index + 5) })).0
+                                .on_hover_text(format!("{hint}\n{}", path.display())).clicked() && !soon {
                                 outside = Some((*format, path.clone(), name.clone()));
                             }
                         }
@@ -6711,7 +6942,8 @@ impl WinteriaApp {
                             [("808", "808"), ("kick", "Кики"), ("snare", "Снейры"), ("rim", "Снейры"), ("clap", "Клэпы"), ("hat", "Хэты")]
                                 .iter().find(|(word, _)| name.contains(word)).map_or("Перкуссия", |(_, title)| title).to_owned()
                         } else {
-                            pack_of(path)
+                            let pack = pack_of(path);
+                            if pack.is_empty() { "Без папки".to_owned() } else { pack }
                         };
                         for (title, members) in grouped(&files, group) {
                             if !title.is_empty() && !browser_folder(ui, category, &title, members.len()) { continue; }
@@ -6752,6 +6984,7 @@ impl WinteriaApp {
                         }
                         }
                 }
+                if folders { browser_bento(ui); }
             });
         if let Some((path, toggle)) = preview_toggle {
             let progress = f32::from_bits(self.shared.preview_pos.load(Ordering::Relaxed));
@@ -6802,7 +7035,7 @@ impl WinteriaApp {
         }
         ui.data_mut(|d| {
             d.insert_temp(query_id, query);
-            d.insert_temp(cat_id, category);
+            d.insert_temp(cat_id, if self.m_desktop_landscape() && category == 4 { if chosen_category == 4 { 0 } else { chosen_category } } else { category });
             d.insert_temp(place_id, place);
             match preview {
                 Some(path) => d.insert_temp(preview_id, path),
@@ -6867,7 +7100,7 @@ impl WinteriaApp {
             self.m_drop_effect(kind, self.arr.sel_lane);
         }
         if let Some((format, path, name)) = outside {
-            self.m_use_outside_plugin(format, &path, &name);
+            self.m_use_outside_plugin(ui.ctx(), format, &path, &name);
         }
         if let Some(path) = outside_instrument {
             self.m_use_plugin_instrument(ui.ctx(), &path);
@@ -6886,11 +7119,23 @@ impl WinteriaApp {
         crate::plugin_host::open_when_running(ctx, id);
     }
 
-    /// A VST3 goes onto the selected track as an insert effect; a VST2 is only reported (hosting it is not there yet).
-    fn m_use_outside_plugin(&mut self, format: &str, path: &std::path::Path, name: &str) {
-        let message = if format == "VST2" {
-            let bits = if outside_is_32bit(path) { "32-бит, в 64-битной программе не откроется" } else { "64-бит" };
-            format!("VST2 «{name}» найден ({bits}): {}. Загрузка VST2 пока не поддерживается, работают VST3.", path.display())
+    /// A VST3 goes onto the selected track as an insert effect, a VST2 effect onto the master.
+    fn m_use_outside_plugin(&mut self, ctx: &egui::Context, format: &str, path: &std::path::Path, name: &str) {
+        let message = if format == "VST2" && outside_is_32bit(path) {
+            format!("VST2 «{name}» 32-битный: в 64-битной программе не откроется")
+        } else if format == "VST2" {
+            // a VST2 effect plays on the master (the effect chains of the tracks take VST3)
+            match crate::plugin_host::PluginRef::new(path) {
+                Some(mut reference) => {
+                    reference.instrument = false;
+                    let id = reference.id;
+                    self.project.master_plugins.push(reference);
+                    self.publish_edits();
+                    crate::plugin_host::open_when_running(ctx, id);
+                    format!("{name} (VST2) поставлен на мастер; окно плагина откроется само")
+                }
+                None => format!("«{name}» не похож на плагин"),
+            }
         } else if self.arr.sel_lane >= self.project.arrangement.tracks.len() {
             "Выбери дорожку для плагина".to_owned()
         } else {
@@ -7436,6 +7681,8 @@ impl WinteriaApp {
         let mut delete_clip = None;
         let mut duplicate: Option<usize> = None;
         let mut move_clip = None;
+        // warp markers: (clip, what was done)
+        let mut warp_edit: Option<(usize, WarpEdit)> = None;
         let mut fade_clip = None;
         let mut cut_clip = None;
         let mut group_move = None;
@@ -7544,11 +7791,32 @@ impl WinteriaApp {
             let mut selected_tap = None;
             let pulse = self.playlist_pulse(ui.ctx(), playing);
             p.rect_filled(rect, 0.0, p_bg());
+            // the theme's scene behind the lanes, as the AOS wallpaper: it stays put while the Playlist scrolls
+            let scene = theme::landscape_ocean() && theme::playlist_scene_on();
+            if scene {
+                // a light scene is a pale wallpaper: its glow is kept soft, or the whole Playlist takes its colour
+                theme::paint_scene(&p, rect.intersect(ui.clip_rect()), theme::album_palette(), theme::ocean_light(), if theme::ocean_light() { 0.7 } else { 1.6 });
+                // the live scene (AOS SceneAnimator): stars, waves, embers, snow... ~20 frames a second when nothing else moves
+                if crate::ui::scene_fx::live_on() {
+                    // strong enough to be seen through the rows (at 1.0 it was lost under them)
+                    crate::ui::scene_fx::paint(&p, rect.intersect(ui.clip_rect()), theme::album_palette(), theme::ocean_light(), ui.input(|i| i.time), 2.2);
+                    if !playing { ui.ctx().request_repaint_after(std::time::Duration::from_millis(50)); }
+                }
+                // and a frost over it by day, so the empty space under the tracks is calm too
+                if theme::ocean_light() { p.rect_filled(rect, 0.0, p_bg().gamma_multiply(0.25)); }
+            }
+            // over the scene the rows are glass: it shows through, the rows stay apart
+            // on the light look the glass is frostier (AOS: white at 70 %), so the rows read as rows
+            let frost = if theme::ocean_light() { 0.35 } else { 0.0 };
+            // a busy live scene (code rain, neon, snow, rain) needs denser glass, or the rows are lost in it
+            let busy = scene && crate::ui::scene_fx::live_on() && crate::ui::scene_fx::busy(theme::album_palette());
+            let dense = if busy { 0.18 } else { 0.0 };
+            let glass = |fill: Color32, k: f32| if scene { fill.gamma_multiply((k + dense).min(1.0) + (1.0 - (k + dense).min(1.0)) * frost) } else { fill };
             for (index, item) in rows.iter().enumerate() {
                 let y = gy + index as f32 * lane_h;
                 let r = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), lane_h));
                 let PlaylistRow::Track(lane) = *item else {
-                    p.rect_filled(r, 0.0, card_fill());
+                    p.rect_filled(r, 0.0, glass(card_fill(), 0.6));
                     p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, outline()));
                     continue;
                 };
@@ -7566,7 +7834,8 @@ impl WinteriaApp {
                 } else {
                     base_fill
                 };
-                p.rect_filled(r, 0.0, row_fill);
+                // thin glass: the theme's scene shows through the rows
+                p.rect_filled(r, 0.0, glass(row_fill, if lane == self.arr.sel_lane { 0.5 } else if audio { 0.25 } else { 0.15 }));
                 if lane == self.arr.sel_lane {
                     p.rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), 0.0, lane_col(lane));
                 }
@@ -7582,6 +7851,11 @@ impl WinteriaApp {
                 if lane == self.arr.sel_lane {
                     self.album_live_take(&p, r, gx, bar_w, pos, ui.input(|i| i.time));
                 }
+            }
+            // by day the empty space under the tracks gets the same frost as the rows, or it shows as a stronger block
+            if scene && theme::ocean_light() {
+                let below = Rect::from_min_max(pos2(rect.left(), gy + rows.len() as f32 * lane_h), rect.max).intersect(ui.clip_rect());
+                if below.is_positive() { p.rect_filled(below, 0.0, glass(theme::ROLL_WHITE(), 0.15)); }
             }
             for (index, item) in rows.iter().enumerate() {
                 let y = gy + index as f32 * lane_h;
@@ -7633,9 +7907,10 @@ impl WinteriaApp {
                 let x = gx + b as f32 * bar_w;
                 let strong = b % 4 == 0;
                 p.line_segment([pos2(x, gy), pos2(x, gy + full_h)],
-                    Stroke::new(if strong { 1.6 } else { 1.15 },
+                    Stroke::new(if strong { if theme::ocean_light() { 1.2 } else { 1.6 } } else { 1.15 },
                         if theme::landscape_ocean() {
-                            if strong { theme::MID() } else { theme::border() }
+                            // by day the four-bar line is the border colour, a shade deeper: dark grey cut through the pale rows
+                            if strong { if theme::ocean_light() { tint(theme::border(), theme::MID(), 0.35) } else { theme::MID() } } else { theme::border() }
                         } else if strong { pick(0xFF98A6B3, 0xFF6E62A3) } else { pick(0xFF677681, 0xFF9388C4) }));
             }
             // PC: clips that have just been added light up for a moment: (count, arrangement, first new one, time)
@@ -7668,6 +7943,40 @@ impl WinteriaApp {
                 let grab_id = clip.id.with("grab_x");
                 let left_id = clip.id.with("trim_left");
                 let copy_id = clip.id.with("copy_drag");
+                // warp markers of an audio clip: flags on its top edge. Double click on the edge: a new one;
+                // drag a flag: the sound around it stretches and squeezes (pitch kept); right click: away
+                // drawn over the clip, after it
+                let mut warp_shapes: Vec<Shape> = Vec::new();
+                if c.audio && !c.reverse && !automation && !locked && !pinching && !select_mode && w > 24.0 {
+                    let px_tick = bar_w / TICKS_PER_BAR as f32;
+                    let tick_at = |x: f32| ((x - x0) / px_tick).round().clamp(1.0, c.len.saturating_sub(1) as f32) as u32;
+                    let flag = theme::AMBER;
+                    let strip = Rect::from_min_size(r.min, vec2(r.width(), 10.0));
+                    let top = ui.interact(strip, clip.id.with("warp_strip"), Sense::click())
+                        .on_hover_text("Двойной клик: warp-маркер здесь");
+                    if top.hovered() {
+                        warp_shapes.push(Shape::rect_filled(strip, 2.0, flag.gamma_multiply(0.18)));
+                    }
+                    if top.double_clicked() {
+                        if let Some(point) = top.interact_pointer_pos() { warp_edit = Some((i, WarpEdit::Add(tick_at(point.x)))); }
+                    }
+                    for (k, &(_, dst)) in c.marks.as_slice().iter().enumerate() {
+                        let x = x0 + dst as f32 * px_tick;
+                        let handle = Rect::from_center_size(pos2(x, r.top() + 5.0), vec2(12.0, 12.0));
+                        let h = ui.interact(handle, clip.id.with(("warp", k)), Sense::click_and_drag())
+                            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                            .on_hover_text("Warp-маркер: тяни, чтобы растянуть или сжать звук вокруг; правый клик — убрать");
+                        let at = h.interact_pointer_pos().filter(|_| h.dragged() || h.drag_stopped()).map(|point| tick_at(point.x));
+                        let shown = at.map_or(x, |t| x0 + t as f32 * px_tick);
+                        warp_shapes.push(Shape::line_segment([pos2(shown, r.top()), pos2(shown, r.bottom())], Stroke::new(if h.hovered() || at.is_some() { 2.0 } else { 1.2 }, flag.gamma_multiply(0.85))));
+                        warp_shapes.push(Shape::convex_polygon(vec![pos2(shown - 5.0, r.top()), pos2(shown + 5.0, r.top()), pos2(shown, r.top() + 8.0)], flag, Stroke::NONE));
+                        if h.drag_stopped() {
+                            if let Some(t) = at { warp_edit = Some((i, WarpEdit::Move(k, t))); }
+                        } else if h.secondary_clicked() {
+                            warp_edit = Some((i, WarpEdit::Remove(k)));
+                        }
+                    }
+                }
                 if pinching || automation || clip.drag_started() {
                     ui.data_mut(|d| {
                         d.remove::<f32>(resize_id);
@@ -7796,6 +8105,7 @@ impl WinteriaApp {
                         p.rect_filled(grip, 1.5, argb(0xFF253242).gamma_multiply(0.75));
                     }
                 }
+                p.extend(warp_shapes);
                 if select_mode && !tracks_on_left {
                     if !pinching && !locked && clip.clicked() {
                         selected_tap = Some(i);
@@ -8280,12 +8590,16 @@ impl WinteriaApp {
                         let body = Rect::from_min_max(row.min + vec2(14.0, 2.0), row.max - vec2(3.0, 2.0));
                         labels.rect_filled(body, rr(7.0), if drawing { selected_fill() } else { card_fill() });
                         labels.rect_filled(Rect::from_min_size(row.min + vec2(2.0, 0.0), vec2(4.0, row.height())), 0.0, lane_col(lane).gamma_multiply(0.45));
+                        // a low lane has room for one line: the title, without the hint under it
+                        let low = row.height() < 44.0;
                         playlist_label(&labels, Rect::from_min_max(body.min + vec2(7.0, 0.0), body.max - vec2(24.0, 0.0)),
-                            body.top() + 14.0, title, ink());
+                            if low { body.center().y } else { body.top() + 14.0 }, title, ink());
                         let note = if head.is_none() { "Тяни мышкой по дорожке" } else if drawing { "Готово" } else { "Рисовать" };
-                        labels.with_clip_rect(body.intersect(visible)).text(pos2(body.left() + 8.0, body.bottom() - 12.0),
-                            Align2::LEFT_CENTER, note, FontId::proportional(fs(10.0)), muted());
-                        let close = Rect::from_center_size(pos2(body.right() - 12.0, body.top() + 13.0), vec2(18.0, 18.0));
+                        if !low {
+                            labels.with_clip_rect(body.intersect(visible)).text(pos2(body.left() + 8.0, body.bottom() - 12.0),
+                                Align2::LEFT_CENTER, note, FontId::proportional(fs(10.0)), muted());
+                        }
+                        let close = Rect::from_center_size(pos2(body.right() - 12.0, if low { body.center().y } else { body.top() + 13.0 }), vec2(18.0, 18.0));
                         let remove = ui.interact(close.intersect(names), id.with("remove"), Sense::click()).on_hover_text("Убрать автоматизацию");
                         labels.text(close.center(), Align2::CENTER_CENTER, "×", FontId::proportional(fs(14.0)), if remove.hovered() { ink() } else { muted() });
                         if !track.playlist_locked {
@@ -8389,32 +8703,44 @@ impl WinteriaApp {
                 if tracks_on_left && !track.playlist_locked {
                     let has_lanes = !track.auto_vol.is_empty() || !track.fx_automation.is_empty();
                     label_rect.max.x -= 22.0;
-                    let plus = Rect::from_min_size(pos2(label_rect.right(), row.top() + 7.0), vec2(20.0, 20.0));
+                    // a low track keeps all its controls on one line
+                    let button_y = if row.height() < 50.0 { row.center().y - 10.0 } else { row.top() + 7.0 };
+                    let plus = Rect::from_min_size(pos2(label_rect.right(), button_y), vec2(20.0, 20.0));
                     let fold = has_lanes.then(|| {
                         label_rect.max.x -= 16.0;
-                        Rect::from_min_size(pos2(label_rect.right(), row.top() + 7.0), vec2(16.0, 20.0))
+                        Rect::from_min_size(pos2(label_rect.right(), button_y), vec2(16.0, 20.0))
                     });
                     if let Some(action) = album::lanes::lane_controls(ui, &self.project, lane, plus, fold, names.intersect(ui.clip_rect())) {
                         lane_action = Some((lane, action));
                     }
                 }
-                let title_y=if tracks_on_left {row.top()+17.0}else{row.center().y};
+                // a low track (zoomed in height) puts M, S, the name and a short volume on one line
+                let one_line = tracks_on_left && row.height() < 50.0;
+                let mut volume_area = None;
+                if one_line {
+                    let short = (label_rect.width() * 0.32).clamp(34.0, 64.0);
+                    volume_area = Some(Rect::from_min_max(pos2(label_rect.right() - short, row.center().y - 10.0), pos2(label_rect.right() - 2.0, row.center().y + 10.0)));
+                    label_rect.max.x -= short + 4.0;
+                    label_rect.min.x = row.left() + 18.0 + 56.0;
+                }
+                let title_y=if one_line {row.center().y} else if tracks_on_left {row.top()+17.0}else{row.center().y};
                 playlist_label(&labels, label_rect.shrink2(vec2(1.0, 0.0)), title_y,
-                    &track.name, if track.mute { muted() } else { ink() });
+                    &self.project.track_title(lane), if track.mute { muted() } else { ink() });
                 if tracks_on_left {
                     let mut mute=track.mute;let mut solo=track.solo;let mut volume=track.volume;
-                    let controls=Rect::from_min_max(pos2(row.left()+18.0,row.bottom()-28.0),pos2(row.right()-8.0,row.bottom()-3.0));
+                    let controls=if one_line {Rect::from_min_max(pos2(row.left()+18.0,row.center().y-12.0),pos2(row.right()-8.0,row.center().y+12.0))} else {Rect::from_min_max(pos2(row.left()+18.0,row.bottom()-28.0),pos2(row.right()-8.0,row.bottom()-3.0))};
                     let id=panel_id.with(("track_controls",lane));
-                    let paint=labels.with_clip_rect(controls.intersect(names).intersect(ui.clip_rect()));
+                    let paint=labels.with_clip_rect(controls.union(area_of(volume_area,controls)).intersect(names).intersect(ui.clip_rect()));
                     for (index,label,state,color,hint) in [(0,"M",&mut mute,RED,"Выключить дорожку"),(1,"S",&mut solo,AMBER,"Соло: слышно только эту дорожку")] {
-                        let r=Rect::from_min_size(pos2(controls.left()+index as f32*27.0,controls.center().y-10.0),vec2(24.0,20.0));
+                        let bh=(row.height()-6.0).clamp(14.0,20.0);
+                        let r=Rect::from_min_size(pos2(controls.left()+index as f32*27.0,controls.center().y-bh*0.5),vec2(24.0,bh));
                         let button=ui.interact(r.intersect(names),id.with(label),Sense::click()).on_hover_text(hint);
                         if button.clicked(){*state=!*state;}
                         paint.rect_filled(r,rr(5.0),if *state{color}else{theme::INSET().gamma_multiply(0.75)});
                         paint.rect_stroke(r,rr(5.0),Stroke::new(1.0,if button.hovered(){ink()}else{theme::MID()}));
                         paint.text(r.center(),Align2::CENTER_CENTER,label,FontId::proportional(fs(11.0)),if *state{theme::DARK_INK()}else{ink()});
                     }
-                    let area=Rect::from_min_max(pos2(controls.left()+60.0,controls.center().y-10.0),pos2(controls.right()-4.0,controls.center().y+10.0));
+                    let area=volume_area.unwrap_or_else(||Rect::from_min_max(pos2(controls.left()+60.0,controls.center().y-10.0),pos2(controls.right()-4.0,controls.center().y+10.0)));
                     let slider=ui.interact(area.intersect(names),id.with("volume"),Sense::click_and_drag()).on_hover_text("Track volume");
                     let rail=Rect::from_center_size(area.center(),vec2(area.width()-10.0,6.0));
                     if let Some(point)=slider.interact_pointer_pos().filter(|_|slider.dragged()||slider.clicked()) {
@@ -8424,7 +8750,7 @@ impl WinteriaApp {
                     paint.rect_filled(rail,3.0,theme::INSET());
                     paint.rect_stroke(rail,3.0,Stroke::new(1.0,theme::MID()));
                     paint.rect_filled(Rect::from_min_max(rail.min,pos2(knob.x,rail.bottom())),3.0,lane_col(lane));
-                    paint.circle_filled(knob,6.0,ink());
+                    paint.circle_filled(knob,if one_line {5.0} else {6.0},ink());
                     if (mute,solo,volume)!=(track.mute,track.solo,track.volume){track_updates.push((lane,mute,solo,volume));}
                     label_rect.max.y=label_rect.max.y.min(row.top()+29.0);
                 }
@@ -8432,8 +8758,10 @@ impl WinteriaApp {
                     labels.circle_filled(pos2(row.left() + 12.0, row.center().y + offset), 1.25, muted());
                 }
                 // the whole card opens the track, not just the strip with its name; M, S and the volume stay their own
-                let body_bottom = if tracks_on_left { (row.bottom() - 30.0).min(visible.bottom()).max(visible.top()) } else { label_rect.max.y };
-                let handle = Rect::from_min_max(visible.min, pos2(label_rect.max.x, body_bottom));
+                let body_bottom = if one_line { visible.bottom() } else if tracks_on_left { (row.bottom() - 30.0).min(visible.bottom()).max(visible.top()) } else { label_rect.max.y };
+                // on one line the M and S buttons sit on the card: the card is the name only
+                let handle = if one_line { Rect::from_min_max(pos2(label_rect.min.x, visible.top()), pos2(label_rect.max.x, body_bottom)).intersect(visible) }
+                    else { Rect::from_min_max(visible.min, pos2(label_rect.max.x, body_bottom)) };
                 let hit = ui.interact(handle, panel_id.with(lane), Sense::click_and_drag())
                     .on_hover_text("Swipe for actions or drag onto a track");
                 let gesture = hit.id.with("track_gesture");
@@ -8780,6 +9108,28 @@ impl WinteriaApp {
         if let Some((index, edited)) = fade_clip {
             self.m_playlist_undo_step();
             self.project.arrangement.clips[index] = edited;
+        }
+        if let Some((index, edit)) = warp_edit {
+            self.m_playlist_undo_step();
+            // markers play the sound at the project's tempo: the clip keeps its tempo from now on
+            if !self.project.arrangement.clips[index].keep {
+                self.project.set_clip_keep(index, true);
+            }
+            let bpm = self.project.bpm;
+            let clip = &mut self.project.arrangement.clips[index];
+            if clip.warp <= 0.0 { clip.warp = bpm; }
+            match edit {
+                WarpEdit::Add(dst) if dst < clip.len => {
+                    let src = clip.warp_src_at(dst);
+                    if !clip.marks.add(src, dst) {
+                        self.arr.msg = format!("Здесь маркер не встанет (их до {} на клип)", crate::arrangement::MAX_WARP);
+                    }
+                }
+                WarpEdit::Move(k, dst) => clip.marks.set_dst(k, dst, clip.len),
+                WarpEdit::Remove(k) => clip.marks.remove(k),
+                _ => {}
+            }
+            return;
         }
         if let Some((index, moved)) = move_clip {
             self.m_playlist_undo_step();
@@ -10500,6 +10850,16 @@ fn album_popup_progress(ctx: &egui::Context, id: egui::Id) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
+/// what was done to a warp marker in the Playlist
+#[derive(Clone, Copy)]
+enum WarpEdit {
+    Add(u32),
+    Move(usize, u32),
+    Remove(usize),
+}
+
+fn area_of(area: Option<Rect>, or: Rect) -> Rect { area.unwrap_or(or) }
+
 fn playlist_clip_menu(
     ctx: &egui::Context, id: egui::Id, anchor: Pos2, actions: &[(Icon, &str, bool)], portrait: bool,
 ) -> Option<usize> {
@@ -10963,7 +11323,10 @@ fn mobile_side_editor(ctx: &egui::Context, id: egui::Id, title: &str, side: egui
     egui::Area::new(id.with("scrim")).order(egui::Order::Middle).fixed_pos(screen.min)
         .movable(false).show(ctx, |ui| {
             let (rect, response) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha((120.0 * shown) as u8));
+            // a light shade, lighter still by day: the themes chosen in the settings must be seen behind them,
+            // and a heavy grey made the light look dirty
+            let shade = if theme::ocean_light() { 26.0 } else { 70.0 };
+            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha((shade * shown) as u8));
             done |= response.clicked();
         });
     egui::Area::new(id).order(egui::Order::Foreground).constrain(false).movable(false)
@@ -11100,19 +11463,78 @@ fn grouped<T: Clone>(items: &[T], folder: impl Fn(&T) -> String) -> Vec<(String,
     groups
 }
 
-/// A folder of the browser: a row that opens and shuts. True while it is open.
+const BROWSER_PAGE: &str = "browser_page";
+const BROWSER_TILES: &str = "browser_tiles";
+
+/// A folder of the browser (PC). With no page open it only becomes a tile of the bento grid and its items stay hidden;
+/// with its page open, true: its items are listed.
 fn browser_folder(ui: &mut Ui, section: u8, title: &str, count: usize) -> bool {
-    let id = egui::Id::new(("browser_folder", section, title.to_owned()));
-    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-    let (rect, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-    if hit.clicked() { open = !open; ui.data_mut(|d| d.insert_temp(id, open)); }
-    ui.painter().rect_filled(rect, rr(7.0), if hit.hovered() { selected_fill() } else { card_fill() });
-    let c = pos2(rect.left() + 15.0, rect.center().y);
-    let arrow = if open { [vec2(-5.0, -3.0), vec2(5.0, -3.0), vec2(0.0, 4.0)] } else { [vec2(-3.0, -5.0), vec2(4.0, 0.0), vec2(-3.0, 5.0)] };
-    ui.painter().add(Shape::convex_polygon(arrow.map(|offset| c + offset).to_vec(), muted(), Stroke::NONE));
-    fit_label(ui.painter(), Rect::from_min_max(pos2(rect.left() + 28.0, rect.top()), pos2(rect.right() - 34.0, rect.bottom())), rect.center().y, title, ink(), fs(13.0));
-    ui.painter().text(pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, count.to_string(), FontId::proportional(fs(11.0)), muted());
-    open
+    if let Some((s, t)) = ui.data(|d| d.get_temp::<(u8, String)>(egui::Id::new(BROWSER_PAGE))) {
+        return s == section && t == title;
+    }
+    ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<(u8, String, usize)>>(egui::Id::new(BROWSER_TILES)).push((section, title.to_owned(), count)));
+    false
+}
+
+/// The folders gathered this frame as a bento grid: two columns, every few tiles one runs across both, the biggest
+/// folder first. A click opens the folder's page.
+fn browser_bento(ui: &mut Ui) {
+    if ui.data(|d| d.get_temp::<(u8, String)>(egui::Id::new(BROWSER_PAGE))).is_some() { return; }
+    let tiles = ui.data_mut(|d| d.remove_temp::<Vec<(u8, String, usize)>>(egui::Id::new(BROWSER_TILES))).unwrap_or_default();
+    if tiles.is_empty() { return; }
+    let width = ui.available_width();
+    let gap = 8.0;
+    let half = ((width - gap) / 2.0).max(40.0);
+    let height = 86.0;
+    let biggest = tiles.iter().enumerate().max_by_key(|(_, t)| t.2).map_or(0, |(i, _)| i);
+    let mut order: Vec<usize> = (0..tiles.len()).collect();
+    order.remove(biggest);
+    order.insert(0, biggest);
+    // which tiles run across: the first, then every fifth, and a last one left alone in its row
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        let wide = i == 0 || (rows.len() % 3 == 0) || i + 1 == order.len();
+        if wide { rows.push(vec![order[i]]); i += 1; } else { rows.push(vec![order[i], order[i + 1]]); i += 2; }
+    }
+    for row in rows {
+        let (line, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        for (k, &index) in row.iter().enumerate() {
+            let (section, title, count) = &tiles[index];
+            let rect = if row.len() == 1 { line } else {
+                Rect::from_min_size(pos2(line.left() + k as f32 * (half + gap), line.top()), vec2(half, height))
+            };
+            let hit = ui.interact(rect, egui::Id::new(("browser_tile", *section, title.clone())), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let color = lane_col(index);
+            let hover = ui.ctx().animate_bool_with_time(hit.id, hit.hovered(), 0.10);
+            let p = ui.painter();
+            p.rect_filled(rect, rr(12.0), theme::tint(card_fill(), color, 0.16 + 0.10 * hover));
+            p.rect_stroke(rect, rr(12.0), Stroke::new(1.0, color.gamma_multiply(0.35 + 0.4 * hover)));
+            // a folder mark in the corner
+            let mark = Rect::from_min_size(rect.min + vec2(12.0, 12.0), vec2(26.0, 20.0));
+            p.rect_filled(Rect::from_min_size(mark.min, vec2(12.0, 5.0)), 2.0, color);
+            p.rect_filled(Rect::from_min_max(mark.min + vec2(0.0, 3.0), mark.max), 3.0, color);
+            // a long name wraps to a second line instead of being cut ("Эквалайзеры", "Пространство")
+            let room = rect.width() - 22.0;
+            // the font shrinks until every word fits whole, so a word is never cut in the middle
+            let mut size = fs(14.0);
+            let widest = |size: f32| title.split(' ').map(|w| p.layout_no_wrap(w.to_owned(), FontId::proportional(size), ink()).size().x).fold(0.0, f32::max);
+            let whole = p.layout_no_wrap(title.clone(), FontId::proportional(size), ink()).size().x;
+            if whole > room { size = fs(12.5); }
+            while size > fs(10.0) && widest(size) > room { size -= 0.5; }
+            let mut job = egui::text::LayoutJob::single_section(title.clone(), egui::TextFormat::simple(FontId::proportional(size), ink()));
+            job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 2, break_anywhere: false, overflow_character: Some('…') };
+            let galley = p.layout_job(job);
+            let lines = galley.rows.len().max(1) as f32;
+            p.galley(pos2(rect.left() + 12.0, rect.bottom() - 32.0 - (lines - 0.5) * galley.size().y / lines), galley, ink());
+            p.text(pos2(rect.left() + 12.0, rect.bottom() - 14.0), Align2::LEFT_CENTER, count.to_string(), FontId::proportional(fs(11.0)), muted());
+            if hit.on_hover_text(title.as_str()).clicked() {
+                ui.data_mut(|d| d.insert_temp(egui::Id::new(BROWSER_PAGE), (*section, title.clone())));
+            }
+        }
+        ui.add_space(gap);
+    }
 }
 
 fn browser_chip(ui: &mut Ui, label: &str, active: bool) -> bool {
@@ -11220,7 +11642,7 @@ fn outside_is_32bit(path: &std::path::Path) -> bool {
 
 /// The signed-in user's round Google picture; the first letter of the name on the accent colour while there is none.
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-fn account_avatar(ui: &mut Ui, p: &crate::google_auth::Profile, size: f32) {
+pub(crate) fn account_avatar(ui: &mut Ui, p: &crate::google_auth::Profile, size: f32) {
     let ctx = ui.ctx().clone();
     let key = egui::Id::new("account_avatar").with(&p.email).with(&p.picture);
     let tex: Option<Option<egui::TextureHandle>> = ctx.data(|d| d.get_temp(key));

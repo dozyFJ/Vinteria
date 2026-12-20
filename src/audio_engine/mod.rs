@@ -12,6 +12,7 @@ use crate::instruments::bass808::Bass808;
 use crate::instruments::drums::DrumLane;
 use crate::instruments::analog::AnalogSynth;
 use crate::instruments::prism::PrismSynth;
+use crate::instruments::sakura::SakuraSynth;
 use crate::instruments::synth::Synth;
 use crate::instruments::wavetable::WtSynth;
 use crate::mixer::{effective_gains, NUM_CH, NUM_INSERTS, NUM_STRIPS};
@@ -79,6 +80,7 @@ struct Bank {
     wt: WtSynth,
     analog: AnalogSynth,
     prism: PrismSynth,
+    sakura: SakuraSynth,
     drums: Vec<DrumLane>,
 }
 
@@ -92,6 +94,7 @@ impl Bank {
             && self.wt.idle()
             && self.analog.idle()
             && self.prism.idle()
+            && self.sakura.idle()
             && self.drums.iter().all(|d| d.idle())
             && self.lanes.iter().all(|l| l.idle())
     }
@@ -104,6 +107,7 @@ impl Bank {
             wt: WtSynth::new(),
             analog: AnalogSynth::new(),
             prism: PrismSynth::new(),
+            sakura: SakuraSynth::new(),
             drums: (0..crate::sequencer::MAX_PADS).map(|_| DrumLane::new()).collect(),
         }
     }
@@ -117,6 +121,7 @@ impl Bank {
         self.wt.release_all();
         self.analog.release_all();
         self.prism.release_all();
+        self.sakura.release_all();
     }
     fn release_due(&mut self, abs: u64) {
         self.synth.release_due(abs);
@@ -128,6 +133,7 @@ impl Bank {
         self.wt.release_due(abs);
         self.analog.release_due(abs);
         self.prism.release_due(abs);
+        self.sakura.release_due(abs);
     }
     fn note_on(&mut self, track: Track, pitch: u8, vel: f32, slide: Option<(f32, f32)>, end: u64) {
         let sl = slide.is_some();
@@ -138,6 +144,7 @@ impl Bank {
                 }
             }
             Track::Bass808 => self.bass.note_on(pitch, vel, sl, end),
+            Track::Sakura => self.sakura.note_on(pitch, vel, end),
             Track::Sampler => self.sampler.note_on(pitch, vel, end),
             Track::Wavetable => {
                 if !slide.map_or(false, |(g, sr)| self.wt.slide_to(pitch, vel, end, g, sr)) {
@@ -169,11 +176,50 @@ struct LaneSyn {
     wt: WtSynth,
     analog: AnalogSynth,
     prism: PrismSynth,
+    sakura: SakuraSynth,
+}
+
+/// The longest piece the own synths of tracks render at once (between two sequencer ticks nothing reaches them).
+const LANE_SEG: usize = 1024;
+
+/// The tracks' own synths rendered side by side, one job per track (see `Engine::render_own_lanes`).
+struct LaneJobs {
+    syn: *mut LaneSyn,
+    buf: *mut [f32; LANE_SEG],
+    ns: *mut u64,
+    tracks: *const crate::arrangement::ArrTrack,
+    jobs: *const usize,
+    n: usize,
+    sr: f32,
+}
+
+/// one track's own synth for `n` samples; each job touches only its own track's synth, buffer and timer
+unsafe fn render_lane_job(ctx: *const (), k: usize) {
+    let c = &*(ctx as *const LaneJobs);
+    let l = *c.jobs.add(k);
+    let started = std::time::Instant::now();
+    let buf: &mut [f32; LANE_SEG] = &mut *c.buf.add(l);
+    (*c.syn.add(l)).render(&*c.tracks.add(l), &mut buf[..c.n], c.sr);
+    *c.ns.add(l) += started.elapsed().as_nanos() as u64;
 }
 
 impl LaneSyn {
+    /// the next `out.len()` samples of this track's own synth
+    fn render(&mut self, tr: &crate::arrangement::ArrTrack, out: &mut [f32], sr: f32) {
+        let snd = &tr.snd;
+        match tr.instrument {
+            Some(Track::Synth) => for o in out { *o = self.synth.render_sample(&snd.synth, sr) },
+            Some(Track::Bass808) => for o in out { *o = self.bass.render_sample(&snd.bass, sr) },
+            Some(Track::Wavetable) => for o in out { *o = self.wt.render_sample(&snd.wt, sr) },
+            Some(Track::Analog) => for o in out { *o = self.analog.render_sample(&snd.analog, sr) },
+            Some(Track::Prism) => for o in out { *o = self.prism.render_sample(&snd.prism, sr) },
+            Some(Track::Sakura) => for o in out { *o = self.sakura.render_sample(&snd.sakura, sr) },
+            _ => out.fill(0.0),
+        }
+    }
+
     fn new() -> Self {
-        LaneSyn { synth: Synth::new(), bass: Bass808::new(), wt: WtSynth::new(), analog: AnalogSynth::new(), prism: PrismSynth::new() }
+        LaneSyn { synth: Synth::new(), bass: Bass808::new(), wt: WtSynth::new(), analog: AnalogSynth::new(), prism: PrismSynth::new(), sakura: SakuraSynth::new() }
     }
     fn release_all(&mut self) {
         self.synth.release_all();
@@ -181,6 +227,7 @@ impl LaneSyn {
         self.wt.release_all();
         self.analog.release_all();
         self.prism.release_all();
+        self.sakura.release_all();
     }
     fn release_due(&mut self, abs: u64) {
         self.synth.release_due(abs);
@@ -188,6 +235,7 @@ impl LaneSyn {
         self.wt.release_due(abs);
         self.analog.release_due(abs);
         self.prism.release_due(abs);
+        self.sakura.release_due(abs);
     }
     fn note_on(&mut self, track: Track, pitch: u8, vel: f32, slide: Option<(f32, f32)>, end: u64) {
         let sl = slide.is_some();
@@ -198,6 +246,7 @@ impl LaneSyn {
                 }
             }
             Track::Bass808 => self.bass.note_on(pitch, vel, sl, end),
+            Track::Sakura => self.sakura.note_on(pitch, vel, end),
             Track::Wavetable => {
                 if !slide.map_or(false, |(g, sr)| self.wt.slide_to(pitch, vel, end, g, sr)) {
                     self.wt.note_on(pitch, vel, end)
@@ -223,6 +272,7 @@ impl LaneSyn {
             Track::Wavetable => self.wt.note_off(pitch),
             Track::Analog => self.analog.note_off(pitch),
             Track::Prism => self.prism.note_off(pitch),
+            Track::Sakura => self.sakura.note_off(pitch),
             _ => {}
         }
     }
@@ -250,6 +300,53 @@ struct AudioVoice {
     len_s: f64,
     fade_in_s: f64,
     fade_out_s: f64,
+    /// the render of a frozen track: plays as it is into this bus (Some(Some)) or the master (Some(None)), past the track's channel
+    to: Option<Option<usize>>,
+}
+
+/// Below this an insert's sound counts as silence (-120 dB).
+const FX_QUIET: f32 = 1e-6;
+
+/// The longest delay plugin delay compensation can give a path (samples, a power of two: ~170 ms at 48 kHz).
+const PDC_MAX: usize = 8192;
+
+/// A stereo delay line of plugin delay compensation: made once, never grows (nothing is allocated while playing).
+struct PdcLine {
+    buf: Vec<[f32; 2]>,
+    pos: usize,
+}
+
+impl PdcLine {
+    fn new() -> Self { PdcLine { buf: vec![[0.0; 2]; PDC_MAX], pos: 0 } }
+    #[inline]
+    fn process(&mut self, l: f32, r: f32, delay: usize) -> (f32, f32) {
+        self.buf[self.pos] = [l, r];
+        let [a, b] = self.buf[(self.pos + PDC_MAX - delay.min(PDC_MAX - 1)) & (PDC_MAX - 1)];
+        self.pos = (self.pos + 1) & (PDC_MAX - 1);
+        (a, b)
+    }
+}
+
+/// Delays that line every path up at the bus it joins and at the master, after the slowest one (the plugin effects of
+/// a channel come out late): (each insert's output, each bus's direct input, the master's direct input). None: no
+/// path is late, nothing is delayed.
+fn pdc_delays(latency: &[u32; NUM_INSERTS], to: &[Option<usize>; NUM_INSERTS]) -> Option<([usize; NUM_INSERTS], [usize; NUM_INSERTS], usize)> {
+    if latency.iter().all(|&l| l == 0) { return None; }
+    // what reaches a bus: the latest of its channels; a bus comes out that much later plus its own effects
+    let mut into_bus = [0u32; NUM_INSERTS];
+    for i in 0..NUM_INSERTS {
+        if let Some(bus) = to[i] { into_bus[bus] = into_bus[bus].max(latency[i]); }
+    }
+    let total = |i: usize| if to[i].is_some() { latency[i] } else { into_bus[i] + latency[i] };
+    let master = (0..NUM_INSERTS).filter(|&i| to[i].is_none()).map(total).max().unwrap_or(0);
+    let mut out = [0usize; NUM_INSERTS];
+    for i in 0..NUM_INSERTS {
+        out[i] = match to[i] {
+            Some(bus) => (into_bus[bus] - latency[i]) as usize,
+            None => (master - total(i)) as usize,
+        };
+    }
+    Some((out, into_bus.map(|d| d as usize), master as usize))
 }
 
 /// The per-clip settings an audio clip starts with.
@@ -286,6 +383,17 @@ pub struct Engine {
     banks: Vec<Bank>,
     /// one set of synths per Playlist track: tracks with their own settings play through these
     lane_syn: Vec<LaneSyn>,
+    /// the own synths' sound for the current piece of the block, per track
+    lane_buf: Vec<[f32; LANE_SEG]>,
+    lane_jobs: Vec<usize>,
+    /// helper threads for the own synths (made the first time two or more tracks play their own synth)
+    lane_pool: Option<crate::plugin_host::pool::Pool>,
+    lane_pool_tried: bool,
+    /// what the own synths took in the last piece, all together (nanoseconds): the helpers wake only when it is
+    /// worth more than waking them costs
+    lane_seg_ns: u64,
+    /// time each track's own synth and plugin took since the device last read it (nanoseconds)
+    pub lane_ns: [u64; MAX_LANES],
     audio: Vec<AudioVoice>,
     session_on: bool,
     run: [Option<Run>; MAX_LANES],
@@ -328,8 +436,20 @@ pub struct Engine {
     gr_db: f32,
     /// peak per strip (L,R) and master at index NUM_STRIPS since last `take_peaks`
     peaks: [[f32; 2]; NUM_STRIPS + 1],
+    /// peak per mixer insert (bus or channel) after its chain and fader, since last `take_insert_peaks`
+    ins_peaks: [[f32; 2]; NUM_INSERTS],
     /// VST3 / VST2 / CLAP plugins of the tracks and the master
-    plugs: crate::plugin_host::EnginePlugs,
+    pub(crate) plugs: crate::plugin_host::EnginePlugs,
+    /// no punch, output gain or limiter on the master (renders for frozen tracks)
+    pub raw_master: bool,
+    /// plugin delay compensation: a line per insert output, per bus input, and the master's direct input
+    pdc_out: Vec<PdcLine>,
+    pdc_bus: Vec<PdcLine>,
+    pdc_master: PdcLine,
+    /// the largest delay compensation in use (samples), for the UI
+    pub pdc_samples: usize,
+    /// samples each insert has been silent going in and coming out; after a second its effects rest (Smart disable)
+    fx_quiet: [u32; NUM_INSERTS],
 }
 
 impl Engine {
@@ -351,6 +471,12 @@ impl Engine {
             position: 0,
             banks: (0..=NUM_INSERTS).map(|_| Bank::new()).collect(),
             lane_syn: (0..MAX_LANES).map(|_| LaneSyn::new()).collect(),
+            lane_buf: vec![[0.0; LANE_SEG]; MAX_LANES],
+            lane_jobs: Vec::with_capacity(MAX_LANES),
+            lane_pool: None,
+            lane_pool_tried: false,
+            lane_seg_ns: 0,
+            lane_ns: [0; MAX_LANES],
             audio: (0..AUDIO_VOICES).map(|_| AudioVoice::default()).collect(),
             session_on: false,
             run: [None; MAX_LANES],
@@ -384,7 +510,14 @@ impl Engine {
             eq_hi: [Biquad::default(); 2],
             gr_db: 0.0,
             peaks: [[0.0; 2]; NUM_STRIPS + 1],
+            ins_peaks: [[0.0; 2]; NUM_INSERTS],
             plugs: crate::plugin_host::EnginePlugs::new(MAX_LANES),
+            raw_master: false,
+            pdc_out: (0..NUM_INSERTS).map(|_| PdcLine::new()).collect(),
+            pdc_bus: (0..NUM_INSERTS).map(|_| PdcLine::new()).collect(),
+            pdc_master: PdcLine::new(),
+            pdc_samples: 0,
+            fx_quiet: [0; NUM_INSERTS],
         }
     }
 
@@ -403,6 +536,9 @@ impl Engine {
 
     pub fn take_peaks(&mut self) -> [[f32; 2]; NUM_STRIPS + 1] {
         std::mem::replace(&mut self.peaks, [[0.0; 2]; NUM_STRIPS + 1])
+    }
+    pub fn take_insert_peaks(&mut self) -> [[f32; 2]; NUM_INSERTS] {
+        std::mem::replace(&mut self.ins_peaks, [[0.0; 2]; NUM_INSERTS])
     }
 
     pub fn apply(&mut self, c: Cmd) {
@@ -450,6 +586,7 @@ impl Engine {
                     Track::Wavetable => b.wt.note_off(pitch),
                     Track::Analog => b.analog.note_off(pitch),
                     Track::Prism => b.prism.note_off(pitch),
+                    Track::Sakura => b.sakura.note_off(pitch),
                     Track::Drums => {}
                 }
             }
@@ -645,7 +782,7 @@ impl Engine {
 
     /// true when Playlist track `lane` plays built-in synth `t` with settings of its own
     fn lane_own(&self, lane: usize, t: Track) -> bool {
-        lane < MAX_LANES && self.project.arrangement.tracks.get(lane).map_or(false, |x| x.snd.own && x.instrument == Some(t)) && matches!(t, Track::Synth | Track::Bass808 | Track::Wavetable | Track::Analog | Track::Prism)
+        lane < MAX_LANES && self.project.arrangement.tracks.get(lane).map_or(false, |x| x.snd.own && x.instrument == Some(t)) && matches!(t, Track::Synth | Track::Bass808 | Track::Wavetable | Track::Analog | Track::Prism | Track::Sakura)
     }
 
     fn bank_of(proj: &Project, lane: usize) -> usize {
@@ -717,14 +854,27 @@ impl Engine {
             }
             self.tick_metronome(if ctx_range.is_some() { st - loop_start } else { st });
             let seek = std::mem::take(&mut self.resume_audio_at_seek);
+            // frozen tracks: their render starts with the song (or where the song jumps to), their clips stay quiet
+            for (lane, track) in proj.arrangement.tracks.iter().enumerate().take(MAX_LANES) {
+                let Some(frozen) = track.frozen else { continue };
+                if (st == 0 || (seek && st < frozen.len)) && !proj.arrangement.muted(lane) {
+                    self.start_frozen(lane, frozen, st, abs);
+                }
+            }
             for clip in &proj.arrangement.clips {
+                if proj.arrangement.tracks.get(clip.lane).is_some_and(|track| track.frozen.is_some()) {
+                    continue;
+                }
                 if clip.audio {
-                    let start = clip.start_tick();
-                    let end = clip.end_tick();
+                    // a clip with warp markers plays as stretches of its own, one after the other
+                    for seg in clip.warp_segments(proj.bpm) {
+                    let start = seg.start;
+                    let end = seg.start + seg.len;
                     let inside = seek && st > start && st < end;
                     if (st == start || inside) && !proj.arrangement.muted(clip.lane) && !clip.mute {
                         let sample_rate = self.sr;
-                        let voice = self.start_audio(clip.pattern, clip.lane, abs + (end - st) as u64, clip.offset, clip.gain, ClipFx { reverse: clip.reverse, fade_in: clip.fade_in, fade_out: clip.fade_out, pitch: clip.pitch, len: clip.len, warp: clip.warp, keep: clip.keep });
+                        let fx = ClipFx { reverse: clip.reverse, fade_in: if seg.first { clip.fade_in } else { 0 }, fade_out: if seg.last { clip.fade_out } else { 0 }, pitch: clip.pitch, len: seg.len, warp: seg.warp, keep: seg.keep };
+                        let voice = self.start_audio(clip.pattern, clip.lane, abs + (end - st) as u64, seg.offset, clip.gain, fx);
                         if inside {
                             let rate = proj.audio_pool.get(clip.pattern).and_then(|sample| sample.data.as_ref())
                                 .map_or(0.0, |sample| sample.rate as f64);
@@ -733,6 +883,7 @@ impl Engine {
                             voice.pos += if voice.rev { -skipped } else { skipped };
                             voice.elapsed = secs * f64::from(sample_rate);
                         }
+                    }
                     }
                     continue;
                 }
@@ -829,8 +980,22 @@ impl Engine {
         } else {
             (start, false)
         };
-        self.audio[idx] = AudioVoice { active: true, sound, pool, lane, pos, end_abs, fade: 1.0, mul: 2f64.powf(tr as f64 / 12.0), gain: gain * self.project.arrangement.tracks.get(lane).map_or(1.0, |t| t.volume), rev, start_pos: start, elapsed: 0.0, len_s, fade_in_s: fx.fade_in as f64 * spt, fade_out_s: fx.fade_out as f64 * spt };
+        self.audio[idx] = AudioVoice { active: true, sound, pool, lane, pos, end_abs, fade: 1.0, mul: 2f64.powf(tr as f64 / 12.0), gain: gain * self.project.arrangement.tracks.get(lane).map_or(1.0, |t| t.volume), rev, start_pos: start, elapsed: 0.0, len_s, fade_in_s: fx.fade_in as f64 * spt, fade_out_s: fx.fade_out as f64 * spt, to: None };
         &mut self.audio[idx]
+    }
+
+    /// The render of a frozen track from song tick `st` on.
+    fn start_frozen(&mut self, lane: usize, frozen: crate::arrangement::Frozen, st: u32, abs: u64) {
+        let Some(data) = self.project.audio_pool.get(frozen.pool).and_then(|r| r.data.clone()) else { return };
+        let secs = f64::from(st) * 60.0 / (f64::from(self.project.bpm.max(20.0)) * f64::from(PPQ));
+        let gain = self.project.arrangement.tracks.get(lane).map_or(1.0, |t| t.volume);
+        let idx = self.audio.iter().position(|v| !v.active).unwrap_or(0);
+        self.audio[idx] = AudioVoice {
+            active: true, sound: Some(data.clone()), pool: frozen.pool, lane, pos: secs * data.rate as f64,
+            end_abs: abs + u64::from(frozen.len.saturating_sub(st)), fade: 1.0, mul: 1.0, gain, rev: false, start_pos: 0.0,
+            elapsed: secs * f64::from(self.sr), len_s: f64::MAX, fade_in_s: 0.0, fade_out_s: 0.0,
+            to: Some(frozen.to.map(|bus| bus.min(NUM_INSERTS - 1))),
+        };
     }
 
     fn fire(&mut self, bank: usize, lane: Option<usize>, pat: &Pattern, local: u32, abs: u64, limit: u64, swing: u32, inst: Option<Track>, transpose: i32) {
@@ -878,7 +1043,7 @@ impl Engine {
             let t = inst.unwrap_or(n.track);
             // the pan of a note moves the pan of its instrument channel (the latest note wins)
             let pan_ch = match t {
-                Track::Synth | Track::Prism => Some(crate::mixer::CH_SYNTH),
+                Track::Synth | Track::Prism | Track::Sakura => Some(crate::mixer::CH_SYNTH),
                 Track::Bass808 | Track::Sampler => Some(crate::mixer::CH_BASS),
                 Track::Wavetable => Some(crate::mixer::CH_WT),
                 Track::Analog => Some(crate::mixer::CH_AN),
@@ -902,6 +1067,50 @@ impl Engine {
             }
             self.banks[bank].note_on(t, pitch, n.vel as f32 / 127.0 * lane_vol, slide, abs + len);
         }
+    }
+
+    /// The own synths of the tracks for the next `n` samples, into `lane_buf`: side by side on the other cores when
+    /// two or more play. Notes reach these synths only in `on_tick` (and commands before the block), so a piece
+    /// that ends at the next tick sounds exactly as sample by sample did.
+    fn render_own_lanes(&mut self, proj: &Project, n: usize) {
+        self.lane_jobs.clear();
+        for (l, tr) in proj.arrangement.tracks.iter().enumerate().take(MAX_LANES) {
+            if tr.snd.own && matches!(tr.instrument, Some(Track::Synth | Track::Bass808 | Track::Wavetable | Track::Analog | Track::Prism | Track::Sakura)) {
+                self.lane_jobs.push(l);
+            }
+        }
+        if self.lane_jobs.is_empty() {
+            return;
+        }
+        if self.lane_jobs.len() >= 2 && !self.lane_pool_tried {
+            self.lane_pool_tried = true;
+            let cores = std::thread::available_parallelism().map(|c| c.get()).unwrap_or(1);
+            // WINTERIA_NO_POOL: everything on the audio thread
+            if cores >= 2 && crate::env_var("NO_POOL").is_none() {
+                self.lane_pool = Some(crate::plugin_host::pool::Pool::new((cores - 1).min(7)));
+            }
+        }
+        let ctx = LaneJobs {
+            syn: self.lane_syn.as_mut_ptr(),
+            buf: self.lane_buf.as_mut_ptr(),
+            ns: self.lane_ns.as_mut_ptr(),
+            tracks: proj.arrangement.tracks.as_ptr(),
+            jobs: self.lane_jobs.as_ptr(),
+            n,
+            sr: self.sr,
+        };
+        let ctx = &ctx as *const LaneJobs as *const ();
+        let before: u64 = self.lane_jobs.iter().map(|&l| self.lane_ns[l]).sum();
+        // waking the helpers costs tens of microseconds: light synths are quicker on this thread alone
+        const WORTH_HELPERS_NS: u64 = 200_000;
+        match &self.lane_pool {
+            Some(pool) if self.lane_jobs.len() >= 2 && pool.helpers() > 0 && self.lane_seg_ns * (n as u64) >= WORTH_HELPERS_NS * LANE_SEG as u64 / 4 =>
+                pool.run(self.lane_jobs.len(), ctx, render_lane_job),
+            _ => for k in 0..self.lane_jobs.len() { unsafe { render_lane_job(ctx, k) } },
+        }
+        // the work per LANE_SEG / 4 samples, so pieces of any length compare
+        let took: u64 = self.lane_jobs.iter().map(|&l| self.lane_ns[l]).sum::<u64>().saturating_sub(before);
+        self.lane_seg_ns = took * (LANE_SEG as u64 / 4) / (n as u64).max(1);
     }
 
     /// Render interleaved stereo into `out`.
@@ -969,6 +1178,14 @@ impl Engine {
         }
         self.master_run.sync(&proj.master_chain, sr);
         let ins_to: [Option<usize>; NUM_INSERTS] = std::array::from_fn(|i| crate::mixer::insert_target(&proj.channels, i));
+        let latency: [u32; NUM_INSERTS] = std::array::from_fn(|i| proj.insert_fx.get(i).map_or(0, |slots| self.fx_run[i].latency(slots)));
+        let pdc = pdc_delays(&latency, &ins_to);
+        // an insert whose effects have nothing to play and nothing left ringing for a second rests until sound comes
+        // (not with outside plugins, which keep their own time); WINTERIA_NO_SKIP keeps every effect running
+        let rest_after = if *NO_SKIP { u32::MAX } else { sr as u32 };
+        let can_rest: [bool; NUM_INSERTS] = std::array::from_fn(|i| latency[i] == 0
+            && proj.insert_fx.get(i).map_or(true, |slots| slots.iter().all(|s| s.kind != crate::fx::FxKind::Vst3)));
+        self.pdc_samples = pdc.map_or(0, |(_, _, master)| master);
         let mut owners = [None; NUM_INSERTS];
         if proj.song_mode && self.playing {
             for (lane, _) in proj.arrangement.tracks.iter().enumerate().filter(|(_, track)| !track.fx_automation.is_empty()) {
@@ -980,6 +1197,18 @@ impl Engine {
         let mut values = [[[f32::NAN; crate::fx::MAX_PARAMS]; 10]; NUM_INSERTS];
         self.plugs.begin_block(&proj, out.len() / 2, crate::plugin_host::Transport { tempo: bpm as f64, playing: self.playing, beats: self.position as f64 / PPQ as f64, sr: sr as f64 });
         let plug_lanes = self.plugs.any();
+        // sidechain for master effect plugins: the channels the sidechain source tracks play into
+        let mut key_ins = [false; NUM_INSERTS];
+        let mut key_lanes = false;
+        if !proj.master_plugins.is_empty() {
+            for tr in proj.arrangement.tracks.iter().filter(|t| t.sidechain_src) {
+                match tr.output {
+                    Some(o) => key_ins[o.min(NUM_INSERTS - 1)] = true,
+                    None => key_lanes = true,
+                }
+            }
+        }
+        let keyed = key_lanes || key_ins.iter().any(|&k| k);
         let automated = owners.iter().any(Option::is_some);
         if automated {
             Self::update_fx_automation(&proj, self.position, &owners, &mut values);
@@ -991,6 +1220,9 @@ impl Engine {
         for (b, a) in awake.iter_mut().enumerate() {
             *a = !skip || self.banks.get(b).is_some_and(|bank| !bank.idle());
         }
+        let frames = out.len() / 2;
+        // the own synths of tracks render a piece ahead, up to the next tick
+        let (mut seg_start, mut seg_end) = (0usize, 0usize);
         for (fi, frame) in out.chunks_exact_mut(2).enumerate() {
             self.plugs.frame = fi as u32;
             if self.playing {
@@ -1005,6 +1237,24 @@ impl Engine {
                     self.countdown += spt;
                 }
                 self.countdown -= 1.0;
+            }
+            if fi == seg_end {
+                // the next tick comes at the first frame whose countdown is used up (the same steps as above,
+                // so the piece ends exactly there)
+                let limit = LANE_SEG.min(frames - fi);
+                let mut to_tick = 1;
+                if self.playing {
+                    let mut countdown = self.countdown;
+                    while countdown > 0.0 && to_tick < limit {
+                        countdown -= 1.0;
+                        to_tick += 1;
+                    }
+                } else {
+                    to_tick = limit;
+                }
+                seg_start = fi;
+                seg_end = fi + to_tick;
+                self.render_own_lanes(&proj, seg_end - fi);
             }
             let mut raw = [0.0f32; NUM_CH];
             let (mut pad_ml, mut pad_mr) = (0.0f32, 0.0f32);
@@ -1037,6 +1287,9 @@ impl Engine {
                 if !b.prism.idle() {
                     raw[crate::mixer::CH_SYNTH] += b.prism.render_sample(&proj.prism, sr);
                 }
+                if !b.sakura.idle() {
+                    raw[crate::mixer::CH_SYNTH] += b.sakura.render_sample(&proj.sakura, sr);
+                }
             }
             // tracks with their own synth settings: summed into the channel of their synth (or their insert)
             let mut lane_ins = [0.0f32; NUM_INSERTS];
@@ -1044,15 +1297,14 @@ impl Engine {
                 if !tr.snd.own {
                     continue;
                 }
-                let ls = &mut self.lane_syn[l];
-                let (s, ch) = match tr.instrument {
-                    Some(Track::Synth) => (ls.synth.render_sample(&tr.snd.synth, sr), crate::mixer::CH_SYNTH),
-                    Some(Track::Bass808) => (ls.bass.render_sample(&tr.snd.bass, sr), crate::mixer::CH_BASS),
-                    Some(Track::Wavetable) => (ls.wt.render_sample(&tr.snd.wt, sr), crate::mixer::CH_WT),
-                    Some(Track::Analog) => (ls.analog.render_sample(&tr.snd.analog, sr), crate::mixer::CH_AN),
-                    Some(Track::Prism) => (ls.prism.render_sample(&tr.snd.prism, sr), crate::mixer::CH_SYNTH),
+                let ch = match tr.instrument {
+                    Some(Track::Synth | Track::Prism | Track::Sakura) => crate::mixer::CH_SYNTH,
+                    Some(Track::Bass808) => crate::mixer::CH_BASS,
+                    Some(Track::Wavetable) => crate::mixer::CH_WT,
+                    Some(Track::Analog) => crate::mixer::CH_AN,
                     _ => continue,
                 };
+                let s = self.lane_buf[l][fi - seg_start];
                 if s == 0.0 {
                     continue;
                 }
@@ -1089,11 +1341,16 @@ impl Engine {
                 if !b.prism.idle() {
                     m += b.prism.render_sample(&proj.prism, sr) * proj.channels[crate::mixer::CH_SYNTH].volume;
                 }
+                if !b.sakura.idle() {
+                    m += b.sakura.render_sample(&proj.sakura, sr) * proj.channels[crate::mixer::CH_SYNTH].volume;
+                }
                 ins_mono[i] = m + lane_ins[i];
             }
             let mut au = 0.0;
             let mut rendered_mix = 0.0f32;
             let (mut au_side, mut rendered_side, mut ins_side) = (0.0f32, 0.0f32, [0.0f32; NUM_INSERTS]);
+            // frozen tracks into their bus, already stereo (no pan law: the render has its own)
+            let mut frozen_in: [(f32, f32); NUM_INSERTS] = [(0.0, 0.0); NUM_INSERTS];
             for v in self.audio.iter_mut() {
                 if !v.active || self.paused {
                     continue;
@@ -1122,6 +1379,12 @@ impl Engine {
                 // what the left side has more than the middle, and the right one less
                 let wide = sd.side.as_ref().map_or(0.0, |side| dsp::hermite(side, i, fr) * level);
                 let track = proj.arrangement.tracks.get(v.lane);
+                if let Some(to) = v.to {
+                    match to {
+                        Some(o) => { frozen_in[o].0 += x + wide; frozen_in[o].1 += x - wide; }
+                        None => { rendered_mix += x; rendered_side += wide; }
+                    }
+                } else {
                 match track.and_then(|track| track.output) {
                     Some(o) => {
                         ins_mono[o.min(NUM_INSERTS - 1)] += x * proj.channels[crate::mixer::CH_AUDIO].volume;
@@ -1135,6 +1398,7 @@ impl Engine {
                         au += x;
                         au_side += wide;
                     }
+                }
                 }
                 let step = sd.rate as f64 / sr as f64 * if v.mul > 0.0 { v.mul } else { 1.0 };
                 if v.rev {
@@ -1157,7 +1421,8 @@ impl Engine {
             let mut ins_r = [0.0f32; NUM_INSERTS];
             for i in 0..NUM_INSERTS {
                 ins_l[i] = (ins_mono[i] + ins_side[i]) * std::f32::consts::FRAC_1_SQRT_2 + pad_ins[i].0;
-                ins_r[i] = (ins_mono[i] - ins_side[i]) * std::f32::consts::FRAC_1_SQRT_2 + pad_ins[i].1;
+                ins_r[i] = (ins_mono[i] - ins_side[i]) * std::f32::consts::FRAC_1_SQRT_2 + pad_ins[i].1 + frozen_in[i].1;
+                ins_l[i] += frozen_in[i].0;
             }
             ml += pad_ml;
             mr += pad_mr;
@@ -1178,6 +1443,9 @@ impl Engine {
                         None => {
                             ml += a * g;
                             mr += b * g;
+                            if key_lanes && tr.sidechain_src {
+                                self.plugs.key_add(fi, a * g, b * g);
+                            }
                         }
                     }
                 }
@@ -1202,6 +1470,13 @@ impl Engine {
                 self.peaks[c][0] = self.peaks[c][0].max(l.abs());
                 self.peaks[c][1] = self.peaks[c][1].max(r.abs());
             }
+            // plugin delay compensation: what goes straight into a bus or the master waits for the late channels
+            if let Some((_, bus_in, master)) = &pdc {
+                for b in 0..NUM_INSERTS {
+                    if bus_in[b] > 0 { (ins_l[b], ins_r[b]) = self.pdc_bus[b].process(ins_l[b], ins_r[b], bus_in[b]); }
+                }
+                if *master > 0 { (ml, mr) = self.pdc_master.process(ml, mr, *master); }
+            }
             // inserts: effect chain, volume, balance, delay send; channels that play into a bus go first,
             // so the bus has their sound before its own chain runs
             for pass in 0..2 {
@@ -1211,10 +1486,17 @@ impl Engine {
                     }
                     if let Some(slots) = proj.insert_fx.get(i) {
                         if !slots.is_empty() {
-                            let overrides: &[_] = if self.playing && owners[i].is_some() { &values[i] } else { &[] };
-                            let (a, b) = self.fx_run[i].process_automated(slots, overrides, ins_l[i], ins_r[i], bpm, sr);
-                            ins_l[i] = a;
-                            ins_r[i] = b;
+                            let silent_in = ins_l[i].abs() < FX_QUIET && ins_r[i].abs() < FX_QUIET;
+                            if silent_in && can_rest[i] && self.fx_quiet[i] >= rest_after {
+                                ins_l[i] = 0.0;
+                                ins_r[i] = 0.0;
+                            } else {
+                                let overrides: &[_] = if self.playing && owners[i].is_some() { &values[i] } else { &[] };
+                                let (a, b) = self.fx_run[i].process_automated(slots, overrides, ins_l[i], ins_r[i], bpm, sr);
+                                ins_l[i] = a;
+                                ins_r[i] = b;
+                                self.fx_quiet[i] = if silent_in && a.abs() < FX_QUIET && b.abs() < FX_QUIET { self.fx_quiet[i].saturating_add(1) } else { 0 };
+                            }
                         }
                     }
                     let c = NUM_CH + i;
@@ -1222,8 +1504,16 @@ impl Engine {
                     let pan = proj.channels[c].pan.clamp(-1.0, 1.0);
                     // sidechain: this insert ducks while the envelope of the source tracks is up
                     let duck = 1.0 - proj.duck.get(i).copied().unwrap_or(0.0) * self.duck_env;
-                    let l = ins_l[i] * self.gain_s[c] * (1.0 - pan.max(0.0)) * duck;
-                    let r = ins_r[i] * self.gain_s[c] * (1.0 + pan.min(0.0)) * duck;
+                    let mut l = ins_l[i] * self.gain_s[c] * (1.0 - pan.max(0.0)) * duck;
+                    let mut r = ins_r[i] * self.gain_s[c] * (1.0 + pan.min(0.0)) * duck;
+                    if let Some((out, _, _)) = &pdc {
+                        if out[i] > 0 { (l, r) = self.pdc_out[i].process(l, r, out[i]); }
+                    }
+                    self.ins_peaks[i][0] = self.ins_peaks[i][0].max(l.abs());
+                    self.ins_peaks[i][1] = self.ins_peaks[i][1].max(r.abs());
+                    if keyed && key_ins[i] {
+                        self.plugs.key_add(fi, l, r);
+                    }
                     match ins_to[i] {
                         Some(bus) => {
                             ins_l[bus] += l;
@@ -1276,8 +1566,10 @@ impl Engine {
                 self.gr_db = self.gr_db.max(gr);
             }
             let (l, r) = if proj.master_chain.is_empty() { (l, r) } else { self.master_run.process(&proj.master_chain, l, r, bpm, sr) };
-            let (l, r) = self.punch.process(l * self.output_gain, r * self.output_gain, proj.punch, sr);
-            let (l, r) = self.limiter.process(l, r, sr);
+            let (l, r) = if self.raw_master { (l, r) } else {
+                let (l, r) = self.punch.process(l * self.output_gain, r * self.output_gain, proj.punch, sr);
+                self.limiter.process(l, r, sr)
+            };
             let l = if l.is_finite() { l } else { 0.0 };
             let r = if r.is_finite() { r } else { 0.0 };
             self.peaks[NUM_STRIPS][0] = self.peaks[NUM_STRIPS][0].max(l.abs());
@@ -1294,6 +1586,62 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `WINTERIA_PROFILE=<project file> cargo test --release --lib profile_project_file -- --ignored --nocapture`:
+    /// how much of one core the song of a real project takes, whole and without parts of it.
+    #[test]
+    #[ignore]
+    fn profile_project_file() {
+        let Some(path) = std::env::var_os("WINTERIA_PROFILE") else { return };
+        let (mut base, _) = Project::load(std::path::Path::new(&path)).unwrap();
+        base.song_mode = true;
+        base.loop_on = false;
+        stretch::prepare_now(&base);
+        let own = base.arrangement.tracks.iter().filter(|t| t.snd.own).count();
+        println!("{} tracks ({own} with own synth), {} clips, {} plugins", base.arrangement.tracks.len(), base.arrangement.clips.len(),
+            base.arrangement.tracks.iter().filter(|t| t.plugin.is_some()).count());
+        let run = |label: &str, edit: &dyn Fn(&mut Project)| {
+            let mut p = base.clone();
+            edit(&mut p);
+            let mut e = Engine::new(48000.0);
+            e.live_loop = true;
+            e.set_project(Arc::new(p));
+            e.play();
+            let secs = 20.0;
+            let mut buf = vec![0.0f32; 48000 * 20 * 2];
+            let t0 = std::time::Instant::now();
+            for c in buf.chunks_mut(512) { e.render(c); }
+            let hash = buf.iter().fold(0xcbf29ce484222325u64, |h, v| (h ^ u64::from(v.to_bits())).wrapping_mul(0x100000001b3));
+            println!("{label}: {:.1}% of one core, sound {hash:016x}", t0.elapsed().as_secs_f32() / secs * 100.0);
+        };
+        run("whole song", &|_| {});
+        run("no insert effects", &|p| for chain in &mut p.insert_fx { chain.clear(); });
+        run("no own synths", &|p| p.arrangement.clips.retain(|c| c.audio || !p.arrangement.tracks[c.lane].snd.own));
+        run("no audio clips", &|p| p.arrangement.clips.retain(|c| !c.audio));
+        run("nothing", &|p| p.arrangement.clips.clear());
+    }
+
+    #[test]
+    fn pdc_lines_every_path_up_after_the_slowest() {
+        let mut latency = [0u32; NUM_INSERTS];
+        let mut to = [None; NUM_INSERTS];
+        assert!(pdc_delays(&latency, &to).is_none(), "no late path: nothing is delayed");
+        // channel 0 (300 late) and channel 1 (0) into bus 2 (100 late); channel 3 (50) straight to the master
+        latency[0] = 300;
+        latency[2] = 100;
+        latency[3] = 50;
+        to[0] = Some(2);
+        to[1] = Some(2);
+        let (out, bus_in, master) = pdc_delays(&latency, &to).unwrap();
+        assert_eq!((out[0], out[1]), (0, 300), "the bus's channels arrive together");
+        assert_eq!(bus_in[2], 300, "what goes straight into the bus waits for its slowest channel");
+        assert_eq!(master, 400, "the master waits for the bus: 300 + 100");
+        assert_eq!((out[2], out[3]), (0, 350), "the master's inputs arrive together");
+        // a delay line gives the sound back that many samples later
+        let mut line = PdcLine::new();
+        let got: Vec<f32> = (0..6).map(|i| line.process(i as f32, 0.0, 3).0).collect();
+        assert_eq!(got, [0.0, 0.0, 0.0, 0.0, 1.0, 2.0]);
+    }
 
     #[test]
     fn song_end_stops_unless_loop_is_enabled() {

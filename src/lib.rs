@@ -7,11 +7,14 @@ pub mod updater;
 #[cfg(target_os = "android")]
 mod android_update;
 pub mod beat_tools;
+pub mod pack;
 pub mod bounce;
 pub mod effects;
 pub mod fx;
 pub mod fx_ext;
 pub mod google_auth;
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+pub mod cloud;
 pub mod instruments;
 pub mod midi_in;
 pub mod mixer;
@@ -572,6 +575,8 @@ fn relaunch_as_live_copy() -> bool {
 pub const SPLASH_SIZE: [f32; 2] = [360.0, 200.0];
 
 pub fn desktop_main() -> eframe::Result<()> {
+    // a plugin that crashes the program goes on the black list, so the next start does not crash again
+    plugin_host::install_crash_watch();
     // the program has no console window: a panic (the UI or the audio thread) would vanish silently and the sound just stops,
     // so every panic is written to winteria_crash.log next to the program
     std::panic::set_hook(Box::new(|info| {
@@ -600,12 +605,19 @@ pub fn desktop_main() -> eframe::Result<()> {
         bench();
         return Ok(());
     }
-    // `--plugin-test <file> [<file>...]`: load each plugin, play a chord, write what happened to plugin_test.txt
+    // `--plugin-host <name> <pid>`: the sandbox process of one plugin (started by the program itself)
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == "--plugin-host") {
+        plugin_host::sandbox::child_main();
+        return Ok(());
+    }
+    // `--plugin-test [--sandbox] <file> [<file>...]`: load each plugin, play a chord, write what happened to plugin_test.txt
     #[cfg(windows)]
     if let Some(pos) = std::env::args().position(|a| a == "--plugin-test") {
         let mut report = String::new();
-        for file in std::env::args().skip(pos + 1) {
-            let line = match std::panic::catch_unwind(|| plugin_host::self_test(std::path::Path::new(&file))) {
+        let sandboxed = std::env::args().any(|a| a == "--sandbox");
+        for file in std::env::args().skip(pos + 1).filter(|a| a != "--sandbox") {
+            let line = match std::panic::catch_unwind(|| plugin_host::self_test(std::path::Path::new(&file), sandboxed)) {
                 Ok(Ok(text)) => text,
                 Ok(Err(error)) => format!("{file}: ошибка: {error}"),
                 Err(_) => format!("{file}: плагин упал"),
@@ -753,7 +765,17 @@ pub fn desktop_main() -> eframe::Result<()> {
         vsync: !cfg!(windows),
         ..Default::default()
     };
-    eframe::run_native("Winteria DAW", options, Box::new(|cc| Ok(Box::new(ui::WinteriaApp::new(cc)))))
+    // TEMP: trace the start-up on the PC too (boot.txt), to find a hang
+    // a start that never reached BOOT OK keeps its trace in last_boot.txt
+    if let Ok(prev) = std::fs::read_to_string(BOOT_FILE) {
+        if !prev.contains("BOOT OK") {
+            let _ = std::fs::write(LAST_BOOT_FILE, &prev);
+        }
+    }
+    let _ = std::fs::remove_file(BOOT_FILE);
+    BOOT_TRACE.store(true, std::sync::atomic::Ordering::Relaxed);
+    boot_log(&format!("pc start {:?}", std::env::current_exe().ok()));
+    eframe::run_native("Winteria DAW", options, Box::new(|cc| { boot_log("window ready"); let a = ui::WinteriaApp::new(cc); boot_log("app created"); Ok(Box::new(a)) }))
     }
 }
 
@@ -814,9 +836,15 @@ pub fn boot_log(step: &str) {
         return;
     }
     use std::io::Write;
+    static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+    let ms = START.elapsed().as_secs_f64() * 1000.0;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(BOOT_FILE) {
-        let _ = writeln!(f, "{step}");
-        let _ = f.sync_all();
+        let _ = writeln!(f, "{ms:8.1} ms  {step}");
+        // forced to disk only before the window works: a line written with plain write survives a crash of the program
+        // (only a crash of Windows loses it), and syncing two lines on each of the first 400 frames slowed the start down
+        if !step.starts_with("frame") && !step.starts_with("  ") {
+            let _ = f.sync_all();
+        }
     }
 }
 

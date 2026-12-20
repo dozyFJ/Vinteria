@@ -30,3 +30,23 @@
 # User sample packs; include the small factory sounds only
 /samples/*
 !/samples/Factory*.wav
+
+# Files the running program writes next to itself: logs, traces, local choices
+/boot.txt
+/last_boot.txt
+/frame_log_on.txt
+/frame_times.txt
+/stress_test.txt
+/plugin_test.txt
+/asio_test.txt
+/updates.txt
+/vst3_dirs.txt
+/gallery_marks.txt
+/theme_day_auto.txt
+/theme_favs.txt
+/audio_devices.txt
+/playlist_scene_off.txt
+/scene_live_off.txt
+/song_builder_history.jsonl
+/bounces/
+/CONTINUE_NEXT.txt

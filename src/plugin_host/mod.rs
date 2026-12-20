@@ -16,7 +16,9 @@ mod vst2;
 mod vst3;
 #[cfg(windows)]
 pub mod win;
-mod pool;
+#[cfg(windows)]
+pub mod sandbox;
+pub(crate) mod pool;
 pub mod rack_ui;
 
 /// the biggest block the engine asks a plugin for
@@ -63,17 +65,26 @@ pub struct PluginRef {
     pub state: String,
     #[serde(default = "yes")]
     pub on: bool,
+    /// dry/wet of an effect plugin (1 = all wet, as plugins play by default)
+    #[serde(default = "full", skip_serializing_if = "is_full")]
+    pub mix: f32,
+    /// plays in a process of its own: a crash takes down only that process
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sandbox: bool,
 }
 
 fn yes() -> bool {
     true
 }
+fn full() -> f32 { 1.0 }
+fn is_full(m: &f32) -> bool { *m >= 0.999 }
+fn is_false(b: &bool) -> bool { !*b }
 
 impl PluginRef {
     pub fn new(path: &Path) -> Option<PluginRef> {
         let format = Format::of_path(path)?;
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        Some(PluginRef { id: new_id(), path: path.to_string_lossy().to_string(), format, name, instrument: true, state: String::new(), on: true })
+        Some(PluginRef { id: new_id(), path: path.to_string_lossy().to_string(), format, name, instrument: true, state: String::new(), on: true, mix: 1.0, sandbox: false })
     }
 }
 
@@ -132,6 +143,32 @@ pub(crate) trait Host: Send + Sync {
     }
     fn is_instrument(&self) -> bool;
     fn name(&self) -> String;
+    /// the parameter the user moved last in the editor
+    fn last_touched(&self) -> Option<u32> {
+        None
+    }
+    fn param_title(&self, id: u32) -> String {
+        format!("Параметр {id}")
+    }
+    /// current value of a parameter, 0..1
+    fn param_value(&self, _id: u32) -> f64 {
+        0.5
+    }
+    /// audio thread: set a parameter (0..1) from an automation lane
+    fn automate(&self, _id: u32, _value: f64) {}
+    /// the plugin has a sidechain input (a second audio input bus)
+    fn has_sidechain(&self) -> bool {
+        false
+    }
+    /// audio thread: like `process`, with `key` on the sidechain input
+    fn process_key(&self, inputs: [&[f32]; 2], key: [&[f32]; 2], outputs: [&mut [f32]; 2], events: &[MidiEv], t: &Transport) -> bool {
+        let _ = key;
+        self.process(inputs, outputs, events, t)
+    }
+    /// false: the plugin's sandbox process is gone (crashed or hung)
+    fn alive(&self) -> bool {
+        true
+    }
 }
 
 /// A running plugin.
@@ -150,6 +187,23 @@ pub struct Instance {
     pub blocks: std::sync::atomic::AtomicU64,
     pub notes: std::sync::atomic::AtomicU64,
     pub peak: std::sync::atomic::AtomicU32,
+    /// dry/wet of an effect (f32 bits), set by the UI thread from the project
+    mix_bits: std::sync::atomic::AtomicU32,
+    /// plays in a sandbox process
+    pub sandboxed: bool,
+}
+
+thread_local! {
+    /// the plugin this thread is inside right now: if it crashes the program, the crash handler names it
+    static INSIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` as a call into plugin `id`: a crash meanwhile puts the plugin on the black list.
+fn inside<R>(id: u64, f: impl FnOnce() -> R) -> R {
+    let before = INSIDE.with(|c| c.replace(id));
+    let out = f();
+    INSIDE.with(|c| c.set(before));
+    out
 }
 
 impl Instance {
@@ -169,11 +223,26 @@ impl Instance {
     }
 
     pub fn process(&self, inputs: [&[f32]; 2], outputs: [&mut [f32]; 2], events: &[MidiEv], t: &Transport) -> bool {
+        self.process_key(inputs, None, outputs, events, t)
+    }
+
+    /// `process` with a sidechain signal for plugins that take one
+    pub fn process_key(&self, inputs: [&[f32]; 2], key: Option<[&[f32]; 2]>, outputs: [&mut [f32]; 2], events: &[MidiEv], t: &Transport) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let Ok(_g) = self.busy.try_lock() else { return false };
         let note_ons = events.iter().filter(|e| e.status & 0xF0 == 0x90 && e.d2 > 0).count() as u64;
         let [ol, or] = outputs;
-        let ok = self.host.process(inputs, [&mut *ol, &mut *or], events, t);
+        let ok = inside(self.id, || match key {
+            Some(key) => self.host.process_key(inputs, key, [&mut *ol, &mut *or], events, t),
+            None => self.host.process(inputs, [&mut *ol, &mut *or], events, t),
+        });
+        // dry/wet of an effect: the input mixed back in
+        let mix = f32::from_bits(self.mix_bits.load(Relaxed));
+        if ok && !self.instrument && mix < 0.999 {
+            let dry = 1.0 - mix;
+            for (o, i) in ol.iter_mut().zip(inputs[0]) { *o = *o * mix + *i * dry; }
+            for (o, i) in or.iter_mut().zip(inputs[1]) { *o = *o * mix + *i * dry; }
+        }
         self.blocks.fetch_add(1, Relaxed);
         if note_ons > 0 { self.notes.fetch_add(note_ons, Relaxed); }
         if ok {
@@ -243,6 +312,10 @@ pub struct LanePlug {
     quiet: usize,
     /// this block was played (not skipped)
     played: bool,
+    /// time this track's plugin took since the last `take_lane_ns` (nanoseconds, for the per-track load)
+    ns: u64,
+    /// the automation values last sent to the plugin (parameter, value): only changes are sent
+    auto_last: Vec<(u32, f32)>,
 }
 
 /// an instrument silent this long with no notes held is skipped until the next note
@@ -266,6 +339,7 @@ unsafe fn play_lane(ctx: *const (), k: usize) {
     let n = c.n;
     let zero = std::slice::from_raw_parts(c.zero, n);
     let Some(inst) = l.inst.as_ref() else { return };
+    let started = std::time::Instant::now();
     let [ol, or] = &mut l.out;
     let ok = inst.process([zero, zero], [&mut ol[..n], &mut or[..n]], &l.events, &c.t);
     if !ok {
@@ -285,6 +359,7 @@ unsafe fn play_lane(ctx: *const (), k: usize) {
         l.quiet = l.quiet.saturating_add(n);
     }
     l.played = true;
+    l.ns += started.elapsed().as_nanos() as u64;
 }
 
 pub struct EnginePlugs {
@@ -301,6 +376,10 @@ pub struct EnginePlugs {
     /// helper threads for the other cores (started the first time two plugin tracks play together)
     pool: Option<pool::Pool>,
     pool_tried: bool,
+    /// the sidechain key of this block (the sound of the tracks marked as sidechain source), for master effects
+    key: [Vec<f32>; 2],
+    /// something was put into `key` this block
+    keyed: bool,
 }
 
 static OFFLINE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -326,11 +405,13 @@ impl EnginePlugs {
     pub fn new(lanes: usize) -> Self {
         EnginePlugs {
             lanes: (0..lanes)
-                .map(|_| LanePlug { inst: None, events: Vec::with_capacity(MAX_EVENTS), held: Vec::with_capacity(256), out: [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]], quiet: 0, played: false })
+                .map(|_| LanePlug { inst: None, events: Vec::with_capacity(MAX_EVENTS), held: Vec::with_capacity(256), out: [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]], quiet: 0, played: false, ns: 0, auto_last: Vec::with_capacity(32) })
                 .collect(),
             frame: 0,
             zero: vec![0.0; MAX_BLOCK],
             buf: [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]],
+            key: [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]],
+            keyed: false,
             transport: Transport::default(),
             offline: false,
             jobs: Vec::with_capacity(lanes),
@@ -425,10 +506,17 @@ impl EnginePlugs {
         let paused = !self.offline && OFFLINE.load(std::sync::atomic::Ordering::Relaxed) > 0;
         self.transport = t;
         self.frame = 0;
+        if self.keyed {
+            self.key[0].fill(0.0);
+            self.key[1].fill(0.0);
+            self.keyed = false;
+        }
         let list = registry().load();
         let n = n.min(MAX_BLOCK);
         for (lane, l) in self.lanes.iter_mut().enumerate() {
-            let want = if paused { None } else { proj.arrangement.tracks.get(lane).and_then(|t| t.plugin.as_ref()).filter(|p| p.on).map(|p| p.id) };
+            // a frozen track plays its render: its plugin rests (the instance stays in the list for when it thaws)
+            let want = if paused { None } else { proj.arrangement.tracks.get(lane).filter(|t| t.frozen.is_none())
+                .and_then(|t| t.plugin.as_ref()).filter(|p| p.on).map(|p| p.id) };
             let now = l.inst.as_ref().map(|i| i.id);
             if want != now {
                 // the running list keeps its own reference, so no plugin is destroyed on this thread
@@ -444,6 +532,23 @@ impl EnginePlugs {
                 l.events.clear();
                 continue;
             };
+            // the track's automation lanes of this plugin: their values go to its parameters
+            if t.playing && proj.song_mode {
+                if let Some(track) = proj.arrangement.tracks.get(lane) {
+                    let tick = (t.beats * crate::sequencer::PPQ as f64).max(0.0) as u32;
+                    for clip in track.fx_automation.iter().filter(|c| c.effect == inst.id) {
+                        let Some(v) = clip.value_at(tick) else { continue };
+                        let param = clip.param as u32;
+                        match l.auto_last.iter().position(|e| e.0 == param) {
+                            Some(k) if (l.auto_last[k].1 - v).abs() < 1e-5 => continue,
+                            Some(k) => l.auto_last[k].1 = v,
+                            None if l.auto_last.len() < l.auto_last.capacity() => l.auto_last.push((param, v)),
+                            None => {}
+                        }
+                        inside(inst.id, || inst.host.automate(param, v.clamp(0.0, 1.0) as f64));
+                    }
+                }
+            }
             // events stay in time order (live notes arrive between the sequencer's ones)
             for i in 1..l.events.len() {
                 let mut j = i;
@@ -489,6 +594,11 @@ impl EnginePlugs {
         }
     }
 
+    /// time the plugin of a track took since the last call (nanoseconds)
+    pub fn take_lane_ns(&mut self, lane: usize) -> u64 {
+        self.lanes.get_mut(lane).map_or(0, |l| std::mem::take(&mut l.ns))
+    }
+
     /// tracks whose plugin is resting (Smart disable) in the last block
     pub fn resting(&self) -> usize {
         self.lanes.iter().filter(|l| l.inst.is_some() && !l.played).count()
@@ -500,6 +610,16 @@ impl EnginePlugs {
         let l = self.lanes.get(lane)?;
         l.inst.as_ref()?;
         Some((l.out[0][i], l.out[1][i]))
+    }
+
+    /// the engine, sample by sample: sound of the sidechain source tracks at frame `i`
+    #[inline]
+    pub fn key_add(&mut self, i: usize, l: f32, r: f32) {
+        if i < MAX_BLOCK && (l != 0.0 || r != 0.0) {
+            self.key[0][i] += l;
+            self.key[1][i] += r;
+            self.keyed = true;
+        }
     }
 
     /// master effect plugins over the finished block (interleaved stereo)
@@ -516,7 +636,8 @@ impl EnginePlugs {
                 il[i] = out[i * 2];
                 ir[i] = out[i * 2 + 1];
             }
-            if inst.process([&il[..n], &ir[..n]], [&mut ol[..n], &mut or[..n]], &[], &self.transport) {
+            let key = inst.host.has_sidechain().then(|| [&self.key[0][..n], &self.key[1][..n]]);
+            if inst.process_key([&il[..n], &ir[..n]], key, [&mut ol[..n], &mut or[..n]], &[], &self.transport) {
                 for i in 0..n {
                     out[i * 2] = if ol[i].is_finite() { ol[i].clamp(-4.0, 4.0) } else { 0.0 };
                     out[i * 2 + 1] = if or[i].is_finite() { or[i].clamp(-4.0, 4.0) } else { 0.0 };
@@ -545,15 +666,30 @@ fn instantiate(r: &PluginRef, sr: f64) -> Result<Instance, String> {
             host.load_state(&bytes);
         }
     }
-    Ok(Instance { id: r.id, name: host.name(), format: r.format, instrument: host.is_instrument(), sr_bits: sr.to_bits().into(), path: r.path.clone(), host, busy: Mutex::new(()), blocks: Default::default(), notes: Default::default(), peak: Default::default() })
+    Ok(Instance { id: r.id, name: host.name(), format: r.format, instrument: host.is_instrument(), sr_bits: sr.to_bits().into(), path: r.path.clone(), host, busy: Mutex::new(()), blocks: Default::default(), notes: Default::default(), peak: Default::default(), mix_bits: 1.0f32.to_bits().into(), sandboxed: false })
+}
+
+/// create a plugin in its own process (UI thread)
+#[cfg(windows)]
+fn instantiate_sandboxed(r: &PluginRef, sr: f64) -> Result<Instance, String> {
+    if !Path::new(&r.path).exists() {
+        return Err("файл плагина не найден".into());
+    }
+    let host = sandbox::Remote::start(r, sr)?;
+    Ok(Instance { id: r.id, name: host.name(), format: r.format, instrument: host.is_instrument(), sr_bits: sr.to_bits().into(), path: r.path.clone(), host: Box::new(host), busy: Mutex::new(()), blocks: Default::default(), notes: Default::default(), peak: Default::default(), mix_bits: 1.0f32.to_bits().into(), sandboxed: true })
+}
+
+#[cfg(not(windows))]
+fn instantiate_sandboxed(r: &PluginRef, sr: f64) -> Result<Instance, String> {
+    instantiate(r, sr)
 }
 
 /// `--plugin-test <file>`: load a plugin, play one note, report what came out and whether its window opens. No UI.
 #[cfg(windows)]
-pub fn self_test(path: &Path) -> Result<String, String> {
+pub fn self_test(path: &Path, sandboxed: bool) -> Result<String, String> {
     let r = PluginRef::new(path).ok_or("это не файл плагина")?;
     let sr = 48000.0;
-    let inst = instantiate(&r, sr)?;
+    let inst = if sandboxed { instantiate_sandboxed(&r, sr)? } else { instantiate(&r, sr)? };
     let n = 512;
     let zero_in = vec![0.0f32; n];
     let (mut wl, mut wr) = (vec![0.0f32; n], vec![0.0f32; n]);
@@ -595,7 +731,7 @@ pub fn self_test(path: &Path) -> Result<String, String> {
         "своего окна нет".to_owned()
     };
     let state = inst.host.save_state().len();
-    Ok(format!("{} ({}): инструмент={}, блоков обработано={ok_blocks}/200, пик={peak:.4}, {editor}, состояние={state} байт", inst.name, r.format.label(), inst.instrument))
+    Ok(format!("{} ({}{}): инструмент={}, блоков обработано={ok_blocks}/200, пик={peak:.4}, {editor}, состояние={state} байт", inst.name, r.format.label(), if sandboxed { ", песочница" } else { "" }, inst.instrument))
 }
 
 #[cfg(not(windows))]
@@ -616,6 +752,10 @@ struct UiState {
     messages: Vec<String>,
     checked_crash: bool,
     blocked: Vec<String>,
+    /// how often each sandboxed plugin went down in this run
+    crashes: Vec<(u64, u32)>,
+    /// plugins started again whose editor opens again once they run
+    reopen: Vec<u64>,
 }
 
 thread_local! {
@@ -628,11 +768,91 @@ thread_local! {
         messages: vec![],
         checked_crash: false,
         blocked: vec![],
+        crashes: vec![],
+        reopen: vec![],
     });
 }
 
 /// written before a plugin loads and removed after: if it is still there at start, that plugin took the program down
 const LOADING_MARK: &str = "plugin_loading.txt";
+
+// ---------------------------------------------------------------- the black list (Ableton / Reaper style)
+
+/// Plugins that took the program down: one per line, `path<TAB>why`. They are not started until the user lets them back.
+const BLACKLIST: &str = "plugin_blacklist.txt";
+
+/// bumped on every change of the list: the screen keeps a copy and reads the file again only then (the plugin browser asks
+/// for every row on every frame)
+static BLACKLIST_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+static BLACKLIST_CACHE: Mutex<(u32, Vec<(String, String)>)> = Mutex::new((0, Vec::new()));
+
+fn blacklist_read() -> Vec<(String, String)> {
+    std::fs::read_to_string(BLACKLIST).unwrap_or_default().lines().filter_map(|line| {
+        let (path, why) = line.split_once('\t').unwrap_or((line, ""));
+        (!path.trim().is_empty()).then(|| (path.trim().to_owned(), why.trim().to_owned()))
+    }).collect()
+}
+
+/// Every plugin on the black list: (file, why).
+pub fn blacklist() -> Vec<(String, String)> {
+    let gen = BLACKLIST_GEN.load(std::sync::atomic::Ordering::Acquire);
+    // a crash handler may hold nothing here: try_lock, and read the file if the copy is busy
+    let Ok(mut cache) = BLACKLIST_CACHE.try_lock() else { return blacklist_read() };
+    if cache.0 != gen { *cache = (gen, blacklist_read()); }
+    cache.1.clone()
+}
+
+/// Why a plugin file is on the black list, if it is.
+pub fn blacklisted(path: &str) -> Option<String> {
+    let gen = BLACKLIST_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let Ok(mut cache) = BLACKLIST_CACHE.try_lock() else {
+        return blacklist_read().into_iter().find(|(p, _)| p.eq_ignore_ascii_case(path)).map(|(_, why)| why);
+    };
+    if cache.0 != gen { *cache = (gen, blacklist_read()); }
+    if cache.1.is_empty() { return None; }
+    cache.1.iter().find(|(p, _)| p.eq_ignore_ascii_case(path)).map(|(_, why)| why.clone())
+}
+
+pub fn blacklist_add(path: &str, why: &str) {
+    if blacklisted(path).is_some() { return; }
+    let mut text = std::fs::read_to_string(BLACKLIST).unwrap_or_default();
+    text.push_str(&format!("{path}\t{why}\n"));
+    let _ = std::fs::write(BLACKLIST, text);
+    BLACKLIST_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Let a plugin back: it is started again the next time the project has it.
+pub fn blacklist_remove(path: &str) {
+    let text: String = blacklist().into_iter().filter(|(p, _)| !p.eq_ignore_ascii_case(path)).map(|(p, why)| format!("{p}\t{why}\n")).collect();
+    let _ = std::fs::write(BLACKLIST, text);
+    BLACKLIST_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    UI.with(|u| u.borrow_mut().blocked.retain(|b| !b.eq_ignore_ascii_case(path)));
+}
+
+/// Windows calls this when the program is about to crash: if the crashing thread was inside a plugin, that plugin goes on
+/// the black list, so the next start does not crash again. Nothing else changes: the crash goes on as before.
+#[cfg(windows)]
+unsafe extern "system" fn on_crash(_info: *const std::ffi::c_void) -> i32 {
+    let id = INSIDE.with(|c| c.get());
+    if id != 0 {
+        if let Some(i) = running().iter().find(|i| i.id == id) {
+            blacklist_add(&i.path, "уронил программу во время работы");
+        }
+    }
+    0 // EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Watch for crashes inside plugins (once, at start).
+pub fn install_crash_watch() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetUnhandledExceptionFilter(f: Option<unsafe extern "system" fn(*const std::ffi::c_void) -> i32>) -> isize;
+        }
+        unsafe { SetUnhandledExceptionFilter(Some(on_crash)); }
+    }
+}
 
 /// messages for the status line (a plugin that failed to load and why)
 pub fn take_messages() -> Vec<String> {
@@ -686,7 +906,8 @@ pub fn ui_sync(project: &mut crate::project::Project, sr: f64) -> bool {
                 let p = p.trim().to_string();
                 if !p.is_empty() {
                     let name = Path::new(&p).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    u.messages.push(format!("Плагин «{name}» закрыл программу при загрузке, в этот раз он не запускается"));
+                    u.messages.push(format!("Плагин «{name}» закрыл программу при загрузке: теперь он работает в песочнице (отдельном процессе)"));
+                    blacklist_add(&p, "уронил программу при загрузке");
                     u.blocked.push(p);
                 }
                 let _ = std::fs::remove_file(LOADING_MARK);
@@ -698,7 +919,44 @@ pub fn ui_sync(project: &mut crate::project::Project, sr: f64) -> bool {
     let mut next: Vec<Arc<Instance>> = Vec::with_capacity(refs.len());
     let mut changed = false;
     for (id, path) in &refs {
+        // a plugin that took the program down before plays in a sandbox from now on
+        let unsafe_plugin = blacklisted(path).is_some() || UI.with(|u| u.borrow().blocked.iter().any(|b| b == path));
+        let want_sandbox = unsafe_plugin || ref_mut(project, *id).is_some_and(|m| m.sandbox);
         if let Some(i) = find(&list, *id) {
+            if !i.host.alive() {
+                // its process went down: the track is quiet; started again with the settings the song has
+                let n = UI.with(|u| {
+                    let mut u = u.borrow_mut();
+                    if u.editors.iter().any(|e| e.0 == *id) { u.reopen.push(*id); }
+                    let n = match u.crashes.iter_mut().find(|c| c.0 == *id) {
+                        Some(c) => { c.1 += 1; c.1 }
+                        None => { u.crashes.push((*id, 1)); 1 }
+                    };
+                    if n >= 3 {
+                        u.messages.push(format!("«{}» упал {n} раза в песочнице и выключен до перезапуска программы", i.name));
+                        u.failed.push((*id, "падает в песочнице".into()));
+                    } else {
+                        u.messages.push(format!("«{}» упал в песочнице: программа работает дальше, плагин запускается заново", i.name));
+                    }
+                    n
+                });
+                let _ = n;
+                changed = true;
+                continue;
+            }
+            if i.sandboxed != want_sandbox {
+                // into the sandbox or out of it: start again with the settings it has now
+                UI.with(|u| {
+                    let mut u = u.borrow_mut();
+                    if u.editors.iter().any(|e| e.0 == *id) { u.reopen.push(*id); }
+                });
+                let state = b64_encode(&i.host.save_state());
+                if let Some(m) = ref_mut(project, *id) {
+                    if !state.is_empty() { m.state = state; }
+                }
+                changed = true;
+                continue;
+            }
             if i.path == *path && (i.sr() - sr).abs() < 1.0 {
                 next.push(Arc::clone(i));
                 continue;
@@ -713,22 +971,39 @@ pub fn ui_sync(project: &mut crate::project::Project, sr: f64) -> bool {
             // other file or other sample rate: start again with the settings it has now
             let state = b64_encode(&i.host.save_state());
             if let Some(m) = ref_mut(project, *id) {
-                m.state = state;
+                // a sandbox that did not answer keeps the settings the song has
+                if !(state.is_empty() && i.sandboxed) { m.state = state; }
             }
             changed = true;
             continue;
         }
         let skip = UI.with(|u| {
             let u = u.borrow();
-            u.failed.iter().any(|f| f.0 == *id) || u.blocked.iter().any(|b| b == path)
+            u.failed.iter().any(|f| f.0 == *id)
         });
         if skip {
             continue;
         }
         let Some(r) = ref_mut(project, *id).map(|m| m.clone()) else { continue };
-        let _ = std::fs::write(LOADING_MARK, &r.path);
-        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| instantiate(&r, sr))).unwrap_or_else(|_| Err("плагин упал при запуске".into()));
-        let _ = std::fs::remove_file(LOADING_MARK);
+        if unsafe_plugin && !UI.with(|u| u.borrow().blocked.iter().any(|b| b == path)) {
+            // said once
+            UI.with(|u| {
+                let mut u = u.borrow_mut();
+                u.messages.push(format!("Плагин «{}» раньше ронял программу: теперь он работает в песочнице", r.name));
+                u.blocked.push(path.clone());
+            });
+        }
+        let made = if want_sandbox && cfg!(windows) {
+            instantiate_sandboxed(&r, sr)
+        } else {
+            let _ = std::fs::write(LOADING_MARK, &r.path);
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| instantiate(&r, sr))).unwrap_or_else(|_| Err("плагин упал при запуске".into()));
+            if made.is_err() && made.as_ref().err().is_some_and(|e| e.contains("упал")) {
+                blacklist_add(&r.path, "упал при запуске");
+            }
+            let _ = std::fs::remove_file(LOADING_MARK);
+            made
+        };
         match made {
             Ok(inst) => {
                 if let Some(m) = ref_mut(project, r.id) {
@@ -761,6 +1036,20 @@ pub fn ui_sync(project: &mut crate::project::Project, sr: f64) -> bool {
         registry().store(Arc::new(next));
     }
     let list = running();
+    #[cfg(windows)]
+    {
+        let ready: Vec<u64> = UI.with(|u| {
+            let mut u = u.borrow_mut();
+            let ready: Vec<u64> = u.reopen.iter().copied().filter(|id| find(&list, *id).is_some() && !u.editors.iter().any(|e| e.0 == *id)).collect();
+            u.reopen.retain(|id| !ready.contains(id));
+            ready
+        });
+        for id in ready {
+            if let Err(e) = open_editor(id) {
+                UI.with(|u| u.borrow_mut().messages.push(e));
+            }
+        }
+    }
     // editors: closed windows, resizes, idle time
     #[cfg(windows)]
     for h in win::take_closed() {
@@ -774,11 +1063,18 @@ pub fn ui_sync(project: &mut crate::project::Project, sr: f64) -> bool {
     for i in list.iter() {
         i.host.main_thread();
     }
+    // dry/wet of every running plugin follows the project
+    for i in list.iter() {
+        let mix = ref_mut(project, i.id).map_or(1.0, |m| m.mix.clamp(0.0, 1.0));
+        i.mix_bits.store(mix.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(windows)]
+    header_sync(project, &list, &editors);
     #[cfg(windows)]
     for (id, h) in &editors {
-        win::pump_editor(*h);
+        inside(*id, || win::pump_editor(*h));
         if let Some(i) = find(&list, *id) {
-            i.host.idle();
+            inside(i.id, || i.host.idle());
             if let Some((w, hh)) = i.host.take_resize() {
                 win::set_client_size(*h, w, hh);
             }
@@ -804,7 +1100,7 @@ pub fn ui_sync(project: &mut crate::project::Project, sr: f64) -> bool {
             if dirty || (full && editors.iter().any(|e| e.0 == i.id)) {
                 let state = b64_encode(&i.host.save_state());
                 if let Some(m) = ref_mut(project, i.id) {
-                    if m.state != state {
+                    if m.state != state && !(state.is_empty() && i.sandboxed) {
                         m.state = state;
                         settings_only = true;
                     }
@@ -816,12 +1112,157 @@ pub fn ui_sync(project: &mut crate::project::Project, sr: f64) -> bool {
     settings_only && !changed
 }
 
+// ---------------------------------------------------------------- the editor header: on/off, presets, A/B, dry/wet
+
+/// The A/B versions of a plugin's settings (plugin id → (A, B, which plays)).
+thread_local! {
+    static AB: std::cell::RefCell<Vec<(u64, Option<Vec<u8>>, Option<Vec<u8>>, u8)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Where the user presets of a plugin are kept: Documents/Winteria Presets/<plugin name>.
+pub fn preset_dir(name: &str) -> PathBuf {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default();
+    let safe: String = name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+    home.join("Documents").join("Winteria Presets").join(safe.trim())
+}
+
+/// The user presets of a plugin, sorted by name.
+pub fn presets(name: &str) -> Vec<PathBuf> {
+    let mut list: Vec<PathBuf> = std::fs::read_dir(preset_dir(name)).map(|d| d.flatten().map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "wpreset")).collect()).unwrap_or_default();
+    list.sort();
+    list
+}
+
+thread_local! {
+    /// the preset each plugin plays now (plugin id → file)
+    static CURRENT_PRESET: std::cell::RefCell<Vec<(u64, PathBuf)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn current_preset(id: u64) -> Option<PathBuf> {
+    CURRENT_PRESET.with(|c| c.borrow().iter().find(|e| e.0 == id).map(|e| e.1.clone()))
+}
+fn set_current_preset(id: u64, path: PathBuf) {
+    CURRENT_PRESET.with(|c| {
+        let mut c = c.borrow_mut();
+        c.retain(|e| e.0 != id);
+        c.push((id, path));
+    });
+}
+
+/// «Автоматизировать» in an editor header: a lane on the plugin's track for the parameter moved last in its editor.
+fn automate_touched(project: &mut crate::project::Project, i: &Instance) -> String {
+    use crate::arrangement::{AutoPoint, FxAutomationClip};
+    use crate::sequencer::TICKS_PER_BAR;
+    let Some(lane) = project.arrangement.tracks.iter().position(|t| t.plugin.as_ref().is_some_and(|p| p.id == i.id)) else {
+        return "Автоматизация есть у плагинов на дорожках (не на мастере)".into();
+    };
+    let Some(param) = inside(i.id, || i.host.last_touched()) else {
+        return format!("Покрути ручку в окне {}, потом нажми «Автоматизировать»", i.name);
+    };
+    let title = inside(i.id, || i.host.param_title(param));
+    let len = project.arrangement.song_end_bar().max(4) * TICKS_PER_BAR;
+    let track = &mut project.arrangement.tracks[lane];
+    if track.fx_automation.iter().any(|c| c.effect == i.id && c.param == param as usize) {
+        return format!("Дорожка «{title}» уже есть в плейлисте");
+    }
+    let v = inside(i.id, || i.host.param_value(param)).clamp(0.0, 1.0) as f32;
+    let points = [0, len].map(|tick| AutoPoint { tick, v, curve: 0.0 }).to_vec();
+    track.fx_automation.push(FxAutomationClip { effect: i.id, param: param as usize, label: format!("{} · {title}", i.name), start: 0, len, min: 0.0, max: 1.0, points });
+    format!("Автоматизация «{title}»: дорожка под {} в плейлисте", project.arrangement.tracks[lane].name)
+}
+
+#[cfg(windows)]
+fn header_sync(project: &mut crate::project::Project, list: &[Arc<Instance>], editors: &[(u64, isize)]) {
+    // the clicks first
+    for (window, action) in win::take_header_actions() {
+        let Some(&(id, _)) = editors.iter().find(|e| e.1 == window) else { continue };
+        let Some(i) = find(list, id) else { continue };
+        match action {
+            win::HeaderAction::Toggle => if let Some(m) = ref_mut(project, id) { m.on = !m.on; },
+            win::HeaderAction::Sandbox => {
+                if let Some(m) = ref_mut(project, id) {
+                    m.sandbox = !i.sandboxed;
+                    let msg = if m.sandbox {
+                        format!("«{}» переходит в песочницу: отдельный процесс, его падение не закроет программу. Окно откроется заново", i.name)
+                    } else {
+                        format!("«{}» снова работает внутри программы", i.name)
+                    };
+                    UI.with(|u| u.borrow_mut().messages.push(msg));
+                }
+            }
+            win::HeaderAction::Automate => {
+                let msg = automate_touched(project, &i);
+                UI.with(|u| u.borrow_mut().messages.push(msg));
+            }
+            win::HeaderAction::Mix(v) => if let Some(m) = ref_mut(project, id) { m.mix = v; },
+            win::HeaderAction::Save => {
+                let dir = preset_dir(&i.name);
+                let _ = std::fs::create_dir_all(&dir);
+                let n = (1..).find(|n| !dir.join(format!("Пресет {n}.wpreset")).exists()).unwrap_or(1);
+                let path = dir.join(format!("Пресет {n}.wpreset"));
+                let state = inside(id, || i.host.save_state());
+                if std::fs::write(&path, state).is_ok() {
+                    set_current_preset(id, path.clone());
+                    UI.with(|u| u.borrow_mut().messages.push(format!("Пресет сохранён: {}", path.display())));
+                }
+            }
+            win::HeaderAction::Prev | win::HeaderAction::Next => {
+                let all = presets(&i.name);
+                if all.is_empty() {
+                    UI.with(|u| u.borrow_mut().messages.push("Своих пресетов ещё нет: нажми «Сохранить» в шапке окна плагина".into()));
+                    continue;
+                }
+                let at = current_preset(id).and_then(|p| all.iter().position(|q| *q == p));
+                let next = match (action, at) {
+                    (win::HeaderAction::Next, Some(k)) => (k + 1) % all.len(),
+                    (win::HeaderAction::Prev, Some(k)) => (k + all.len() - 1) % all.len(),
+                    (win::HeaderAction::Prev, None) => all.len() - 1,
+                    _ => 0,
+                };
+                if let Ok(data) = std::fs::read(&all[next]) {
+                    inside(id, || i.host.load_state(&data));
+                    set_current_preset(id, all[next].clone());
+                    if let Some(m) = ref_mut(project, id) { m.state = b64_encode(&data); }
+                }
+            }
+            win::HeaderAction::A | win::HeaderAction::B => {
+                let want: u8 = if action == win::HeaderAction::A { 1 } else { 2 };
+                let now = inside(id, || i.host.save_state());
+                let load = AB.with(|ab| {
+                    let mut ab = ab.borrow_mut();
+                    if !ab.iter().any(|e| e.0 == id) { ab.push((id, None, None, 1)); }
+                    let e = ab.iter_mut().find(|e| e.0 == id).unwrap();
+                    if e.3 == want { return None; }
+                    // the version playing keeps what was done to it; the other one comes back (a copy the first time)
+                    if e.3 == 1 { e.1 = Some(now.clone()); } else { e.2 = Some(now.clone()); }
+                    e.3 = want;
+                    let other = if want == 1 { &mut e.1 } else { &mut e.2 };
+                    Some(other.get_or_insert_with(|| now.clone()).clone())
+                });
+                if let Some(data) = load {
+                    inside(id, || i.host.load_state(&data));
+                    if let Some(m) = ref_mut(project, id) { m.state = b64_encode(&data); }
+                }
+            }
+        }
+    }
+    // what each header shows
+    for &(id, window) in editors {
+        let Some(i) = find(list, id) else { continue };
+        let Some(m) = ref_mut(project, id) else { continue };
+        let preset = current_preset(id).and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string())).unwrap_or_default();
+        let ab = AB.with(|ab| ab.borrow().iter().find(|e| e.0 == id).map_or(1, |e| e.3));
+        win::set_header(window, win::Header { on: m.on, preset, ab, mix: (!i.instrument).then_some(m.mix), sandbox: i.sandboxed });
+    }
+}
+
 /// Before a save: the running plugins' settings as they are this moment, into the project being written.
 pub fn fresh_states(project: &mut crate::project::Project) {
     for i in running().iter() {
         let state = b64_encode(&i.host.save_state());
         if let Some(m) = ref_mut(project, i.id) {
-            m.state = state;
+            if !(state.is_empty() && i.sandboxed) { m.state = state; }
         }
     }
 }
@@ -859,11 +1300,11 @@ pub fn open_editor(id: u64) -> Result<(), String> {
     if !i.host.has_editor() {
         return Err(format!("у «{}» нет своего окна", i.name));
     }
-    let h = win::create_window(&format!("{} — {}", i.name, i.format.label()));
+    let h = win::create_headed_window(&format!("{} — {}", i.name, i.format.label()));
     if h == 0 {
         return Err("не удалось создать окно".into());
     }
-    match i.host.open_editor(h) {
+    match inside(i.id, || i.host.open_editor(win::editor_parent(h))) {
         Some((w, hh)) => {
             win::set_client_size(h, w, hh);
             win::show(h);

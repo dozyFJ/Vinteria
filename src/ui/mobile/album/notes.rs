@@ -141,7 +141,7 @@ impl WinteriaApp {
         let list_height = (screen.height() - 330.0).clamp(120.0, 420.0);
         egui::Area::new(egui::Id::new("album_notes_area")).order(egui::Order::Foreground)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-            Frame::none().fill(surface_fill()).stroke(Stroke::new(1.0, Color32::from_white_alpha(28))).rounding(12.0)
+            Frame::none().fill(surface_fill()).stroke(Stroke::new(1.0, surface_edge())).rounding(12.0)
                 .inner_margin(Margin::same(12.0)).shadow(egui::epaint::Shadow { offset: vec2(0.0, 6.0), blur: 24.0, spread: 0.0, color: Color32::from_black_alpha(120) }).show(ui, |ui| {
                 ui.set_width(340.0);
                 mobile_visuals(ui);

@@ -28,6 +28,7 @@ pub(super) fn instrument_blurb(t: Track) -> &'static str {
         Track::Sampler => "Plays one WAV across the keyboard",
         Track::Drums => "Drum kit: edit the pads in Steps",
         Track::Prism => "Additive synth: 256 harmonics, glassy plucks, bells, pads",
+        Track::Sakura => "Японские инструменты: кото, сямисэн, сякухати, храмовый колокол, тайко",
     }
 }
 
@@ -41,6 +42,7 @@ fn tone_level(ui: &mut Ui, p: &mut Project, lane: usize, t: Track, knobs: bool) 
         Track::Bass808 => (Some(&mut tr.snd.bass.tone), Some(&mut tr.snd.bass.volume)),
         Track::Sampler => (None, Some(&mut tr.sampler.volume)),
         Track::Prism => (Some(&mut tr.snd.prism.f1.cutoff), Some(&mut tr.snd.prism.volume)),
+        Track::Sakura => (None, Some(&mut tr.snd.sakura.volume)),
         Track::Drums => (None, None),
     };
     if knobs {
@@ -182,8 +184,12 @@ fn show(ui: &mut Ui, p: &mut Project, st: &mut ArrState, dc: &mut DetailCtx, plu
                 };
                 let response = if landscape_ocean() {
                     // the PC sidebar is narrow: one column, nothing is cut at the right edge
+                    // track level and transpose live in «Управление»; only the selected clip's transpose is here
                     let first = track_settings_section(ui, "Instrument", |ui| source(ui, p));
-                    first.union(track_settings_section(ui, "Playback", |ui| playback(ui, p)))
+                    match clip {
+                        Some(i) => first.union(track_settings_section(ui, "Клип", |ui| pitch_row(ui, "Транспозиция клипа", &mut p.arrangement.clips[i].pitch))),
+                        None => first,
+                    }
                 } else {
                     track_settings_section(ui, "Instrument", |ui| {
                         ui.columns(2, |cols| {
@@ -208,7 +214,7 @@ fn show(ui: &mut Ui, p: &mut Project, st: &mut ArrState, dc: &mut DetailCtx, plu
                         ui.label(RichText::new("Instrument").small().color(DIM()));
                         if current.is_some() && ui.small_button("Open").clicked() { *plugin_window = true; }
                         ui.menu_button("Choose", |ui| {
-                            for t in [Track::Wavetable, Track::Synth, Track::Bass808, Track::Analog, Track::Prism, Track::Sampler, Track::Drums] {
+                            for t in [Track::Wavetable, Track::Synth, Track::Bass808, Track::Analog, Track::Prism, Track::Sakura, Track::Sampler, Track::Drums] {
                                 if ui.button(t.name()).clicked() { picked = Some(t); ui.close_menu(); }
                             }
                         });
@@ -579,7 +585,7 @@ fn track_settings(ui: &mut Ui, p: &mut Project, lane: usize, mobile: bool, mut e
                     let cur = tr.instrument;
                     let name = |t: Option<Track>| t.map_or("none".to_string(), |t| if t == Track::Drums { "Drums (MIDI)".to_string() } else { Inst::from_track(t).title().to_string() });
                     egui::ComboBox::from_id_salt(("ts_inst", lane)).selected_text(name(cur)).width(170.0).show_ui(ui, |ui| {
-                        for t in [Track::Wavetable, Track::Synth, Track::Bass808, Track::Analog, Track::Prism, Track::Sampler, Track::Drums] {
+                        for t in [Track::Wavetable, Track::Synth, Track::Bass808, Track::Analog, Track::Prism, Track::Sakura, Track::Sampler, Track::Drums] {
                             if ui.selectable_label(cur == Some(t), name(Some(t))).clicked() {
                                 tr.instrument = Some(t);
                                 tr.blank = false;
@@ -990,20 +996,7 @@ pub(super) fn mobile_track_settings(
                             ui.add_space(4.0);
                             // buttons stack full-width instead of wrapping into a ragged row
                             ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| source(ui, project));
-                            ui.separator();
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let track = &mut project.arrangement.tracks[lane];
-                                super::widgets::knob(ui, "Дорожка", &mut track.volume, 0.0, 1.5, false,
-                                    |v| if v < 0.001 { "-inf".to_owned() } else { format!("{:+.1} dB", super::widgets::db(v)) });
-                                // the clip's own knobs (gain, pitch, fades) live in the Clip tab, not here
-                                if clip.is_none() {
-                                    if let Some(v) = step_knob(ui, egui::Id::new(("album_track_pitch", lane)), "Высота", track.transpose as f32,
-                                        (-24.0, 24.0), false, f32::round, |v| format!("{v:+.0} пт")) {
-                                        track.transpose = v as _;
-                                    }
-                                }
-                            });
+                            // the track's level and pitch live in «Управление», the clip's in the Clip tab
                         });
                     } else {
                         track_settings_section(ui, "Sample", |ui| {
@@ -1038,31 +1031,44 @@ pub(super) fn mobile_track_settings(
             }
             1 if modern => {
                 let track = &mut project.arrangement.tracks[lane];
-                track_settings_section(ui, "Track", |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut track.name).hint_text(ru("Track name")).desired_width(f32::INFINITY));
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().button_padding.x = 4.0;
-                        let size = vec2(((ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0).max(1.0), 30.0);
-                        for (label, on) in [("Mute", &mut track.mute), ("Solo", &mut track.solo), ("Arm", &mut track.arm)] {
-                            if ui.add(super::state_button(ru(label), *on).min_size(size)).clicked() { *on = !*on; }
-                        }
-                    });
-                    level_row(ui, "Level", &mut track.volume, 1.5);
-                    pitch_row(ui, if kind == TrackKind::Midi { "Transpose" } else { "Pitch" }, &mut track.transpose);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                // mute and solo are the M and S on the track card: not repeated here
+                track_settings_section(ui, "Дорожка", |ui| {
+                    ui.label(RichText::new("Название").color(DIM()));
+                    ui.add(egui::TextEdit::singleline(&mut track.name).desired_width(f32::INFINITY));
+                    ui.toggle_value(&mut track.arm, "● Запись на эту дорожку");
                 });
-                track_settings_section(ui, "Routing", |ui| {
+                track_settings_section(ui, "Звучание", |ui| {
+                    level_row(ui, "Громкость", &mut track.volume, 1.5);
+                    pitch_row(ui, if kind == TrackKind::Midi { "Транспозиция" } else { "Высота" }, &mut track.transpose);
+                });
+                track_settings_section(ui, "Маршрут", |ui| {
                     let inputs = crate::arrangement::input_names(kind);
                     let input = (track.input as usize).min(inputs.len() - 1);
-                    setting_row(ui, "Input", |ui| {
-                        egui::ComboBox::from_id_salt(("mobile_track_input", lane)).width(140.0).selected_text(ru(inputs[input]))
-                            .show_ui(ui, |ui| for (index, name) in inputs.iter().enumerate() {
-                                ui.selectable_value(&mut track.input, index as u8, ru(name));
+                    setting_row(ui, "Вход", |ui| {
+                        egui::ComboBox::from_id_salt(("mobile_track_input", lane)).selected_text(inputs[input]).width(124.0)
+                            .show_ui(ui, |ui| {
+                                for (index, name) in inputs.iter().enumerate() {
+                                    ui.selectable_value(&mut track.input, index as u8, *name);
+                                }
                             });
                     });
-                    setting_row(ui, "Output", |ui|
-                        super::mixer_ui::output_picker_w(ui, ("mobile_track_output", lane), &mut track.output, 140.0));
-                    ui.checkbox(&mut track.sidechain_src, ru("Sidechain source"));
+                    ui.checkbox(&mut track.sidechain_src, "Источник сайдчейна");
                 });
+                // the output named the way the mixer names it: the master or a bus
+                let shown = project.track_bus(lane);
+                let mut out = shown;
+                let buses: Vec<usize> = (0..crate::mixer::NUM_INSERTS).filter(|&k| project.insert_role(k) == crate::mixer::ROLE_BUS).collect();
+                let name = |out: Option<usize>| out.map_or_else(|| "Мастер".to_owned(), |bus| project.insert_name(bus));
+                track_settings_section(ui, "Выход", |ui| {
+                    setting_row(ui, "В микшере", |ui| {
+                        egui::ComboBox::from_id_salt(("mobile_track_output", lane)).width(124.0).selected_text(name(out)).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut out, None, name(None));
+                            for &bus in &buses { ui.selectable_value(&mut out, Some(bus), name(Some(bus))); }
+                        });
+                    });
+                });
+                if out != shown { project.route_track(lane, out); }
             }
             1 => {
                 let track = &mut project.arrangement.tracks[lane];

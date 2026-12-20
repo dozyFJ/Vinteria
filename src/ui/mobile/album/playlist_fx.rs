@@ -21,7 +21,7 @@ pub(in crate::ui::mobile) struct Visual {
 impl Visual {
     pub(in crate::ui::mobile) fn load(ctx: &egui::Context) -> Self {
         ctx.data(|d| d.get_temp(egui::Id::new("m_playlist_visual")))
-            .unwrap_or(Self { glow: false, shake: false, flash: false, sparks: false, pixels: false, waves: false, follow: true, strength: 0.6 })
+            .unwrap_or(Self { glow: false, shake: false, flash: false, sparks: false, pixels: false, waves: false, follow: false, strength: 0.6 })
     }
     pub(in crate::ui::mobile) fn store(self, ctx: &egui::Context) {
         ctx.data_mut(|d| {

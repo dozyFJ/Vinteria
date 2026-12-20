@@ -612,6 +612,7 @@ fn track_color(t: Track) -> Color32 {
         Track::Drums => lane_col(2),
         Track::Sampler => lane_col(6),
         Track::Prism => lane_col(4),
+        Track::Sakura => lane_col(5),
     }
 }
 
@@ -1377,7 +1378,7 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
         }
     }
     // "Ехать за курсором": the view turns along once the playhead passes the middle or jumps back
-    let follow = ui.data(|d| d.get_temp::<bool>(egui::Id::new("m_playlist_follow"))).unwrap_or(true);
+    let follow = ui.data(|d| d.get_temp::<bool>(egui::Id::new("m_playlist_follow"))).unwrap_or(false);
     if playing && follow && !ui.input(|i| i.pointer.any_down()) {
         let head = (pos_tick % total_ticks.max(1)) as f32 * tw;
         let view = (ui.available_width() - KEYW).max(1.0);
@@ -2725,7 +2726,7 @@ fn note_tab(ui: &mut Ui, st: &mut RollState, project: &mut Project, cur: usize) 
 
 fn channel_tab(ui: &mut Ui, st: &mut RollState, project: &mut Project) {
     let ch = match st.track {
-        Track::Synth | Track::Prism => crate::mixer::CH_SYNTH,
+        Track::Synth | Track::Prism | Track::Sakura => crate::mixer::CH_SYNTH,
         Track::Bass808 | Track::Sampler => crate::mixer::CH_BASS,
         Track::Wavetable => crate::mixer::CH_WT,
         Track::Analog => crate::mixer::CH_AN,

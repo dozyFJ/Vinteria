@@ -427,10 +427,14 @@ pub fn ready(source: &Arc<SampleData>, factor: f64) -> Option<Arc<SampleData>> {
 fn wanted(project: &Project) -> Vec<(Arc<SampleData>, u32)> {
     let mut list: Vec<(Arc<SampleData>, u32)> = Vec::new();
     for clip in &project.arrangement.clips {
-        let Some(factor) = factor(project, clip) else { continue };
         let Some(data) = project.audio_pool.get(clip.pattern).and_then(|sound| sound.data.as_ref()) else { continue };
-        let key = (factor * FINE).round() as u32;
-        if !list.iter().any(|(other, k)| *k == key && Arc::ptr_eq(other, data)) { list.push((Arc::clone(data), key)); }
+        let track = project.arrangement.tracks.get(clip.lane).map_or(0, |track| track.transpose);
+        // every stretch between warp markers has a speed of its own
+        for seg in clip.warp_segments(project.bpm).filter(|seg| clip.audio && seg.keep) {
+            let Some(factor) = factor_of(seg.warp, project.bpm, track + clip.pitch as i32) else { continue };
+            let key = (factor * FINE).round() as u32;
+            if !list.iter().any(|(other, k)| *k == key && Arc::ptr_eq(other, data)) { list.push((Arc::clone(data), key)); }
+        }
     }
     list
 }

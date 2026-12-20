@@ -14,7 +14,27 @@ struct Job {
     run: unsafe fn(*const (), usize),
     ctx: *const (),
     count: usize,
+    /// the caller's floating-point mode (flush denormals to zero or not): helpers compute with the same, so a job
+    /// gives the same numbers on whichever thread it runs
+    mxcsr: u32,
 }
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn get_mxcsr() -> u32 {
+    let mut mode: u32 = 0;
+    unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &mut mode, options(nostack)) };
+    mode
+}
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn set_mxcsr(mode: u32) {
+    unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &mode, options(nostack, readonly)) };
+}
+#[cfg(not(target_arch = "x86_64"))]
+fn get_mxcsr() -> u32 { 0 }
+#[cfg(not(target_arch = "x86_64"))]
+fn set_mxcsr(_: u32) {}
 
 struct Shared {
     job: AtomicPtr<Job>,
@@ -61,6 +81,10 @@ unsafe fn work(shared: &Shared, job: &Job) {
 impl Pool {
     /// `helpers` threads besides the audio thread itself
     pub fn new(helpers: usize) -> Pool {
+        // one core always stays free for the interface: the audio thread and the helpers run time-critical, and at
+        // full load (over 100%) they would otherwise take every core and the window would freeze
+        let cores = std::thread::available_parallelism().map(|c| c.get()).unwrap_or(1);
+        let helpers = if cores >= 4 { helpers.min(cores - 2) } else { helpers };
         let shared = Arc::new(Shared {
             job: AtomicPtr::new(std::ptr::null_mut()),
             next: AtomicUsize::new(0),
@@ -80,7 +104,11 @@ impl Pool {
                             shared.inside.fetch_add(1, Ordering::AcqRel);
                             let job = shared.job.load(Ordering::Acquire);
                             if !job.is_null() {
-                                unsafe { work(&shared, &*job) };
+                                let job = unsafe { &*job };
+                                let own = get_mxcsr();
+                                if own != job.mxcsr { set_mxcsr(job.mxcsr); }
+                                unsafe { work(&shared, job) };
+                                if own != job.mxcsr { set_mxcsr(own); }
                             }
                             shared.inside.fetch_sub(1, Ordering::AcqRel);
                             std::thread::park();
@@ -104,7 +132,7 @@ impl Pool {
             return;
         }
         let s = &*self.shared;
-        let mut job = Job { run, ctx, count };
+        let mut job = Job { run, ctx, count, mxcsr: get_mxcsr() };
         // a helper still finishing the last block must be out before the counters are reset
         let mut spins = 0u32;
         while s.inside.load(Ordering::Acquire) > 0 && spins < 20_000 {

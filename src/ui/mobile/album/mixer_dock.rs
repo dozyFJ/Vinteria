@@ -1,8 +1,8 @@
 //! The channel block at the bottom of the right sidebar, and the FX actions shared with the node mixer.
 use super::*;
-use crate::arrangement::TrackKind;
+
 use crate::fx::{FxKind, FxSlot};
-use crate::piano_roll::Track;
+
 
 /// Whose chain an action is for: the master, or a track by lane.
 #[derive(Clone, Copy, PartialEq)]
@@ -12,26 +12,16 @@ pub(super) enum SlotAction { Add(FxKind), Remove(usize, usize), Toggle(usize, us
 
 impl WinteriaApp {
     /// The instrument channel a track sounds on when it has no insert of its own.
-    fn track_channel(&self, lane: usize) -> Option<usize> {
-        let track = &self.project.arrangement.tracks[lane];
-        if track.kind == TrackKind::Audio { return Some(crate::mixer::CH_AUDIO); }
-        match track.instrument {
-            // a drum track is named after its drum
-            Some(Track::Drums) | None => crate::mixer::CH_NAMES.iter().position(|name| *name == track.name),
-            Some(instrument) => Some(instrument.channel()),
-        }
-    }
+    fn track_channel(&self, lane: usize) -> Option<usize> { self.project.track_channel(lane) }
 
     /// The insert a track is heard through: its own, or the one its instrument channel is sent to.
     pub(super) fn track_insert(&self, lane: usize) -> Option<usize> {
-        self.project.arrangement.tracks[lane].output
-            .or_else(|| self.track_channel(lane).and_then(|ch| self.project.channels[ch].output))
-            .filter(|&insert| insert < NUM_INSERTS)
+        self.project.track_insert(lane)
     }
 
     /// The bottom of the right sidebar, like the foot of an FL mixer strip: a three band equalizer, input and output.
     pub(in crate::ui::mobile) fn album_mixer_dock(&mut self, ui: &mut Ui) {
-        egui::TopBottomPanel::bottom("album_mixer_dock").resizable(false).exact_height(296.0)
+        egui::TopBottomPanel::bottom("album_mixer_dock").resizable(false).exact_height(212.0)
             .show_separator_line(false).frame(Frame::none()).show_inside(ui, |ui| {
                 let top = ui.cursor().top();
                 ui.painter().hline(ui.clip_rect().x_range(), top, Stroke::new(1.0, surface_edge()));
@@ -58,7 +48,10 @@ impl WinteriaApp {
         ui.data_mut(|d| d.insert_temp(master_id, master));
         ui.label(RichText::new(if master { "Мастер" } else { name.as_str() }).size(fs(11.0)).color(muted()));
 
-        let insert = if master { Some(NUM_INSERTS) } else { self.track_insert(lane) };
+        // the track's own channel only: a bus is shared, its equalizer would change every track in it
+        let insert = if master { Some(NUM_INSERTS) } else {
+            self.track_insert(lane).filter(|&i| self.project.insert_role(i) == crate::mixer::ROLE_CHANNEL)
+        };
         let chain = |project: &crate::project::Project, insert: usize| -> Option<usize> {
             let chain = if insert == NUM_INSERTS { Some(&project.master_chain) } else { project.insert_fx.get(insert) };
             chain.and_then(|chain| chain.iter().position(|slot| !slot.empty && slot.kind == FxKind::Eq3))
@@ -113,7 +106,19 @@ impl WinteriaApp {
                 let new = FxSlot::new(FxKind::Eq3);
                 let result = match at {
                     Some(insert) => plugins_ui::add_to_insert(&mut self.project, insert, &new).then_some(()).ok_or("На канале нет свободного слота"),
-                    None => plugins_ui::add_to_track(&mut self.project, lane, &new).map(|out| at = Some(out)).map_err(|_| "Нет свободного канала в микшере"),
+                    // a channel of its own for the track, playing where the track played before
+                    None => {
+                        let to = self.node_track_bus(lane);
+                        match self.node_insert_create(crate::mixer::ROLE_CHANNEL) {
+                            Some(ch) => {
+                                self.project.channels[crate::mixer::NUM_CH + ch].output = to;
+                                self.project.arrangement.tracks[lane].output = Some(ch);
+                                at = Some(ch);
+                                plugins_ui::add_to_insert(&mut self.project, ch, &new).then_some(()).ok_or("На канале нет свободного слота")
+                            }
+                            None => Err("Нет свободного канала в микшере"),
+                        }
+                    }
                 };
                 if let Err(error) = result { self.status = error.into(); at = None; }
             }
@@ -124,45 +129,8 @@ impl WinteriaApp {
             }
         }
 
-        ui.add_space(6.0);
-        let names = crate::arrangement::input_names(kind);
-        let mut chosen_input = input;
-        let shown = self.project.arrangement.tracks[lane].output;
-        let mut out = shown;
-        let bus_name = |out: Option<usize>| out.map_or_else(|| "Мастер".to_owned(), |i| format!("Шина {}", i + 1));
-        // buses that are in use, and the first free one
-        let used = |i: usize| self.project.arrangement.tracks.iter().any(|t| t.output == Some(i))
-            || self.project.insert_fx.get(i).is_some_and(|c| c.iter().any(|s| !s.empty));
-        let spare = (0..NUM_INSERTS).find(|&i| !used(i));
-        let buses: Vec<usize> = (0..NUM_INSERTS).filter(|&i| used(i) || spare == Some(i)).collect();
-        let row = |ui: &mut Ui, label: &str, add: &mut dyn FnMut(&mut Ui)| {
-            ui.horizontal(|ui| {
-                ui.add_sized(vec2(44.0, 24.0), egui::Label::new(RichText::new(label).size(fs(11.0)).color(muted())));
-                add(ui);
-            });
-        };
-        ui.add_enabled_ui(!master, |ui| {
-            row(ui, "Вход", &mut |ui| {
-                let text = if master { "—" } else { ru(names.get(chosen_input as usize).copied().unwrap_or("No Input")) };
-                egui::ComboBox::from_id_salt("album_channel_in").width(ui.available_width() - 8.0).selected_text(text).show_ui(ui, |ui| {
-                    for (index, name) in names.iter().enumerate() { ui.selectable_value(&mut chosen_input, index as u8, ru(name)); }
-                });
-            });
-            row(ui, "Выход", &mut |ui| {
-                let text = if master { "Колонки".to_owned() } else { bus_name(out) };
-                egui::ComboBox::from_id_salt("album_channel_out").width(ui.available_width() - 8.0).selected_text(text).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut out, None, bus_name(None));
-                    for &i in &buses { ui.selectable_value(&mut out, Some(i), bus_name(Some(i))); }
-                });
-            });
-        });
-        if !master && (chosen_input != input || out != shown) {
-            self.m_playlist_undo_step();
-            let track = &mut self.project.arrangement.tracks[lane];
-            track.input = chosen_input;
-            track.output = out;
-            self.publish_edits();
-        }
+        // input and output of the track are in its «Управление» and in the mixer: not repeated here
+        let _ = (kind, input);
     }
 
     pub(super) fn album_mixer_dock_action(&mut self, ctx: &egui::Context, card: Card, insert: Option<usize>, action: SlotAction) {

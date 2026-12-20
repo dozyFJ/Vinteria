@@ -13,13 +13,15 @@ pub enum Track {
     Sampler,
     /// additive synth (256 harmonics); last so saved ids of the others stay
     Prism,
+    /// Japanese instruments: koto, shamisen, shakuhachi, temple bell, taiko (after Prism for the same reason)
+    Sakura,
 }
 
 /// first MIDI pitch of the drum map
 pub const DRUM_BASE: u8 = 36;
 
 impl Track {
-    pub const ALL: [Track; 7] = [Track::Synth, Track::Bass808, Track::Wavetable, Track::Analog, Track::Drums, Track::Sampler, Track::Prism];
+    pub const ALL: [Track; 8] = [Track::Synth, Track::Bass808, Track::Wavetable, Track::Analog, Track::Drums, Track::Sampler, Track::Prism, Track::Sakura];
     pub fn channel(self) -> usize {
         match self {
             Track::Synth => crate::mixer::CH_SYNTH,
@@ -28,7 +30,7 @@ impl Track {
             Track::Analog => crate::mixer::CH_AN,
             Track::Drums => 0,
             Track::Sampler => crate::mixer::CH_BASS,
-            Track::Prism => crate::mixer::CH_SYNTH,
+            Track::Prism | Track::Sakura => crate::mixer::CH_SYNTH,
         }
     }
     pub fn name(self) -> &'static str {
@@ -40,6 +42,7 @@ impl Track {
             Track::Drums => "Drums (MIDI)",
             Track::Sampler => "808 Sampler",
             Track::Prism => "Prism",
+            Track::Sakura => "Сакура",
         }
     }
     pub fn id(self) -> u8 {

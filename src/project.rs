@@ -8,6 +8,16 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// The name of a copy: «Паттерн 2 (2)», then «(3)»… — never «copy copy». The old « copy» tails are dropped.
+pub fn copy_name(name: &str, taken: &[String]) -> String {
+    let mut base = name.trim();
+    while let Some(rest) = base.strip_suffix(" copy") { base = rest.trim_end(); }
+    if let Some((head, tail)) = base.rsplit_once(" (") {
+        if tail.strip_suffix(')').is_some_and(|n| n.parse::<u32>().is_ok()) { base = head; }
+    }
+    (2..).map(|k| format!("{base} ({k})")).find(|candidate| !taken.iter().any(|t| t == candidate)).unwrap_or_default()
+}
+
 pub const FILE_VERSION: u32 = 2;
 
 /// Decoded sample (shared, immutable).
@@ -273,7 +283,7 @@ fn decode_wav_with_limit(input: impl std::io::Read, seconds: Option<usize>) -> R
 
 /// Relative sample paths belong to the project, with a basename fallback for
 /// projects moved together with their samples. Keep legacy working-directory paths.
-fn resolve_sample_path(dir: &Path, stored: &str) -> PathBuf {
+pub(crate) fn resolve_sample_path(dir: &Path, stored: &str) -> PathBuf {
     let path = Path::new(stored);
     let relative = dir.join(path);
     if relative.is_file() {
@@ -467,6 +477,7 @@ pub struct Project {
     pub wt: WavetableParams,
     pub analog: AnalogParams,
     pub prism: PrismParams,
+    pub sakura: crate::instruments::SakuraParams,
     pub sampler: crate::instruments::sampler::SamplerParams,
     /// audio files used by clips on audio tracks
     pub audio_pool: Vec<SampleRef>,
@@ -560,6 +571,7 @@ impl Default for Project {
             wt: WavetableParams::default(),
             analog: AnalogParams::default(),
             prism: PrismParams::default(),
+            sakura: Default::default(),
             sampler: Default::default(),
             audio_pool: vec![],
             delay_beats: 0.75,
@@ -691,6 +703,85 @@ impl Project {
             if empty { self.auto_channels(); }
         }
         self.insert_roles.resize(NUM_INSERTS, ROLE_FREE);
+    }
+
+    /// A track's name as shown: the old English names of renders read short and in Russian (the file keeps them).
+    pub fn track_title(&self, lane: usize) -> String {
+        let Some(track) = self.arrangement.tracks.get(lane) else { return String::new() };
+        match track.name.as_str() {
+            "Playlist mix (render)" => "Сведение".to_owned(),
+            name => name.strip_suffix(" (render)").map_or_else(|| name.to_owned(), |base| format!("{base} · аудио")),
+        }
+    }
+
+    /// The mixer channel of a track's instrument (or the audio channel).
+    pub fn track_channel(&self, lane: usize) -> Option<usize> {
+        let track = self.arrangement.tracks.get(lane)?;
+        if track.kind == crate::arrangement::TrackKind::Audio { return Some(crate::mixer::CH_AUDIO); }
+        match track.instrument {
+            // a drum track is named after its drum
+            Some(Track::Drums) | None => crate::mixer::CH_NAMES.iter().position(|name| *name == track.name),
+            Some(instrument) => Some(instrument.channel()),
+        }
+    }
+
+    /// The insert a track is heard through: its own, or the one its instrument channel is sent to.
+    pub fn track_insert(&self, lane: usize) -> Option<usize> {
+        self.arrangement.tracks.get(lane)?.output
+            .or_else(|| self.track_channel(lane).and_then(|ch| self.channels[ch].output))
+            .filter(|&insert| insert < NUM_INSERTS)
+    }
+
+    /// Where a track's sound ends up: a bus, or None for the master. Its own (hidden) channel is passed through.
+    pub fn track_bus(&self, lane: usize) -> Option<usize> {
+        use crate::mixer::ROLE_BUS;
+        let insert = self.track_insert(lane)?;
+        match self.insert_role(insert) {
+            ROLE_BUS => Some(insert),
+            _ => crate::mixer::insert_target(&self.channels, insert).filter(|&to| self.insert_role(to) == ROLE_BUS),
+        }
+    }
+
+    /// The name an insert has in the mixer: «Шина n» or «Канал n», counted among its kind.
+    pub fn insert_name(&self, insert: usize) -> String {
+        let role = self.insert_role(insert);
+        let n = (0..insert).filter(|&k| self.insert_role(k) == role).count() + 1;
+        if role == crate::mixer::ROLE_BUS { format!("Шина {n}") } else { format!("Канал {n}") }
+    }
+
+    /// Takes a free insert for a new channel or bus.
+    pub fn insert_create(&mut self, role: u8) -> Option<usize> {
+        use crate::mixer::{NUM_CH, ROLE_CHANNEL, ROLE_FREE};
+        self.insert_roles.resize(NUM_INSERTS, ROLE_FREE);
+        let insert = (0..NUM_INSERTS).find(|&k| self.insert_role(k) == ROLE_FREE)?;
+        let bus = if role == ROLE_CHANNEL { self.default_bus() } else { None };
+        self.insert_roles[insert] = role;
+        let strip = &mut self.channels[NUM_CH + insert];
+        strip.output = bus;
+        strip.volume = 1.0;
+        Some(insert)
+    }
+
+    /// Sends a track into a bus (or the master). The track keeps a channel of its own behind the scenes, so the
+    /// effects put on the track stay the track's and do not land on the whole bus. False if nothing changed.
+    pub fn route_track(&mut self, lane: usize, to: Option<usize>) -> bool {
+        use crate::mixer::{NUM_CH, ROLE_CHANNEL};
+        let lanes = self.arrangement.tracks.len();
+        if lane >= lanes || self.track_bus(lane) == to { return false; }
+        let own = self.track_insert(lane).filter(|&i| self.insert_role(i) == ROLE_CHANNEL);
+        let shared = own.is_some_and(|ch| (0..lanes).filter(|&l| self.track_insert(l) == Some(ch)).count() > 1);
+        match own {
+            Some(ch) if !shared => self.channels[NUM_CH + ch].output = to,
+            _ if to.is_none() && own.is_none() => self.arrangement.tracks[lane].output = None,
+            _ => match self.insert_create(ROLE_CHANNEL) {
+                Some(ch) => {
+                    self.channels[NUM_CH + ch].output = to;
+                    self.arrangement.tracks[lane].output = Some(ch);
+                }
+                None => self.arrangement.tracks[lane].output = to,
+            },
+        }
+        true
     }
 
     /// The bus a new channel plays into: the first one there is.
@@ -845,7 +936,7 @@ impl Project {
     pub fn new_scene(&mut self) {
         self.stash_scene();
         let n = self.pattern_count() + 1;
-        self.scenes.push(Scene { name: format!("Pattern {n}"), arrangement: Arrangement { tracks: Arrangement::starter_tracks(), clips: vec![], groups: vec![] }, main: false });
+        self.scenes.push(Scene { name: format!("Паттерн {n}"), arrangement: Arrangement { tracks: Arrangement::starter_tracks(), clips: vec![], groups: vec![] }, main: false });
         self.activate_scene(self.scenes.len() - 1);
     }
 
@@ -861,7 +952,8 @@ impl Project {
                 Some(&i) => i,
                 None => {
                     let mut q = self.patterns[c.pattern].clone();
-                    q.name = format!("{} copy", q.name);
+                    let taken: Vec<String> = self.patterns.iter().map(|p| p.name.clone()).collect();
+                    q.name = copy_name(&q.name, &taken);
                     self.patterns.push(q);
                     map.insert(c.pattern, self.patterns.len() - 1);
                     self.patterns.len() - 1
@@ -869,7 +961,8 @@ impl Project {
             };
             c.pattern = ni;
         }
-        let name = format!("{} copy", self.scenes[self.active_scene].name);
+        let taken: Vec<String> = self.scenes.iter().map(|scene| scene.name.clone()).collect();
+        let name = copy_name(&self.scenes[self.active_scene].name, &taken);
         self.stash_scene();
         self.scenes.push(Scene { name, arrangement: arr, main: false });
         self.activate_scene(self.scenes.len() - 1);
@@ -994,6 +1087,8 @@ impl Project {
         let heard = clip.len as f64 * self.clip_speed(&clip);
         let speed = self.clip_speed(&Clip { keep, ..clip });
         self.arrangement.clips[index].keep = keep;
+        // warp markers stretch at the project's tempo: a clip that plays at its own speed has none
+        if !keep { self.arrangement.clips[index].marks.clear(); }
         self.arrangement.clips[index].len = self.free_length(index, (heard / speed).round().max(1.0) as u32);
     }
 
@@ -1005,6 +1100,7 @@ impl Project {
         let ratio = tempo as f64 / clip.warp.max(1.0) as f64;
         self.arrangement.clips[index].warp = tempo;
         self.arrangement.clips[index].offset = (clip.offset as f64 * ratio).round() as u32;
+        self.arrangement.clips[index].marks.clear();
         self.arrangement.clips[index].len = self.free_length(index, (clip.len as f64 * ratio).round().max(1.0) as u32);
     }
 
@@ -1018,7 +1114,7 @@ impl Project {
         if !(0.125..=8.0).contains(&speed) { return Err("Слишком сильно: звук растягивается и сжимается не больше чем в 8 раз".into()); }
         let tempo = self.bpm.max(20.0) as f64 / speed;
         self.arrangement.clips[index] = Clip { keep: true, warp: tempo as f32, offset: (clip.offset as f64 * tempo / clip.warp.max(1.0) as f64).round() as u32,
-            fade_in: clip.fade_in.min(len), fade_out: clip.fade_out.min(len), ..edited };
+            fade_in: clip.fade_in.min(len), fade_out: clip.fade_out.min(len), marks: Default::default(), ..edited };
         Ok(())
     }
 
@@ -1164,9 +1260,9 @@ impl Project {
     /// Every track with a built-in synth gets a copy of the project-level settings of that synth the first time it is seen, so
     /// from then on each track edits (and plays) its own plugin. Old projects and templates are converted here too.
     pub fn adopt_track_params(&mut self) {
-        let (synth, bass, wt, analog, prism) = (self.synth.clone(), self.bass.clone(), self.wt.clone(), self.analog.clone(), self.prism.clone());
+        let (synth, bass, wt, analog, prism, sakura) = (self.synth.clone(), self.bass.clone(), self.wt.clone(), self.analog.clone(), self.prism.clone(), self.sakura.clone());
         for t in self.arrangement.tracks.iter_mut() {
-            let engine = matches!(t.instrument, Some(Track::Synth | Track::Bass808 | Track::Wavetable | Track::Analog | Track::Prism));
+            let engine = matches!(t.instrument, Some(Track::Synth | Track::Bass808 | Track::Wavetable | Track::Analog | Track::Prism | Track::Sakura));
             if engine && !t.snd.own {
                 t.snd.own = true;
                 t.snd.synth = synth.clone();
@@ -1174,6 +1270,7 @@ impl Project {
                 t.snd.wt = wt.clone();
                 t.snd.analog = analog.clone();
                 t.snd.prism = prism.clone();
+                t.snd.sakura = sakura.clone();
             }
         }
     }
@@ -1267,7 +1364,8 @@ impl Project {
 
     pub fn duplicate_pattern(&mut self) {
         let mut p = self.patterns[self.current_pattern].clone();
-        p.name = format!("{} copy", p.name);
+        let taken: Vec<String> = self.patterns.iter().map(|p| p.name.clone()).collect();
+        p.name = copy_name(&p.name, &taken);
         self.patterns.push(p);
         self.current_pattern = self.patterns.len() - 1;
     }

@@ -276,6 +276,11 @@ impl Marks {
     fn save(&self) { let _ = std::fs::write(MARKS_FILE, self.text()); }
 }
 
+/// The folders on the left of the gallery (off: the gallery keeps one wide grid).
+const SHOW_FOLDERS: bool = false;
+
+const ACCOUNT_DRAWER: &str = "album_account_drawer";
+
 const MARKS_FILE: &str = "gallery_marks.txt";
 
 fn marks() -> &'static Mutex<Marks> {
@@ -396,6 +401,89 @@ impl WinteriaApp {
         if stop { self.album_stop_preview(); }
     }
 
+    /// The account sidebar of the gallery: slides in from the left with the picture, the name and what the program offers.
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    fn album_account_drawer(&mut self, ctx: &egui::Context) {
+        let id = egui::Id::new(ACCOUNT_DRAWER);
+        let open = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        let shown = slide_progress(ctx, id.with("slide"), open, 0.16);
+        if shown <= 0.0 { return; }
+        let Some(p) = crate::google_auth::profile() else {
+            ctx.data_mut(|d| d.insert_temp(id, false));
+            return;
+        };
+        let screen = ctx.screen_rect();
+        let width = (screen.width() * 0.8).min(320.0);
+        let mut close = open && esc_layer(ctx, id);
+        egui::Area::new(id.with("scrim")).order(egui::Order::Middle).fixed_pos(screen.min).movable(false).show(ctx, |ui| {
+            let (rect, hit) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha((145.0 * shown) as u8));
+            close |= hit.clicked();
+        });
+        egui::Area::new(id.with("area")).order(egui::Order::Foreground).movable(false).constrain(false)
+            .fixed_pos(pos2(screen.left() - (1.0 - shown) * width, screen.top())).show(ctx, |ui| {
+                let corners = egui::Rounding { ne: 18.0, se: 18.0, ..Default::default() };
+                Frame::none().fill(surface_fill()).stroke(Stroke::new(1.0, surface_edge())).rounding(corners)
+                    .inner_margin(Margin::symmetric(12.0, 14.0)).show(ui, |ui| {
+                        mobile_visuals(ui);
+                        let content = (width - 26.0).max(1.0);
+                        ui.set_width(content);
+                        ui.set_min_height((screen.height() - 28.0).max(1.0));
+                        ui.horizontal(|ui| {
+                            crate::ui::mobile::account_avatar(ui, &p, 52.0);
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.add_space(4.0);
+                                let name = if p.name.is_empty() { p.email.clone() } else { p.name.clone() };
+                                ui.add(egui::Label::new(RichText::new(name).size(fs(17.0)).strong().color(ink())).truncate());
+                                let sub = if p.email.is_empty() { "Локальная запись".to_string() } else { p.email.clone() };
+                                ui.add(egui::Label::new(RichText::new(sub).size(fs(12.0)).color(muted())).truncate());
+                            });
+                        });
+                        ui.add_space(10.0);
+                        ui.separator();
+                        if drawer_row(ui, Icon::Wave, "Звук и MIDI", false).clicked() { self.show_audio = true; close = true; }
+                        let light = theme::ocean_light();
+                        if drawer_row(ui, Icon::Settings, if light { "Тёмная тема" } else { "Светлая тема" }, false).clicked() {
+                            theme::set_ocean_light(!light);
+                            theme::apply_visuals(ctx);
+                        }
+                        if drawer_row(ui, Icon::Repeat, &self.album_update_label(ctx), false).clicked() { self.album_update_click(); }
+                        let auto = crate::updater::auto_enabled();
+                        if drawer_row(ui, Icon::Settings, if auto { "Автообновление: вкл · выключить" } else { "Автообновление: выкл · включить" }, !auto).clicked() {
+                            crate::updater::set_auto(!auto);
+                        }
+                        ui.separator();
+                        if !p.email.is_empty() {
+                            if crate::google_auth::can_sync() {
+                                let busy = crate::cloud::busy();
+                                if drawer_row(ui, Icon::Repeat, if busy { "Синхронизирую с Google Диском…" } else { "Синхронизировать с Google Диском" }, busy).clicked() && !busy {
+                                    crate::cloud::sync_now();
+                                    self.hub_cache = None;
+                                }
+                                let said = crate::cloud::message();
+                                if !said.is_empty() {
+                                    ui.label(RichText::new(said).size(fs(11.5)).color(muted()));
+                                }
+                            } else if drawer_row(ui, Icon::Repeat, "Включить синхронизацию с Диском (войти заново)", false).clicked() {
+                                crate::google_auth::sign_out();
+                                crate::google_auth::sign_in();
+                                close = true;
+                            }
+                            ui.separator();
+                        }
+                        if drawer_row(ui, Icon::Exit, "Выйти из аккаунта", false).clicked() {
+                            crate::google_auth::sign_out();
+                            close = true;
+                        }
+                    });
+            });
+        if close {
+            ctx.data_mut(|d| d.insert_temp(id, false));
+            ctx.request_repaint();
+        }
+    }
+
     pub(in crate::ui) fn album_home(&mut self, ctx: &egui::Context) {
         let error_id = egui::Id::new("m_project_save_error");
         let search_id = egui::Id::new("album_home_search");
@@ -414,16 +502,25 @@ impl WinteriaApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let new = egui::Button::new(RichText::new("+  Новый проект").color(on_accent())).fill(p_accent());
                         create = ui.add(new).clicked();
+                        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+                        if account_button(ui) { ctx.data_mut(|d| d.insert_temp(egui::Id::new(ACCOUNT_DRAWER), true)); }
                         if ui.button("Открыть файл…").on_hover_text("Ctrl+O").clicked() {
                             let before = self.path.clone();
                             self.open_project();
                             if self.path.is_some() && self.path != before { self.m_open_studio(SEC_PLAYLIST); }
                         }
-                        if ui.button("Звук и MIDI").clicked() { self.show_audio = true; }
-                        let light = theme::ocean_light();
-                        if ui.button(if light { "🌙" } else { "☀" }).on_hover_text(if light { "Тёмный океан" } else { "Светлый океан" }).clicked() {
-                            theme::set_ocean_light(!light);
-                            theme::apply_visuals(ctx);
+                        // signed in, sound and the theme are in the account menu (the pill on the left)
+                        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+                        let in_menu = crate::google_auth::profile().is_some();
+                        #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+                        let in_menu = false;
+                        if !in_menu {
+                            if ui.button("Звук и MIDI").clicked() { self.show_audio = true; }
+                            let light = theme::ocean_light();
+                            if ui.button(if light { "🌙" } else { "☀" }).on_hover_text(if light { "Тёмный океан" } else { "Светлый океан" }).clicked() {
+                                theme::set_ocean_light(!light);
+                                theme::apply_visuals(ctx);
+                            }
                         }
                         // the project that is still open
                         if self.path.is_some() || !self.project.arrangement.clips.is_empty() {
@@ -437,12 +534,16 @@ impl WinteriaApp {
                 });
             });
         ctx.data_mut(|d| d.insert_temp(search_id, search.clone()));
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        self.album_account_drawer(ctx);
 
         self.album_follow_preview(ctx);
         let projects = !matches!(self.m_sec, SEC_TEMPLATES | SEC_BACKUPS);
         let folder_id = egui::Id::new(FOLDER_SELECTED);
         let selected_folder = if projects { ctx.data(|d| d.get_temp::<usize>(folder_id)).filter(|&index| index != usize::MAX) } else { None };
         let selected_folder = selected_folder.filter(|&index| marks().lock().is_ok_and(|marks| index < marks.folders.len()));
+        // the folder sidebar is gone from the gallery: every project shows in the tabs again
+        let selected_folder = selected_folder.filter(|_| SHOW_FOLDERS);
         let group_id = egui::Id::new("album_home_grouping");
         let mut grouping = ctx.data(|d| d.get_temp::<u8>(group_id)).unwrap_or(0).min(3);
         let tab_id = egui::Id::new("album_home_tab");
@@ -483,7 +584,7 @@ impl WinteriaApp {
         }
 
         // the folders stand on the left of the projects
-        let folder_acts = if projects { folder_panel(ctx, selected_folder) } else { Vec::new() };
+        let folder_acts = if projects && SHOW_FOLDERS { folder_panel(ctx, selected_folder) } else { Vec::new() };
         if let Some(pl) = egui::DragAndDrop::payload::<ProjectDrag>(ctx) {
             if let Some(point) = ctx.pointer_interact_pos() {
                 let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("album_project_drag")));
@@ -494,6 +595,14 @@ impl WinteriaApp {
             }
         }
 
+        // Google Drive: the gallery's projects are what syncs; a round starts in the background when one is due
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        if crate::google_auth::can_sync() {
+            let list: Vec<PathBuf> = self.hub_cache.get_or_insert_with(|| hub_projects(&self.recent)).iter().map(|(path, ..)| path.clone()).collect();
+            crate::cloud::set_projects(list, &crate::ui::hub_dir());
+            crate::cloud::tick();
+            if crate::cloud::busy() { ctx.request_repaint_after(std::time::Duration::from_millis(500)); }
+        }
         let wanted = search.trim().to_lowercase();
         let name_of = |path: &Path| path.file_stem().map_or_else(|| "Проект".to_owned(), |name| name.to_string_lossy().into_owned());
         let mut cards: Vec<Card> = match self.m_sec {
@@ -521,7 +630,7 @@ impl WinteriaApp {
         } else if projects && (wanted.is_empty() || tab != 0) {
             if let Ok(marks) = marks().lock() {
                 cards.retain(|card| match &card.pick {
-                    Pick::Project(path) => match tab { 1 => marks.pins.contains(path), 2 => marks.likes.contains(path), _ => !marks.pins.contains(path) && marks.album_of(path).is_none() && marks.folder_of(path).is_none() },
+                    Pick::Project(path) => match tab { 1 => marks.pins.contains(path), 2 => marks.likes.contains(path), _ => !marks.pins.contains(path) && marks.album_of(path).is_none() && (!SHOW_FOLDERS || marks.folder_of(path).is_none()) },
                     _ => true,
                 });
             }
@@ -699,6 +808,18 @@ impl WinteriaApp {
                 marks.save();
             },
             Some((Act::Listen, path)) => { self.status.clear(); self.album_toggle_preview(ctx, &path); }
+            #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+            Some((Act::Pack, path)) => {
+                let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Проект".into());
+                if let Some(out) = rfd::FileDialog::new().add_filter("Winteria: проект со звуками (*.wpack)", &[crate::pack::EXT])
+                    .set_file_name(format!("{stem}.{}", crate::pack::EXT)).save_file() {
+                    self.status = match crate::pack::pack(&path, &out) {
+                        Ok((n, missing)) if missing.is_empty() => format!("Упаковано со звуками ({n}): {}", out.display()),
+                        Ok((n, missing)) => format!("Упаковано ({n} звуков), не найдены: {}", missing.join(", ")),
+                        Err(e) => format!("Не удалось упаковать: {e}"),
+                    };
+                }
+            }
             _ => {}
         }
 
@@ -745,6 +866,7 @@ fn draw_folder(p: &egui::Painter, c: Pos2, color: Color32) {
 }
 
 /// The folders on the left of the gallery: drop a project on one, press it to see what is inside, right-click for more.
+#[allow(dead_code)]
 fn folder_panel(ctx: &egui::Context, selected: Option<usize>) -> Vec<FolderAct> {
     let snapshot = marks().lock().map(|marks| marks.clone()).unwrap_or_default();
     let mut acts = Vec::new();
@@ -889,7 +1011,7 @@ fn folder_bento(ui: &mut Ui, area: Rect, items: &[PathBuf], folder: usize) {
 }
 
 /// What was pressed on a card.
-enum Act { Open, Pin, Like, Listen, Album(Option<usize>) }
+enum Act { Open, Pin, Like, Listen, Album(Option<usize>), Pack }
 
 enum AlbumEdit { Rename(String), Delete }
 
@@ -1038,10 +1160,28 @@ fn project_card(ui: &mut Ui, rect: Rect, card: &Card) -> Option<Act> {
         None => {}
     }
     if hover > 0.0 { p.rect_stroke(rect, rr(11.0), Stroke::new(1.5, p_accent().gamma_multiply(hover))); }
+    // a synced project carries a small cloud in the corner of its picture: done, busy or failed
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    if let Some(mark) = file.and_then(|path| crate::cloud::mark(path)) {
+        let c = pos2(picture.left() + 58.0, picture.top() + 23.0);
+        let color = match mark { crate::cloud::Mark::Synced => p_accent(), crate::cloud::Mark::Busy => muted(), crate::cloud::Mark::Failed => RED };
+        for (dx, dy, r) in [(-5.0, 1.5, 4.5), (0.0, -1.5, 6.0), (5.5, 1.5, 4.5)] { p.circle_filled(c + vec2(dx, dy), r, color); }
+        p.rect_filled(Rect::from_min_max(c + vec2(-9.5, 1.5), c + vec2(10.0, 6.0)), 2.0, color);
+        let _ = ui.interact(Rect::from_center_size(c, vec2(22.0, 16.0)), egui::Id::new(("cloud_mark", &card.name, card.accent)), Sense::hover())
+            .on_hover_text(match mark { crate::cloud::Mark::Synced => "На Google Диске", crate::cloud::Mark::Busy => "Синхронизирую…", crate::cloud::Mark::Failed => "Не синхронизировалось: см. меню аккаунта" });
+    }
     let text = Rect::from_min_max(pos2(rect.left() + 12.0, rect.bottom() - 50.0), pos2(rect.right() - 10.0, rect.bottom()));
     fit_label(&p, text, text.top() + 16.0, &card.name, ink(), fs(14.0));
     info.push_str(&card.time.map_or_else(|| "Шаблон".to_owned(), ago));
     fit_label(&p, text, text.top() + 35.0, &info, muted(), fs(12.0));
+    if project {
+        hit.clone().context_menu(|ui| {
+            if ui.button("Упаковать со звуками…").on_hover_text("Один файл .wpack: проект и все его звуки. Откроется на любом ПК").clicked() {
+                act = Some(Act::Pack);
+                ui.close_menu();
+            }
+        });
+    }
     let clicked = hit.on_hover_text(&card.name).clicked();
     if let Some(path) = file {
         let size = vec2(34.0, 34.0);
@@ -1100,6 +1240,59 @@ fn project_card(ui: &mut Ui, rect: Rect, card: &Card) -> Option<Act> {
     }
     if clicked && act.is_none() { act = Some(Act::Open); }
     act
+}
+
+
+/// "Войти" left of "Новый проект": a Google account or a local one (only a name, kept on this computer).
+/// Signed in, it shows the round picture and the name, with "Выйти" in its menu.
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+fn account_button(ui: &mut Ui) -> bool {
+    use crate::google_auth::{self as auth, Status};
+    if let Some(p) = auth::profile() {
+        // a pill: the round picture in a ring and the name; it opens the account sidebar on the left
+        let name = if p.name.is_empty() { p.email.clone() } else { p.name.clone() };
+        let font = FontId::proportional(fs(13.5));
+        let text_w = ui.fonts(|f| f.layout_no_wrap(name.clone(), font.clone(), ink()).size().x).min(160.0);
+        let size = vec2(6.0 + 28.0 + 8.0 + text_w + 14.0, 36.0);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let hover = response.hovered();
+        let painter = ui.painter().clone();
+        painter.rect(rect, rect.height() / 2.0, if hover { ink().gamma_multiply(0.10) } else { ink().gamma_multiply(0.06) }, Stroke::new(1.0, ink().gamma_multiply(0.18)));
+        let c = rect.left_center() + vec2(6.0 + 14.0, 0.0);
+        let mut avatar = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(c, vec2(26.0, 26.0))));
+        crate::ui::mobile::account_avatar(&mut avatar, &p, 26.0);
+        painter.circle_stroke(c, 14.5, Stroke::new(1.5, p_accent()));
+        let galley = ui.fonts(|f| f.layout_no_wrap(name.clone(), font.clone(), ink()));
+        let clip = Rect::from_min_max(pos2(c.x + 22.0, rect.top()), pos2(rect.right() - 10.0, rect.bottom()));
+        painter.with_clip_rect(clip).galley(pos2(clip.left(), rect.center().y - galley.size().y / 2.0), galley, ink());
+        return response.on_hover_text("Аккаунт").clicked();
+    }
+    let name_id = egui::Id::new("album_local_account_name");
+    let waiting = auth::status() == Status::Waiting;
+    if waiting { ui.ctx().request_repaint_after(std::time::Duration::from_millis(300)); }
+    ui.menu_button(if waiting { "Жду Google…" } else { "Войти ▾" }, |ui| {
+        ui.set_min_width(240.0);
+        let google = auth::configured();
+        if ui.add_enabled(google && !waiting, egui::Button::new("Аккаунт Google")).on_disabled_hover_text(if google { "Уже жду ответа от Google" } else { "В этой сборке нет ключа Google" }).clicked() {
+            auth::sign_in();
+            ui.close_menu();
+        }
+        if let Status::Failed(e) = auth::status() {
+            ui.label(RichText::new(format!("Не вышло: {e}")).size(fs(11.5)).color(RED));
+        }
+        ui.separator();
+        ui.label(RichText::new("Локальная запись: только имя, без интернета").size(fs(12.0)).color(muted()));
+        let mut name = ui.data(|d| d.get_temp::<String>(name_id)).unwrap_or_default();
+        let field = ui.add(egui::TextEdit::singleline(&mut name).hint_text("Твоё имя").desired_width(220.0));
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.data_mut(|d| d.insert_temp(name_id, name.clone()));
+        if (ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Создать локальную запись")).clicked() || enter) && !name.trim().is_empty() {
+            auth::sign_in_local(name.trim());
+            ui.data_mut(|d| d.remove::<String>(name_id));
+            ui.close_menu();
+        }
+    });
+    false
 }
 
 #[cfg(test)]

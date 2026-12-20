@@ -176,7 +176,7 @@ pub(super) fn ru(text: &str) -> &str {
         "every beat" => "каждая доля",
         "every 1/8" => "каждая 1/8",
         "every 1/16" => "каждая 1/16",
-        "Repeat" => "Повторить клип",
+        "Repeat" => "Повторить",
         "the selected clips play longer: MIDI loops its notes, audio is copied (Ctrl+R = x2)" => "клипы звучат дольше: MIDI зацикливается, аудио копируется (Ctrl+R = x2)",
         "Clip no longer exists" => "Клипа уже нет",
         "Not enough room: move the next clip first" => "Мало места: сначала сдвинь следующий клип",

@@ -435,7 +435,8 @@ pub enum FxRun {
     Reverb(Box<Reverb>),
     Delay(Box<StereoDelay>),
     Chorus(Box<ChorusFx>),
-    Dist([f32; 2]),
+    /// tone low-pass state and the 2x oversampler, per channel
+    Dist([f32; 2], [crate::effects::Os2; 2]),
     Dyn(Box<dyn Stereo>),
 }
 
@@ -448,9 +449,9 @@ impl FxRun {
             FxKind::Reverb => FxRun::Reverb(Box::new(Reverb::new(sr))),
             FxKind::Delay => FxRun::Delay(Box::new(StereoDelay::new(sr))),
             FxKind::Chorus => FxRun::Chorus(Box::new(ChorusFx::new(sr))),
-            FxKind::Distortion => FxRun::Dist([0.0; 2]),
+            FxKind::Distortion => FxRun::Dist([0.0; 2], [crate::effects::Os2::new(); 2]),
             FxKind::Limiter => FxRun::Dyn(Box::new(ext::Limit::new())),
-            FxKind::Clipper => FxRun::Dyn(Box::new(ext::Clip)),
+            FxKind::Clipper => FxRun::Dyn(Box::new(ext::Clip::new())),
             FxKind::Saturator => FxRun::Dyn(Box::new(ext::Saturator::new())),
             FxKind::Bitcrusher => FxRun::Dyn(Box::new(ext::Crusher::new())),
             FxKind::Flanger => FxRun::Dyn(Box::new(ext::Flanger::new(sr))),
@@ -501,6 +502,12 @@ impl FxChain {
         }
         self.runs = slots.iter().map(|s| (s.kind, FxRun::for_slot(s, sr))).collect();
         self.plugins = slots.iter().map(|s| s.plugin.clone()).collect();
+    }
+
+    /// How many samples late this chain's sound comes out (only its switched-on slots play).
+    pub fn latency(&self, slots: &[FxSlot]) -> u32 {
+        self.runs.iter().zip(slots).filter(|(_, slot)| !slot.empty && slot.on)
+            .map(|((_, run), _)| if let FxRun::Dyn(d) = run { d.latency() } else { 0 }).sum()
     }
 
     #[inline]
@@ -585,14 +592,14 @@ impl FxChain {
                     l = x;
                     r = y;
                 }
-                FxRun::Dist(lp) => {
+                FxRun::Dist(lp, os) => {
                     let drive = 1.0 + p[0].clamp(0.0, 1.0) * 29.0;
                     let a = 1.0 - (-TAU * p[1] / sr).exp();
                     let mix = p[2].clamp(0.0, 1.0);
                     let gain = 10f32.powf(p[3] / 20.0);
                     let mut out = [l, r];
                     for (ch, x) in [l, r].into_iter().enumerate() {
-                        let y = saturate(x, drive);
+                        let (y, x) = os[ch].run(x, |v| saturate(v, drive));
                         lp[ch] += a * (y - lp[ch]);
                         out[ch] = (x * (1.0 - mix) + lp[ch] * mix) * gain;
                     }
