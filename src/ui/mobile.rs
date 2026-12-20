@@ -4364,7 +4364,7 @@ impl WinteriaApp {
                 bar_offset = Some((offset + body.drag_delta().x * px_to_content).clamp(0.0, (content_w - grid_w).max(0.0)));
             } else if right.dragged() || left.dragged() {
                 let dx = if right.dragged() { right.drag_delta().x } else { -left.drag_delta().x };
-                let new_w = (thumb_w + dx).clamp(24.0, track.width());
+                let new_w = (thumb_w + dx).clamp(24.0, track.width().max(24.0));
                 let new_step = (grid_w / (new_w / track.width() * steps as f32)).clamp(8.0, 72.0);
                 bar_step = Some(new_step);
                 // keep the opposite end where it is
@@ -7215,12 +7215,6 @@ impl WinteriaApp {
         if self.project.arrangement.tracks.get(lane).is_some_and(|track| track.playlist_locked) {
             return;
         }
-        if let browser::DragItem::Sample(path) = item {
-            if self.project.arrangement.tracks.get(lane).is_some_and(|track| track.kind == crate::arrangement::TrackKind::Midi) {
-                self.m_assign_midi_sample(path, lane, Some(tick));
-                return;
-            }
-        }
         self.lib.message.clear();
         let bpm = self.project.bpm;
         let before = self.project.arrangement.clips.len();
@@ -7925,11 +7919,19 @@ impl WinteriaApp {
                 if glow > 0.0 { ui.ctx().request_repaint(); }
                 (new.2, glow)
             } else { (usize::MAX, 0.0) };
+            // only the clips on screen are laid out and drawn (a song can hold thousands); a selected clip or the one
+            // being dragged stays live even off screen
+            let visible = ui.clip_rect().expand(24.0);
+            let dragged = ui.ctx().dragged_id();
             for (i, c) in self.project.arrangement.clips.iter().enumerate() {
                 let Some(row) = track_rows.get(c.lane).copied().flatten() else { continue; };
                 let x0 = gx + c.start as f32 / TICKS_PER_BAR as f32 * bar_w;
                 let w = (c.len as f32 / TICKS_PER_BAR as f32 * bar_w).max(6.0);
                 let hit = Rect::from_min_size(pos2(x0, gy + row as f32 * lane_h), vec2(w, lane_h));
+                if !hit.intersects(visible) && self.arr.sel_clip != Some(i) && !self.arr.sel.contains(&i)
+                    && dragged.is_none_or(|id| id != resp.id.with(("clip", i))) {
+                    continue;
+                }
                 let r = hit.shrink2(if tracks_on_left { vec2(1.0, 3.0) } else { vec2(1.5, 5.0) });
                 // the right edge is a handle of its own: drag it to make the clip longer or shorter
                 let edge_w = (w * 0.36).clamp(5.0, 18.0).min(w * 0.6);
@@ -9158,6 +9160,9 @@ impl WinteriaApp {
             self.arr.sel.clear();
             return;
         }
+        // the release that ends a drag from the Browser is not also a tap on the grid (it put an empty MIDI clip there
+        // and opened its Piano Roll)
+        let selection = if dropped_item.is_some() { None } else { selection };
         if let Some((item, lane, tick)) = dropped_item {
             self.m_drop_browser_item(&item, lane, tick);
         }
@@ -9673,7 +9678,7 @@ impl WinteriaApp {
             self.arr.sel_clip = Some(index);
             self.arr.sel.clear();
         }
-        if let Some((lane, tick)) = create.filter(|&(lane, _)| !self.project.arrangement.tracks[lane].playlist_locked) {
+        if let Some((lane, tick)) = create.filter(|&(lane, _)| item_drop.is_none() && !self.project.arrangement.tracks[lane].playlist_locked) {
             self.arr.sel_lane = lane;
             self.arr.sel_clip = None;
             self.arr.sel.clear();

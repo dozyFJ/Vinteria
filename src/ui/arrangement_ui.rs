@@ -2732,7 +2732,8 @@ pub(super) fn paint_clip(p: &egui::Painter, r: Rect, project: &Project, c: &Clip
         let big = album && pat.notes.is_empty() && !used.is_empty();
         if big {
             let row_h = body.height() / used.len() as f32;
-            let tall = (row_h - 1.0).clamp(2.0, body.height() * 0.6);
+            // a clip squeezed to a few pixels: the cap can fall under the floor (clamp then panicked)
+            let tall = (row_h - 1.0).min(body.height() * 0.6).max(2.0);
             let wide = (px_per_tick * (PPQ / 4) as f32 * 0.6).clamp(2.0, 4.0);
             for (row, &lane) in used.iter().enumerate() {
                 let y = body.top() + row_h * (row as f32 + 0.5);
@@ -2941,12 +2942,13 @@ pub(super) fn drop_item(project: &mut Project, lib: &mut Library, item: &DragIte
             Some(lane)
         }
         DragItem::Sample(path) => {
-            // a sound dropped on a MIDI track becomes that track's instrument; on anything else it is an audio clip
-            if lane < project.arrangement.tracks.len() && project.arrangement.kind(lane) == TrackKind::Midi {
-                lib.assign_track_sampler(project, lane, path);
-                return Some(lane);
-            }
-            let lane = resolve_lane(project, lane, TrackKind::Audio, &name)?;
+            // a sound dropped on a MIDI track lies on that very track as an audio clip: no sampler, the track's
+            // instrument stays; anywhere else it goes to an audio track
+            let lane = if lane < project.arrangement.tracks.len() && project.arrangement.kind(lane) == TrackKind::Midi {
+                lane
+            } else {
+                resolve_lane(project, lane, TrackKind::Audio, &name)?
+            };
             place_audio(project, lib, path, lane, start, bpm);
             Some(lane)
         }
@@ -3015,7 +3017,9 @@ fn place_audio(project: &mut Project, lib: &mut Library, path: &std::path::Path,
     let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let sample = project.pool_index(&name, &path.to_string_lossy(), data);
     match place_audio_from_pool(project, sample, lane, start, bpm) {
-        Ok(_) => project.arrangement.tracks[lane].audio_brush = Some(sample),
+        // the pencil of an audio track paints this sound next; a MIDI track's pencil keeps drawing notes
+        Ok(_) if project.arrangement.kind(lane) == TrackKind::Audio => project.arrangement.tracks[lane].audio_brush = Some(sample),
+        Ok(_) => {}
         Err(error) => lib.message = error.into(),
     }
 }
@@ -3062,6 +3066,24 @@ mod tests {
         let pi = p.patterns.len() - 1;
         p.arrangement.clips.push(Clip::bars(pi, 0, 0, bars, false));
         p
+    }
+
+    #[test]
+    fn sound_dropped_on_midi_track_stays_on_it() {
+        let wav = std::path::Path::new("C:/Temp/claude/s/166016783606/scratchpad/guitest/samples/Factory Kick.wav");
+        if !wav.exists() { return; }
+        let mut p = Project::default();
+        p.arrangement.add_track(TrackKind::Midi);
+        let midi = p.arrangement.tracks.len() - 1;
+        let tracks = p.arrangement.tracks.len();
+        let before = p.arrangement.tracks[midi].instrument;
+        let mut lib = Library::new();
+        let lane = drop_item(&mut p, &mut lib, &DragItem::Sample(wav.to_path_buf()), midi, 0, 140.0);
+        eprintln!("lane={lane:?} midi={midi} msg={} tracks {tracks}->{}", lib.message, p.arrangement.tracks.len());
+        assert_eq!(lane, Some(midi));
+        assert_eq!(p.arrangement.tracks.len(), tracks, "no new track");
+        assert_eq!(p.arrangement.tracks[midi].instrument, before, "instrument kept");
+        assert!(p.arrangement.clips.iter().any(|c| c.audio && c.lane == midi));
     }
 
     // ---- headless mouse tests of the real timeline ----

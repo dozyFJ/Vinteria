@@ -59,11 +59,22 @@ pub fn step_passes(prob: u8, pass: u64, step: usize, lane: usize) -> bool {
     (h % 100) as u8 <= prob.saturating_sub(1)
 }
 
+fn empty_drums() -> Vec<Vec<Step>> {
+    vec![vec![Step::default(); MAX_STEPS]; MAX_PADS]
+}
+
+fn drums_empty(drums: &[Vec<Step>]) -> bool {
+    let plain = Step::default();
+    drums.iter().flatten().all(|step| *step == plain)
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pattern {
     pub name: String,
     /// 16, 32 or 64 sixteenth-note steps.
     pub length_steps: u32,
+    /// an empty grid is not written (MIDI clips carried 320 KB of nothing each) and comes back empty on load
+    #[serde(default = "empty_drums", skip_serializing_if = "drums_empty")]
     pub drums: Vec<Vec<Step>>,
     pub notes: Vec<Note>,
     /// content of a MIDI clip of the Playlist: it belongs to that clip alone and is not listed among the patterns
@@ -112,4 +123,22 @@ pub fn step_at(local: u32, swing_ticks: u32) -> Option<usize> {
 /// swing 0..1 -> delay in ticks of odd steps (max 12 ticks = triplet-ish feel)
 pub fn swing_ticks(swing: f32) -> u32 {
     (swing.clamp(0.0, 1.0) * (TICKS_PER_STEP as f32 / 2.0)).round() as u32
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    #[test]
+    fn empty_drum_grid_is_not_written_and_comes_back() {
+        let p = Pattern::new("clip", 16);
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("drums"), "an empty grid stays out of the file");
+        let back: Pattern = serde_json::from_str(&json).unwrap();
+        assert!(back == p);
+        let mut q = Pattern::new("beat", 16);
+        q.set_steps(0, &[0, 4], 100);
+        let back: Pattern = serde_json::from_str(&serde_json::to_string(&q).unwrap()).unwrap();
+        assert!(back == q, "a grid with steps is kept");
+    }
 }

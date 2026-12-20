@@ -362,10 +362,29 @@ impl Remote {
             self.die();
             return Err(String::new());
         }
-        match rx.recv_timeout(std::time::Duration::from_millis(timeout_ms)) {
-            Ok((OK, reply)) => Ok(reply),
-            Ok((_, reply)) => Err(String::from_utf8_lossy(&reply).to_string()),
-            Err(_) => {
+        // the plugin's editor is a child of one of our windows: opening, resizing and closing it send messages to our
+        // window's thread, so that thread answers them while it waits (a plain wait deadlocked until the timeout, and
+        // the timeout ended the sandbox: closing a plugin window killed the plugin and lost its state)
+        let start = web_time::Instant::now();
+        let reply = loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+                Ok(reply) => break Some(reply),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    super::win::answer_sent();
+                    if start.elapsed().as_millis() as u64 >= timeout_ms {
+                        break None;
+                    }
+                }
+            }
+        };
+        match reply {
+            Some((OK, reply)) => Ok(reply),
+            Some((_, reply)) => Err(String::from_utf8_lossy(&reply).to_string()),
+            None => {
+                if std::env::var_os("WINTERIA_SANDBOX_DEBUG").is_some() {
+                    eprintln!("sandbox op {op}: no answer in {timeout_ms} ms");
+                }
                 self.die();
                 Err(String::new())
             }

@@ -185,11 +185,9 @@ fn show(ui: &mut Ui, p: &mut Project, st: &mut ArrState, dc: &mut DetailCtx, plu
                 let response = if landscape_ocean() {
                     // the PC sidebar is narrow: one column, nothing is cut at the right edge
                     // track level and transpose live in «Управление»; only the selected clip's transpose is here
-                    let first = track_settings_section(ui, "Instrument", |ui| source(ui, p));
-                    match clip {
-                        Some(i) => first.union(track_settings_section(ui, "Клип", |ui| pitch_row(ui, "Транспозиция клипа", &mut p.arrangement.clips[i].pitch))),
-                        None => first,
-                    }
+                    // the clip's own settings are in the clip's sidebar, not here
+                    let _ = clip;
+                    track_settings_section(ui, "Instrument", |ui| source(ui, p))
                 } else {
                     track_settings_section(ui, "Instrument", |ui| {
                         ui.columns(2, |cols| {
@@ -648,7 +646,7 @@ fn level_row(ui: &mut Ui, label: &str, value: &mut f32, max: f32) {
             .map(|db| 10.0_f64.powf(db / 20.0))));
 }
 
-fn pitch_row<T: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut T) {
+pub(in crate::ui) fn pitch_row<T: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut T) {
     if landscape_ocean() {
         setting_row(ui, label, |ui| {
             ui.add_sized([VALUE_W, ui.spacing().interact_size.y], egui::DragValue::new(value).range(-24..=24).speed(0.2).suffix(" пт"));
@@ -675,7 +673,7 @@ pub(in crate::ui) fn track_settings_section(ui: &mut Ui, title: &str, content: i
 }
 
 /// FL's "Make unique": enabled while other Playlist clips use the same sound or the same notes.
-fn unique_button(ui: &mut Ui, project: &mut Project, state: &mut ArrState, index: usize) {
+pub(in crate::ui) fn unique_button(ui: &mut Ui, project: &mut Project, state: &mut ArrState, index: usize) {
     let clip = project.arrangement.clips[index];
     let others = project.arrangement.clips.iter().filter(|c| c.audio == clip.audio && c.pattern == clip.pattern).count() - 1;
     let button = ui.add_enabled(others > 0, egui::Button::new("Сделать уникальным"))
@@ -890,12 +888,9 @@ pub(super) fn mobile_track_settings(
         }
     };
     let mut content;
+    // the album look shows the three pages as sections one under another (no tabs): each folds on its title
     let ui = if modern {
-        ui.horizontal(|ui| {
-            let width = ((ui.available_width() - 16.0) / 3.0).max(1.0);
-            tabs(ui, width);
-        });
-        ui.separator();
+        let _ = &mut tabs;
         ui
     } else if landscape {
         let area = ui.available_rect_before_wrap();
@@ -934,10 +929,11 @@ pub(super) fn mobile_track_settings(
     ui.data_mut(|d| d.insert_temp(page_id, page));
 
     let playhead = shared.position.load(std::sync::atomic::Ordering::Relaxed);
-    egui::ScrollArea::vertical().id_salt(("mobile_track_page", lane, page))
+    egui::ScrollArea::vertical().id_salt(("mobile_track_page", lane, if modern { 9 } else { page }))
         .scroll_bar_visibility(if modern { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded }
             else { egui::scroll_area::ScrollBarVisibility::AlwaysHidden })
-        .auto_shrink([false, modern]).show(ui, |ui| match page {
+        .auto_shrink([false, modern]).show(ui, |ui| {
+        let mut draw = |ui: &mut Ui, page: usize| match page {
             0 => {
                 let clip = state.sel_clip.filter(|&index| {
                     project.arrangement.clips.get(index)
@@ -1013,13 +1009,6 @@ pub(super) fn mobile_track_settings(
                         });
                     }
                 } else {
-                    if let Some(i) = clip.filter(|_| modern) {
-                        track_settings_section(ui, "Clip", |ui| {
-                            let name = project.patterns.get(project.arrangement.clips[i].pattern).map_or("", |pattern| pattern.name.as_str());
-                            ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
-                            unique_button(ui, project, state, i);
-                        });
-                    }
                     show(ui, project, state, detail, plugin_window, library, playhead, 3);
                     let track = &project.arrangement.tracks[lane];
                     if let Some(sample) = track.sampler.sample.as_ref().filter(|_| track.instrument == Some(Track::Sampler)) {
@@ -1102,6 +1091,33 @@ pub(super) fn mobile_track_settings(
                 ui.checkbox(&mut track.sidechain_src, "Sidechain source");
             }
             _ => show(ui, project, state, detail, plugin_window, library, playhead, 4),
+        };
+        if !modern {
+            draw(ui, page);
+            return;
+        }
+        for (index, title) in ["Инструмент", "Управление", "Эффекты"].into_iter().enumerate() {
+            if index == 0 && kind == TrackKind::Audio { continue; }
+            // folded or open is remembered per section, the same for every track
+            let open_id = egui::Id::new(("track_section_open", index));
+            let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(true);
+            let (rect, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+            let painter = ui.painter();
+            painter.rect_filled(rect, 8.0, if hit.hovered() { super::theme::PANEL3() } else { super::theme::PANEL2() });
+            painter.text(rect.left_center() + vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, if open { "▾" } else { "▸" },
+                egui::FontId::proportional(13.0), DIM());
+            painter.text(rect.left_center() + vec2(28.0, 0.0), egui::Align2::LEFT_CENTER, title,
+                egui::FontId::proportional(14.0), TEXT());
+            if hit.on_hover_text(if open { "Свернуть" } else { "Развернуть" }).clicked() {
+                open = !open;
+                ui.data_mut(|d| d.insert_temp(open_id, open));
+            }
+            ui.add_space(6.0);
+            if open {
+                draw(ui, index);
+                ui.add_space(4.0);
+            }
+        }
         });
 }
 

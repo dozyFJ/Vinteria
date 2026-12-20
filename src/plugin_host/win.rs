@@ -470,6 +470,16 @@ pub fn vst2_registry_dir() -> Option<String> {
 }
 
 /// handle the waiting window messages of this thread (for the plugin test, which has no event loop)
+/// Answers the messages other threads and processes *send* to this thread's windows, and leaves the posted ones (input,
+/// paint) in the queue: PeekMessage without PM_REMOVE does only that. A thread that waits on the sandbox must keep doing
+/// it, or the plugin's window there (a child of ours) blocks on us while we block on it.
+pub fn answer_sent() {
+    let mut msg = [0u8; 48];
+    unsafe {
+        PeekMessageW(&mut msg, 0, 0, 0, 0);
+    }
+}
+
 pub fn pump() {
     let mut msg = [0u8; 48];
     unsafe {

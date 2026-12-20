@@ -42,7 +42,16 @@ enum Kind {
     Petals,
     Code,
     Neon,
+    Desert,
     Calm,
+}
+
+/// The scene of palette `n`. Winteria's own five get one each (they all were the plain gradient with the same glows).
+fn kind_of(n: u8) -> Kind {
+    if super::theme::palette_family(n) == "own" {
+        return [Kind::Sea, Kind::Embers, Kind::Desert, Kind::Nature, Kind::Neon][(n as usize).min(4)];
+    }
+    kind(super::theme::palette_id(n), super::theme::palette_family(n))
 }
 
 fn kind(id: &str, family: &str) -> Kind {
@@ -53,6 +62,7 @@ fn kind(id: &str, family: &str) -> Kind {
         "storm" => Kind::Rain,
         "fog" => Kind::Clouds,
         "sakura" | "rose" | "dawn" => Kind::Petals,
+        "desert" => Kind::Desert,
         "matrix" | "circuit" | "x_blocks" => Kind::Code,
         "neon" | "synth" | "space" => Kind::Neon,
         _ if id.starts_with("bokeh_") || id == "aurora" || id == "twilight" => Kind::Bokeh,
@@ -69,7 +79,7 @@ fn kind(id: &str, family: &str) -> Kind {
 
 /// True when the live scene of palette `n` is busy (many moving marks): the rows over it need denser glass.
 pub fn busy(n: u8) -> bool {
-    matches!(kind(super::theme::palette_id(n), super::theme::palette_family(n)), Kind::Code | Kind::Neon | Kind::Snow | Kind::Rain)
+    matches!(kind_of(n), Kind::Code | Kind::Neon | Kind::Snow | Kind::Rain)
 }
 
 /// Draw the moving parts of palette `n` over its scene in `r` at time `t` (seconds). `calm` scales how strong they are.
@@ -101,7 +111,16 @@ pub fn paint(p: &Painter, r: Rect, n: u8, light: bool, t: f64, calm: f32) {
         }
     }
     let strength = if light { 0.55 * calm } else { calm };
-    match kind(id, family) {
+    let _ = (id, family);
+    match kind_of(n) {
+        Kind::Desert => {
+            // heat haze: faint grains drifting along the dunes
+            for i in 0..30 {
+                let x = (h(i, 60) + t * (0.01 + h(i, 61) * 0.02)).fract();
+                let y = 0.6 + h(i, 62) * 0.35 + 0.01 * (t * 1.3 + i as f32).sin();
+                p.circle_filled(at(x, y), 1.0 + h(i, 63), a(shine, 0.25 * strength));
+            }
+        }
         Kind::Sea => {
             // slow wave lines along the bottom, and a few fish by day
             for line in 0..4 {
@@ -244,6 +263,223 @@ pub fn paint(p: &Painter, r: Rect, n: u8, light: bool, t: f64, calm: f32) {
                 let c = at(0.3 + 0.4 * i as f32 + 0.05 * (t * 0.05 + i as f32).sin(), 0.4 + 0.1 * (t * 0.04 + i as f32 * 2.0).cos());
                 p.circle_filled(c, r.height() * 0.25, a(accent, 0.05 * strength));
             }
+        }
+    }
+}
+
+fn lerp(x: Color32, y: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |u: u8, v: u8| (u as f32 + (v as f32 - u as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(ch(x.r(), y.r()), ch(x.g(), y.g()), ch(x.b(), y.b()), ch(x.a(), y.a()))
+}
+
+/// A silhouette: everything under the line `top(x)` (x and the result 0..1 of `r`), down to the bottom of `r`, in one
+/// colour fading to `low` at the bottom. One triangle strip: any shape of hills, peaks or dunes, at a few hundred vertices.
+fn land(p: &Painter, r: Rect, color: Color32, low: Color32, top: impl Fn(f32) -> f32) {
+    const N: usize = 96;
+    let mut mesh = egui::epaint::Mesh::default();
+    for k in 0..=N {
+        let x = k as f32 / N as f32;
+        let px = r.left() + x * r.width();
+        mesh.colored_vertex(pos2(px, r.top() + top(x).clamp(0.0, 1.0) * r.height()), color);
+        mesh.colored_vertex(pos2(px, r.bottom()), low);
+        if k > 0 {
+            let i = (2 * k) as u32;
+            mesh.add_triangle(i - 2, i - 1, i);
+            mesh.add_triangle(i - 1, i + 1, i);
+        }
+    }
+    p.add(mesh);
+}
+
+/// A ridge line: the sum of a few waves, the same every frame.
+fn ridge(x: f32, base: f32, height: f32, seed: u32) -> f32 {
+    let mut y = 0.0;
+    for k in 0..4 {
+        let f = 1.5 + k as f32 * 2.3 + h(seed, k) * 2.0;
+        y += (x * f * std::f32::consts::TAU + h(seed, k + 9) * 6.28).sin() / (1.0 + k as f32);
+    }
+    base - height * (0.5 + 0.25 * y)
+}
+
+/// The still landscape of palette `n` under its sky: what tells the themes apart at a glance, as AOS's wallpapers do —
+/// the sea with its horizon, mountains with pines, snowy peaks, a volcano, dunes, a neon sun over a grid. Drawn after the
+/// sky gradient and before the moving parts. `calm` < 1 keeps it soft (the light look).
+pub fn scenery(p: &Painter, r: Rect, n: u8, light: bool, calm: f32) {
+    if r.width() < 8.0 || r.height() < 8.0 { return; }
+    let [top, bottom, shine] = super::theme::palette_scene(n, light);
+    let accent = super::theme::palette_accent(n, light);
+    let at = |x: f32, y: f32| pos2(r.left() + x * r.width(), r.top() + y * r.height());
+    let soft = if light { 0.55 } else { 1.0 } * calm.min(1.0);
+    // a far layer is close to the sky, a near one is deep (dark) or, by day, a stronger tint of the theme
+    let layer = |depth: f32| {
+        let deep = if light { lerp(bottom, accent, 0.5) } else { lerp(bottom, Color32::BLACK, 0.72) };
+        a(lerp(lerp(top, bottom, 0.85), deep, 0.25 + 0.75 * depth), soft)
+    };
+    let fade = |c: Color32| lerp(c, bottom, 0.4);
+    let size = r.width().max(r.height());
+    match kind_of(n) {
+        Kind::Sea => {
+            let horizon = 0.58;
+            super::theme::paint_glow(p, at(0.72, horizon - 0.04), size * 0.22, shine, 1.4 * calm);
+            p.circle_filled(at(0.72, horizon - 0.05), r.height() * 0.07, a(lerp(shine, Color32::WHITE, 0.5), 0.55 * soft));
+            land(p, r, layer(0.35), layer(0.35), |x| if (0.05..0.35).contains(&x) {
+                // an island on the left of the horizon
+                let k = (x - 0.05) / 0.3;
+                horizon - 0.07 * (k * std::f32::consts::PI).sin().powf(0.7) * (0.8 + 0.2 * (x * 40.0).sin())
+            } else { horizon });
+            land(p, r, a(lerp(bottom, accent, 0.25), 0.8 * soft), a(lerp(bottom, Color32::BLACK, 0.3), soft), |_| horizon);
+            for i in 0..7 {
+                let y = horizon + 0.03 + i as f32 * 0.055;
+                let w = 0.05 + i as f32 * 0.03;
+                p.line_segment([at(0.72 - w, y), at(0.72 + w, y)], Stroke::new(1.5 + i as f32 * 0.3, a(shine, (0.35 - i as f32 * 0.04) * soft)));
+            }
+        }
+        Kind::Nature => {
+            super::theme::paint_glow(p, at(0.25, 0.3), size * 0.3, shine, calm);
+            land(p, r, layer(0.15), fade(layer(0.15)), |x| ridge(x, 0.5, 0.22, 11));
+            land(p, r, layer(0.45), fade(layer(0.45)), |x| ridge(x, 0.66, 0.16, 12));
+            let near = |x: f32| ridge(x, 0.84, 0.1, 13);
+            land(p, r, layer(0.8), layer(0.9), near);
+            // pines along the near hills
+            for i in 0..26 {
+                let x = h(i, 20);
+                let base = near(x) + 0.02;
+                let tall = r.height() * (0.06 + h(i, 21) * 0.07);
+                let half = tall * 0.32;
+                let foot = at(x, base);
+                p.add(egui::Shape::convex_polygon(vec![foot + vec2(0.0, -tall), foot + vec2(half, 0.0), foot + vec2(-half, 0.0)], layer(0.95), Stroke::NONE));
+            }
+        }
+        Kind::Snow => {
+            super::theme::paint_glow(p, at(0.7, 0.25), size * 0.3, shine, calm);
+            for (k, (base, height, depth)) in [(0.66f32, 0.4f32, 0.35f32), (0.82, 0.3, 0.7)].into_iter().enumerate() {
+                let k = k as u32;
+                // peaks of different heights and widths: the lowest of a few cones at each x
+                let peaks = move |x: f32| {
+                    let mut y = base;
+                    for i in 0..7u32 {
+                        let px = (i as f32 + 0.2 + 0.6 * h(i, 30 + k)) / 7.0 * 1.2 - 0.1;
+                        let top = base - height * (0.45 + 0.55 * h(i, 40 + k));
+                        let slope = 1.1 + h(i, 50 + k) * 1.2;
+                        y = y.min(top + slope * (x - px).abs());
+                    }
+                    y
+                };
+                land(p, r, layer(depth), layer(depth + 0.15), peaks);
+                // the caps: the same peaks, white down to a line under each summit
+                let snow = a(Color32::from_gray(if light { 255 } else { 220 }), 0.8 * soft);
+                let line = base - height * 0.5;
+                land(p, Rect::from_min_max(r.min, pos2(r.right(), r.top() + line * r.height())), snow, a(snow, 0.15), move |x| {
+                    let y = peaks(x);
+                    if y < line { y / line } else { 1.0 }
+                });
+            }
+            let field = Color32::from_gray(if light { 245 } else { 150 });
+            land(p, r, a(field, 0.3 * soft), a(field, 0.4 * soft), |x| ridge(x, 0.93, 0.04, 32));
+        }
+        Kind::Embers => {
+            let crater = at(0.62, 0.42);
+            super::theme::paint_glow(p, crater, size * 0.25, accent, 1.8 * calm);
+            let cone = |x: f32| {
+                let d = (x - 0.62).abs();
+                if d < 0.05 { 0.44 } else { (0.44 + (d - 0.05) * 1.1).min(0.9) }
+            };
+            land(p, r, layer(0.15), fade(layer(0.15)), |x| ridge(x, 0.72, 0.12, 40));
+            land(p, r, layer(0.55), layer(0.7), cone);
+            // lava down the slope
+            for side in [-1.0f32, 1.0] {
+                let pts: Vec<_> = (0..12).map(|k| {
+                    let f = k as f32 / 11.0;
+                    let x = 0.62 + side * (0.02 + f * 0.12) + 0.01 * (f * 9.0).sin();
+                    at(x, cone(x) + 0.01)
+                }).collect();
+                p.add(egui::Shape::line(pts, Stroke::new(2.0, a(accent, 0.6 * soft))));
+            }
+            land(p, r, layer(0.9), layer(1.0), |x| ridge(x, 0.9, 0.06, 41));
+        }
+        Kind::Desert => {
+            super::theme::paint_glow(p, at(0.3, 0.38), size * 0.28, shine, 1.4 * calm);
+            p.circle_filled(at(0.3, 0.4), r.height() * 0.09, a(lerp(shine, Color32::WHITE, 0.3), 0.5 * soft));
+            let dune = |x: f32, base: f32, amp: f32, f: f32, ph: f32| base - amp * (0.5 + 0.5 * (x * f + ph).sin()).powf(1.6);
+            land(p, r, layer(0.2), fade(layer(0.2)), |x| dune(x, 0.62, 0.1, 9.0, 1.0));
+            land(p, r, a(lerp(layer(0.45), accent, 0.15), soft), fade(layer(0.5)), |x| dune(x, 0.76, 0.12, 6.0, 2.5));
+            land(p, r, layer(0.75), layer(0.85), |x| dune(x, 0.92, 0.1, 4.0, 0.3));
+        }
+        Kind::Neon | Kind::Code => {
+            let horizon = 0.6;
+            let sun = at(0.5, horizon - 0.12);
+            let rad = r.height() * 0.2;
+            super::theme::paint_glow(p, sun, rad * 2.2, accent, 1.6 * calm);
+            // the sun: warm at the top, the theme's colour below, as the synthwave sun is
+            let upper = lerp(lerp(shine, Color32::WHITE, 0.35), Color32::from_rgb(255, 200, 120), 0.35);
+            let lower = lerp(accent, Color32::from_rgb(255, 60, 160), 0.3);
+            let mut disc = egui::epaint::Mesh::default();
+            disc.colored_vertex(sun, a(lerp(upper, lower, 0.5), 0.95 * soft));
+            for k in 0..=64 {
+                let ang = k as f32 / 64.0 * std::f32::consts::TAU;
+                let pt = sun + vec2(ang.cos(), ang.sin()) * rad;
+                disc.colored_vertex(pt, a(lerp(upper, lower, (pt.y - (sun.y - rad)) / (2.0 * rad)), 0.95 * soft));
+                if k > 0 { disc.add_triangle(0, k, k + 1); }
+            }
+            p.add(disc);
+            // the bands cut out of its lower half, each as wide as the disc there
+            let sky = lerp(top, bottom, horizon - 0.12);
+            for k in 0..5 {
+                let dy = rad * (0.12 + k as f32 * 0.18);
+                let hgt = 2.0 + k as f32 * 1.6;
+                let half = (rad * rad - dy * dy).max(0.0).sqrt();
+                p.rect_filled(Rect::from_min_max(pos2(sun.x - half, sun.y + dy), pos2(sun.x + half, sun.y + dy + hgt)), 0.0, sky);
+            }
+            land(p, r, a(lerp(bottom, Color32::BLACK, if light { 0.1 } else { 0.5 }), soft), a(lerp(bottom, Color32::BLACK, if light { 0.2 } else { 0.7 }), soft), |_| horizon);
+            let grid = a(accent, 0.45 * soft);
+            for k in 0..9 {
+                let f = (k as f32 / 8.0).powf(2.0);
+                let y = horizon + f * (1.0 - horizon);
+                p.line_segment([at(0.0, y), at(1.0, y)], Stroke::new(1.0, grid));
+            }
+            for k in -10..=10 {
+                let x = 0.5 + k as f32 * 0.03;
+                p.line_segment([at(x, horizon), at(0.5 + (x - 0.5) * 6.0, 1.0)], Stroke::new(1.0, grid));
+            }
+        }
+        Kind::Petals => {
+            super::theme::paint_glow(p, at(0.75, 0.3), size * 0.25, shine, calm);
+            p.circle_filled(at(0.75, 0.3), r.height() * 0.1, a(lerp(shine, Color32::WHITE, 0.6), 0.45 * soft));
+            land(p, r, layer(0.2), fade(layer(0.2)), |x| ridge(x, 0.7, 0.12, 50));
+            land(p, r, layer(0.6), layer(0.7), |x| ridge(x, 0.86, 0.08, 51));
+            // a blossoming tree on the near hill
+            let foot = at(0.22, ridge(0.22, 0.86, 0.08, 51) + 0.01);
+            let trunk = a(lerp(bottom, Color32::BLACK, if light { 0.45 } else { 0.75 }), soft);
+            let hgt = r.height();
+            let fork = foot + vec2(0.0, -hgt * 0.16);
+            p.line_segment([foot, fork], Stroke::new(7.0, trunk));
+            let mut tips = Vec::new();
+            for (dx, dy) in [(-0.13, -0.1), (-0.05, -0.16), (0.06, -0.15), (0.14, -0.08)] {
+                let tip = fork + vec2(dx * hgt, dy * hgt);
+                p.line_segment([fork, tip], Stroke::new(3.5, trunk));
+                tips.push(tip);
+            }
+            // the blossom: clusters at the branch tips, faint enough that they do not pile up into a cloud
+            let bloom = lerp(accent, Color32::WHITE, 0.45);
+            for i in 0..24 {
+                let tip = tips[i as usize % tips.len()];
+                let c = tip + vec2((h(i, 52) - 0.5) * hgt * 0.12, (h(i, 53) - 0.6) * hgt * 0.08);
+                p.circle_filled(c, hgt * (0.02 + h(i, 54) * 0.02), a(bloom, 0.28 * soft));
+            }
+        }
+        Kind::Clouds | Kind::Rain => {
+            super::theme::paint_glow(p, at(0.3, 0.3), size * 0.3, shine, 1.2 * calm);
+            for k in 0..4 {
+                let depth = 0.15 + k as f32 * 0.25;
+                land(p, r, layer(depth), fade(layer(depth)), |x| ridge(x, 0.55 + k as f32 * 0.12, 0.1, 60 + k));
+            }
+        }
+        Kind::Bokeh | Kind::Calm => {
+            // the soft glows these themes always had
+            super::theme::paint_glow(p, r.lerp_inside(vec2(0.2, 0.25)), size * 0.55, shine, calm);
+            super::theme::paint_glow(p, r.lerp_inside(vec2(0.85, 0.8)), size * 0.5, shine, calm * 0.8);
+            super::theme::paint_glow(p, r.lerp_inside(vec2(0.8, 0.3)), size * 0.45, accent, calm * 0.45);
         }
     }
 }

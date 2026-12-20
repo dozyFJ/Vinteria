@@ -151,10 +151,9 @@ pub fn paint_scene(p: &egui::Painter, r: egui::Rect, n: u8, light: bool, calm: f
     let [top, bottom, shine] = palette_scene(n, light);
     let accent = palette_accent(n, light);
     paint_gradient(p, r, top, bottom);
-    let size = r.width().max(r.height());
-    paint_glow(p, r.lerp_inside(egui::vec2(0.2, 0.25)), size * 0.55, shine, calm);
-    paint_glow(p, r.lerp_inside(egui::vec2(0.85, 0.8)), size * 0.5, shine, calm * 0.8);
-    paint_glow(p, r.lerp_inside(egui::vec2(0.8, 0.3)), size * 0.45, accent, calm * 0.45);
+    // each theme its own landscape under that sky (they all had the same three glows)
+    let _ = (shine, accent);
+    super::scene_fx::scenery(p, r, n, light, calm);
 }
 
 /// The family of palette `n`, as AOS sorts its themes: classic, nature, calm, dreamy, cyber, energy, minimal;

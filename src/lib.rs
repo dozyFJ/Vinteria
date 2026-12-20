@@ -601,6 +601,45 @@ pub fn desktop_main() -> eframe::Result<()> {
         bench_variant("no notes no drums", |p| { for pt in p.patterns.iter_mut() { pt.notes.clear(); for l in pt.drums.iter_mut() { for s in l.iter_mut() { s.on = false; } } } });
         return Ok(());
     }
+    // `--bench-file <project.w3d>`: play the song without a window and print the load, whole and per track
+    if let Some(pos) = std::env::args().position(|a| a == "--bench-file") {
+        let path = std::env::args().nth(pos + 1).unwrap_or_default();
+        let (p, warnings) = project::Project::load(std::path::Path::new(&path)).unwrap_or_else(|e| { eprintln!("LOAD ERROR: {e}"); std::process::exit(1); });
+        for w in &warnings { println!("warning: {w}"); }
+        let run = |p: &project::Project| -> f32 {
+            let mut p = p.clone();
+            p.song_mode = true;
+            let mut e = audio_engine::Engine::new(48000.0);
+            e.set_project(Arc::new(p));
+            e.play();
+            let secs = 8.0;
+            let mut buf = vec![0.0f32; 48000 * 8 * 2];
+            let t0 = web_time::Instant::now();
+            for c in buf.chunks_mut(512) { e.render(c); }
+            t0.elapsed().as_secs_f32() / secs * 100.0
+        };
+        let arr = &p.arrangement;
+        println!("tracks {} clips {} patterns {} pool {} bpm {}", arr.tracks.len(), arr.clips.len(), p.patterns.len(), p.audio_pool.len(), p.bpm);
+        for (i, t) in arr.tracks.iter().enumerate() {
+            let fx = p.track_insert(i).and_then(|k| p.insert_fx.get(k)).map_or(0, |c| c.iter().filter(|s| !s.empty).count());
+            println!("  {i:2} {:?} {:<28} inst {:?} plugin {} clips {} insert-fx {}", t.kind, t.name, t.instrument,
+                t.plugin.is_some(), arr.clips.iter().filter(|c| c.lane == i).count(), fx);
+        }
+        let notes: usize = p.patterns.iter().map(|x| x.notes.len()).sum();
+        println!("notes {notes}; master fx {}", p.master_chain.iter().filter(|s| !s.empty).count());
+        let all = run(&p);
+        println!("ALL: CPU {all:.1}% of one core");
+        for i in 0..arr.tracks.len() {
+            let mut q = p.clone();
+            q.arrangement.tracks[i].mute = true;
+            println!("  without track {i:2} {:<28}: {:.1}%", arr.tracks[i].name, run(&q));
+        }
+        let mut q = p.clone();
+        for c in q.insert_fx.iter_mut() { c.clear(); }
+        q.master_chain.clear();
+        println!("  without any effects: {:.1}%", run(&q));
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--bench") {
         bench();
         return Ok(());

@@ -368,6 +368,38 @@ impl Engine {
     }
 }
 
+/// Flush-to-zero and denormals-are-zero for the life of the guard, the caller's mode restored after.
+struct FlushDenormals {
+    #[cfg(target_arch = "x86_64")]
+    saved: u32,
+}
+
+impl FlushDenormals {
+    #[inline]
+    fn new() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut saved: u32 = 0;
+            unsafe {
+                std::arch::asm!("stmxcsr [{}]", in(reg) &mut saved, options(nostack));
+                let mode = saved | 0x8000 | 0x0040;
+                std::arch::asm!("ldmxcsr [{}]", in(reg) &mode, options(nostack, readonly));
+            }
+            FlushDenormals { saved }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        FlushDenormals {}
+    }
+}
+
+impl Drop for FlushDenormals {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &self.saved, options(nostack, readonly)); }
+    }
+}
+
 pub struct Engine {
     pub sr: f32,
     project: Arc<Project>,
@@ -376,6 +408,12 @@ pub struct Engine {
     paused: bool,
     countdown: f64,
     resume_audio_at_seek: bool,
+    /// the project whose audio clips were last looked at, those clips and the tracks' volumes: an edit made while
+    /// the song plays (reverse, pitch, gain, fades, trim) restarts that track's sounds where the song is
+    audio_seen: usize,
+    audio_prev: Vec<crate::arrangement::Clip>,
+    audio_vol: Vec<(i32, f32)>,
+    resume_lanes: u32,
     abs_tick: u64,
     song_tick: u32,
     /// position shown in the UI, in ticks (pattern-local in pattern mode)
@@ -466,6 +504,10 @@ impl Engine {
             paused: false,
             countdown: 0.0,
             resume_audio_at_seek: false,
+            audio_seen: 0,
+            audio_prev: Vec::new(),
+            audio_vol: Vec::new(),
+            resume_lanes: 0,
             abs_tick: 0,
             song_tick: 0,
             position: 0,
@@ -764,6 +806,37 @@ impl Engine {
         }
     }
 
+    /// A new project arrived while the song plays: the tracks whose audio clips changed fade out and start again
+    /// at the song position with the new settings; a changed track level is applied to what already sounds.
+    fn follow_audio_edits(&mut self, proj: &Arc<Project>) {
+        let ptr = Arc::as_ptr(proj) as usize;
+        if ptr == self.audio_seen { return; }
+        let now: Vec<crate::arrangement::Clip> = proj.arrangement.clips.iter().filter(|c| c.audio).copied().collect();
+        let vol: Vec<(i32, f32)> = proj.arrangement.tracks.iter().map(|t| (t.transpose, t.volume)).collect();
+        if self.audio_seen != 0 && self.playing {
+            for lane in 0..MAX_LANES.min(32) {
+                let clips = |list: &[crate::arrangement::Clip]| list.iter().filter(|c| c.lane == lane).copied().collect::<Vec<_>>();
+                let (old_t, old_v) = self.audio_vol.get(lane).copied().unwrap_or((0, 1.0));
+                let (new_t, new_v) = vol.get(lane).copied().unwrap_or((0, 1.0));
+                if clips(&self.audio_prev) != clips(&now) || old_t != new_t {
+                    for v in self.audio.iter_mut().filter(|v| v.active && v.lane == lane && v.to.is_none()) {
+                        v.end_abs = 0;
+                        v.fade = v.fade.min(0.999);
+                    }
+                    self.resume_lanes |= 1 << lane;
+                } else if old_v != new_v && old_v > 1e-6 {
+                    // a frozen track's render plays at its track volume too: the same rescale is right for it
+                    for v in self.audio.iter_mut().filter(|v| v.active && v.lane == lane) {
+                        v.gain *= new_v / old_v;
+                    }
+                }
+            }
+        }
+        self.audio_seen = ptr;
+        self.audio_prev = now;
+        self.audio_vol = vol;
+    }
+
     fn stop_audio_clips(&mut self) {
         for v in self.audio.iter_mut() {
             if v.active {
@@ -853,7 +926,9 @@ impl Engine {
                 self.song_tick = st;
             }
             self.tick_metronome(if ctx_range.is_some() { st - loop_start } else { st });
+            self.follow_audio_edits(&proj);
             let seek = std::mem::take(&mut self.resume_audio_at_seek);
+            let resume = std::mem::take(&mut self.resume_lanes);
             // frozen tracks: their render starts with the song (or where the song jumps to), their clips stay quiet
             for (lane, track) in proj.arrangement.tracks.iter().enumerate().take(MAX_LANES) {
                 let Some(frozen) = track.frozen else { continue };
@@ -870,7 +945,7 @@ impl Engine {
                     for seg in clip.warp_segments(proj.bpm) {
                     let start = seg.start;
                     let end = seg.start + seg.len;
-                    let inside = seek && st > start && st < end;
+                    let inside = (seek || resume & (1 << clip.lane.min(31)) != 0) && st > start && st < end;
                     if (st == start || inside) && !proj.arrangement.muted(clip.lane) && !clip.mute {
                         let sample_rate = self.sr;
                         let fx = ClipFx { reverse: clip.reverse, fade_in: if seg.first { clip.fade_in } else { 0 }, fade_out: if seg.last { clip.fade_out } else { 0 }, pitch: clip.pitch, len: seg.len, warp: seg.warp, keep: seg.keep };
@@ -1135,6 +1210,13 @@ impl Engine {
     }
 
     pub fn render(&mut self, out: &mut [f32]) {
+        // every caller (the sound card, export, mix render, freeze, tests) computes with denormals flushed to zero:
+        // a decaying reverb tail otherwise ran many times slower outside the audio callback
+        let _fp = FlushDenormals::new();
+        self.render_block(out);
+    }
+
+    fn render_block(&mut self, out: &mut [f32]) {
         let proj = Arc::clone(&self.project);
         let sr = self.sr;
         let mut gains = effective_gains(&proj.channels);

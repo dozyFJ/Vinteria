@@ -127,8 +127,12 @@ pub fn show_mobile(ui: &mut Ui, project: &mut Project, inst: &mut Inst, lane: us
             }
         });
         ui.add_space(6.0);
+        // the instrument's own presets first (Сакура's were at the very end, after every Prism one)
+        let own = inst.track();
+        let mut list: Vec<&Preset> = PRESETS.iter().filter(|p| cat == 0 || p.cat == CATS[cat]).collect();
+        list.sort_by_key(|p| p.engine != own);
         egui::ScrollArea::vertical().id_salt("preset_list_mobile").auto_shrink([false, false]).show(ui, |ui| {
-            for p in PRESETS.iter().filter(|p| cat == 0 || p.cat == CATS[cat]) {
+            for p in list {
                 let on = current == p.name;
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if landscape_ocean() { 36.0 } else { 44.0 }), Sense::click());
                 let pt = ui.painter();

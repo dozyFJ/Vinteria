@@ -90,6 +90,8 @@ pub(super) fn esc_layer(ctx:&egui::Context,id:egui::Id)->bool {
 
 /// The clip whose tools an editor is showing: (frame, clip).
 const CLIP_BLOCKS:&str="album_clip_blocks";
+/// The MIDI clip whose settings are open in the right sidebar.
+const MIDI_CLIP_SIDEBAR:&str="album_midi_clip_sidebar";
 
 /// One block of an editor: a small title and its buttons.
 fn block(ui:&mut Ui,title:&str,wide:bool,add:impl FnOnce(&mut Ui)) {
@@ -996,6 +998,9 @@ impl WinteriaApp {
                 // one clip: its tools live in its editor, the bar only opens it
                 let (icon,caption,hint)=if clip.audio {(Icon::Settings,"Клип","Открыть редактор клипа")} else {(Icon::Keys,"Ноты","Открыть ноты клипа")};
                 if column_tool(ui,icon,caption,hint,false,true) {self.m_open_playlist_clip(ctx,index);}
+                if !clip.audio && column_tool(ui,Icon::Settings,"Клип","Настройки клипа справа",false,true) {
+                    ctx.data_mut(|d|{d.insert_temp(egui::Id::new(MIDI_CLIP_SIDEBAR),index);d.insert_temp(egui::Id::new("m_track_sheet_open"),false);});
+                }
                 return;
             }
             if column_tool(ui,Icon::Steps,"Пэды","Открыть клип в драм-раке",false,free) {
@@ -1542,21 +1547,36 @@ impl WinteriaApp {
 
     pub(super) fn album_instrument_window(&mut self,ctx:&egui::Context) {
         let id=egui::Id::new(devices_ui::INSTRUMENT_EDITOR);
-        let Some(lane)=ctx.data(|d|d.get_temp::<usize>(id)) else{return;};
+        let Some(lane)=ctx.data(|d|d.get_temp::<usize>(id)) else{ctx.data_mut(|d|d.remove::<usize>(id.with("opened_for")));return;};
         let Some(track)=self.project.arrangement.tracks.get(lane).and_then(|t|t.instrument)else{ctx.data_mut(|d|d.remove::<usize>(id));return;};
         self.inst=instruments_ui::Inst::from_track(track);
         let mut open=!esc_layer(ctx,id);let mut picked=None;
-        egui::Window::new(format!("{} · {}",self.project.arrangement.tracks[lane].name,track.name()))
-            .id(id.with("desktop_modal")).open(&mut open).default_size(vec2(720.0,500.0)).min_width(400.0)
-            .movable(true).resizable(true).collapsible(false).show(ctx,|ui| {
+        // "Сакура · Сакура" says one thing twice: a track named after its instrument shows the name once
+        let lane_name=&self.project.arrangement.tracks[lane].name;
+        let title=if lane_name==track.name() {lane_name.clone()} else {format!("{lane_name} · {}",track.name())};
+        // each opening puts the window in the middle of the screen, and it never leaves the screen: a window that had
+        // wandered off (or was left behind other layers) looked like a Редактор button that does nothing
+        let screen=ctx.screen_rect();
+        let opened_for=id.with("opened_for");
+        let fresh=ctx.data(|d|d.get_temp::<usize>(opened_for))!=Some(lane);
+        ctx.data_mut(|d|d.insert_temp(opened_for,lane));
+        let mut window=egui::Window::new(title)
+            .id(id.with("desktop_modal")).order(egui::Order::Foreground).open(&mut open).default_size(vec2(720.0,500.0)).min_width(400.0)
+            .max_height(screen.height()-40.0).constrain_to(screen.shrink(8.0))
+            .movable(true).resizable(true).collapsible(false);
+        if fresh {
+            window=window.current_pos(screen.center()-vec2(360.0,250.0).min(screen.size()*0.5-vec2(8.0,8.0)));
+            ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground,id.with("desktop_modal")));
+        }
+        window.show(ctx,|ui| {
                 mobile_visuals(ui);
                 picked=instruments_ui::show_mobile(ui,&mut self.project,&mut self.inst,lane);
             });
         if let Some(track)=picked {self.project.arrangement.tracks[lane].instrument=Some(track);self.roll.track=track;self.live_track=track;}
-        if !open{ctx.data_mut(|d|d.remove::<usize>(id));}
+        if !open{ctx.data_mut(|d|{d.remove::<usize>(id);d.remove::<usize>(opened_for);});}
     }
 
-    /// One editor for an audio clip and its track: the right sidebar, in the Patterns' place.
+    /// One editor for a clip (audio or MIDI) or for its track: the right sidebar, in the Patterns' place.
     /// False when it is closed and the Patterns belong there.
     fn album_editor_sidebar(&mut self,ctx:&egui::Context)->bool {
         let track_id=egui::Id::new("m_track_sheet_open");
@@ -1566,20 +1586,24 @@ impl WinteriaApp {
         let audio=|app:&Self,index:usize|app.project.arrangement.clips.get(index).is_some_and(|clip|clip.audio);
         let opened=ctx.data(|d|d.get_temp::<usize>(clip_id))
             .filter(|&index|!track_open && self.arr.sel_clip==Some(index) && audio(self,index));
-        if !track_open && opened.is_none() {ctx.data_mut(|d|d.remove::<(bool,Option<usize>)>(id));return false;}
+        let midi_id=egui::Id::new(MIDI_CLIP_SIDEBAR);
+        let midi=ctx.data(|d|d.get_temp::<usize>(midi_id)).filter(|&index|!track_open && opened.is_none()
+            && self.arr.sel_clip==Some(index) && self.project.arrangement.clips.get(index).is_some_and(|clip|!clip.audio));
+        if midi.is_none() {ctx.data_mut(|d|d.remove::<usize>(midi_id));}
+        if !track_open && opened.is_none() && midi.is_none() {ctx.data_mut(|d|d.remove::<(bool,Option<usize>)>(id));return false;}
+        if let Some(index)=midi {self.arr.sel_lane=self.project.arrangement.clips[index].lane;}
         if let Some(index)=opened {self.arr.sel_lane=self.project.arrangement.clips[index].lane;}
         let lane=self.arr.sel_lane;
         let Some(track)=self.project.arrangement.tracks.get(lane)else{return false;};
-        let title=format!("Редактор · {}",track.name);
-        // the clip page belongs to the selected audio clip of this track
-        let clip=opened.or_else(||self.arr.sel_clip.filter(|&index|audio(self,index) && self.project.arrangement.clips[index].lane==lane));
-        // what opened the window picks the first page
-        let tab_id=id.with("tab");
-        if ctx.data(|d|d.get_temp::<(bool,Option<usize>)>(id))!=Some((track_open,opened)) {
-            ctx.data_mut(|d|{d.insert_temp(id,(track_open,opened));d.insert_temp(tab_id,usize::from(track_open));});
-        }
-        let mut tab=ctx.data(|d|d.get_temp::<usize>(tab_id)).unwrap_or(0);
-        if clip.is_none() {tab=1;}
+        // no Клип / Дорожка switch: the sidebar is the editor of what was opened — the audio clip itself, or the track
+        let clip=opened;
+        let title=match (clip.and_then(|index|self.project.audio_pool.get(self.project.arrangement.clips[index].pattern)),
+            midi.and_then(|index|self.project.patterns.get(self.project.arrangement.clips[index].pattern))) {
+            (Some(sample),_)=>format!("Клип · {}",sample.name),
+            (None,Some(pattern))=>format!("Клип · {}",pattern.name),
+            _=>format!("Дорожка · {}",track.name),
+        };
+        let tab=if clip.is_some() {0} else {1};
         let width=(ctx.screen_rect().width()*0.23).clamp(360.0,440.0);
         let mut close=esc_layer(ctx,id);
         let mut deleted=false;
@@ -1593,18 +1617,10 @@ impl WinteriaApp {
                 });
                 ui.painter().hline(ui.clip_rect().x_range(),top+39.5,Stroke::new(1.0,surface_edge()));
                 ui.add_space(12.0);
-                if clip.is_some() {
-                    ui.horizontal(|ui|{
-                        let half=vec2((ui.available_width()-8.0)/2.0,30.0);
-                        for (page,label) in ["Клип","Дорожка"].into_iter().enumerate() {
-                            if ui.add_sized(half,state_button(label,tab==page)).clicked() {tab=page;}
-                        }
-                    });
-                    ui.separator();
-                }
                 let body=ui.available_height().max(80.0);
                 match clip.filter(|_|tab==0) {
                     Some(index)=>self.album_clip_page(ui,index,body),
+                    None if midi.is_some()=>self.album_midi_clip_page(ui,midi.unwrap_or_default()),
                     None=>{
                         if self.album_track_actions(ui){deleted=true;return;}
                         self.album_quick_rhythm(ui);
@@ -1618,9 +1634,8 @@ impl WinteriaApp {
                     }
                 }
             });
-        ctx.data_mut(|d|d.insert_temp(tab_id,tab));
         if close || deleted {
-            ctx.data_mut(|d|{d.insert_temp(track_id,false);d.remove::<usize>(clip_id);});
+            ctx.data_mut(|d|{d.insert_temp(track_id,false);d.remove::<usize>(clip_id);d.remove::<usize>(midi_id);});
             ctx.request_repaint();
         }
         // the pickers belong to the editor however it was opened, from the clip or from the track
@@ -1771,6 +1786,27 @@ impl WinteriaApp {
             ui.data_mut(|d| {d.remove::<usize>(confirm_id);d.remove::<usize>(egui::Id::new("m_clip_sheet_selection"));});
         }
         delete
+    }
+
+    /// The sidebar of a MIDI clip: its tools, its name, making it unique, its transpose, and its notes.
+    fn album_midi_clip_page(&mut self,ui:&mut Ui,index:usize) {
+        if self.album_clip_blocks(ui,&ui.ctx().clone(),index,true) {return;}
+        ui.add_space(6.0);
+        let Some(clip)=self.project.arrangement.clips.get(index).copied()else{return;};
+        let ctx=ui.ctx().clone();
+        let project=&mut self.project;
+        let state=&mut self.arr;
+        devices_ui::track_settings_section(ui,"Клип",|ui|{
+            let name=project.patterns.get(clip.pattern).map_or(String::new(),|pattern|pattern.name.clone());
+            let notes=project.patterns.get(clip.pattern).map_or(0,|pattern|pattern.notes.len());
+            ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
+            ui.label(RichText::new(format!("Нот: {notes} · тактов: {:.2}",clip.len as f32/TICKS_PER_BAR as f32)).color(muted()));
+            devices_ui::unique_button(ui,project,state,index);
+        });
+        devices_ui::track_settings_section(ui,"Звучание",|ui|{
+            if let Some(clip)=project.arrangement.clips.get_mut(index) {devices_ui::pitch_row(ui,"Транспозиция клипа",&mut clip.pitch);}
+        });
+        if ui.add_sized([ui.available_width(),32.0],egui::Button::new("Открыть ноты")).clicked() {self.m_open_playlist_clip(&ctx,index);}
     }
 
     fn album_clip_page(&mut self,ui:&mut Ui,index:usize,height:f32) {

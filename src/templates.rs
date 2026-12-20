@@ -2953,3 +2953,63 @@ pub fn untitle34_bounce() -> Project {
 pub fn untitle34_full() -> Project {
     untitle34(true)
 }
+
+#[cfg(test)]
+mod compare_beat {
+    use crate::arrangement::{Clip, TrackKind};
+    use crate::piano_roll::{Note, Track};
+    use crate::project::Project;
+    use crate::sequencer::{Pattern, PPQ, TICKS_PER_BAR};
+
+    /// The beat measured against another DAW: 140 BPM, 8 bars; chords (Synth), 808 roots, kick on every beat,
+    /// clap on 2 and 4, hi-hat on eighths, a reverb on the master. Writes WINTERIA_COMPARE_OUT.
+    #[test]
+    #[ignore]
+    fn write_compare_beat() {
+        let Some(out) = std::env::var_os("WINTERIA_COMPARE_OUT") else { return };
+        let mut p = Project::default();
+        p.arrangement.tracks.clear();
+        p.arrangement.clips.clear();
+        p.bpm = 140.0;
+        let chords: [[u8; 3]; 4] = [[57, 60, 64], [53, 57, 60], [48, 52, 55], [55, 59, 62]]; // Am F C G
+        let roots: [u8; 4] = [33, 29, 36, 31];
+        let note = |start, len, pitch, track| Note { start, len, pitch, vel: 100, track, slide: false, chance: 100, pan: 0, mute: false };
+        let mut midi = |p: &mut Project, name: &str, inst: Track, notes: Vec<Note>| {
+            p.arrangement.add_track(TrackKind::Midi);
+            let lane = p.arrangement.tracks.len() - 1;
+            p.arrangement.tracks[lane].name = name.into();
+            p.arrangement.tracks[lane].instrument = Some(inst);
+            p.arrangement.tracks[lane].blank = false;
+            let mut pat = Pattern::new(name, 64);
+            pat.clip_only = true;
+            pat.notes = notes;
+            p.patterns.push(pat);
+            let pi = p.patterns.len() - 1;
+            p.arrangement.clips.push(Clip::bars(pi, lane, 0, 8, false));
+        };
+        let chord_notes = chords.iter().enumerate()
+            .flat_map(|(bar, c)| c.iter().map(move |&k| (bar as u32 * TICKS_PER_BAR, k))).map(|(s, k)| note(s, TICKS_PER_BAR, k, Track::Synth)).collect();
+        midi(&mut p, "Chords", Track::Synth, chord_notes);
+        let bass = roots.iter().enumerate().map(|(bar, &k)| note(bar as u32 * TICKS_PER_BAR, TICKS_PER_BAR, k, Track::Bass808)).collect();
+        midi(&mut p, "808", Track::Bass808, bass);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/samples");
+        for (file, every, offset) in [("Factory Kick.wav", PPQ, 0), ("Factory Clap.wav", PPQ * 2, PPQ), ("Factory Hi-Hat.wav", PPQ / 2, 0)] {
+            let path = dir.join(file);
+            let data = crate::project::load_wav(&path).expect("factory sample");
+            let name = file.trim_end_matches(".wav");
+            let sample = p.pool_index(name, &path.to_string_lossy(), std::sync::Arc::new(data));
+            p.arrangement.add_track(TrackKind::Audio);
+            let lane = p.arrangement.tracks.len() - 1;
+            p.arrangement.tracks[lane].name = name.trim_start_matches("Factory ").into();
+            let mut t = offset;
+            while t < 8 * TICKS_PER_BAR {
+                p.arrangement.clips.push(Clip::new(sample, lane, t, PPQ / 2, true));
+                t += every;
+            }
+        }
+        p.master_chain.push(crate::fx::FxSlot::new(crate::fx::FxKind::Reverb));
+        p.song_mode = true;
+        p.save(std::path::Path::new(&out)).unwrap();
+        println!("written: {} clips", p.arrangement.clips.len());
+    }
+}
