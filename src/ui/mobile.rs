@@ -7630,8 +7630,11 @@ impl WinteriaApp {
         let pinching = gesture || hand;
         // PC: until a height is chosen the lanes share the window height; a chosen one stays as it is
         let min_height = if tracks_on_left { 24.0 } else { 42.0 };
+        // counted as if nothing were dragged: while a sound is dragged Master and the add menu hide, and lanes that grew
+        // then put a different track under the pointer than the one aimed at
+        let resting_folded_h = if show_names { 12.0 + add_sections.len() as f32 * ADD_HEAD_H } else { 0.0 };
         let previous_height = ui.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(if tracks_on_left {
-            ((grid.height() - folded_h - 4.0) / (tracks + usize::from(show_master)) as f32).clamp(56.0, 110.0)
+            ((grid.height() - resting_folded_h - 4.0) / (tracks + usize::from(show_names)) as f32).clamp(56.0, 110.0)
         } else { 52.0 });
         let height = zoom.filter(|(axis, _, _)| *axis == 1)
             .map_or(previous_height, |(_, factor, _)| (previous_height * factor).clamp(min_height, 140.0));

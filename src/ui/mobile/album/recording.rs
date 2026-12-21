@@ -22,6 +22,77 @@ impl WinteriaApp {
                 }
             }).response.on_hover_text(format!("Что записывать: {hint}"));
         });
+        self.album_metronome(ui, ctx);
+        // the engine learns when a recording (or its count-in) runs: a metronome "only while recording" clicks then
+        let recording = self.record || ctx.data(|d| d.get_temp::<(u32, bool)>(egui::Id::new(super::COUNT_IN))).is_some();
+        let sent_id = egui::Id::new("album_recording_sent");
+        if ctx.data(|d| d.get_temp::<bool>(sent_id)) != Some(recording) {
+            ctx.data_mut(|d| d.insert_temp(sent_id, recording));
+            self.shared.send(crate::audio_engine::Cmd::Recording(recording));
+        }
+    }
+
+    /// The metronome beside Record: a click turns it on and off, the arrow opens its settings.
+    fn album_metronome(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let on = self.project.metronome;
+        ui.add_space(4.0);
+        let (rect, hit) = ui.allocate_exact_size(vec2(64.0, 40.0), Sense::click());
+        let main = Rect::from_min_max(rect.min, pos2(rect.right() - 20.0, rect.bottom()));
+        let arrow = Rect::from_min_max(pos2(rect.right() - 20.0, rect.top()), rect.max);
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let on_arrow = pointer.is_some_and(|p| arrow.contains(p));
+        let p = ui.painter();
+        p.rect_filled(rect, rr(10.0), if on { p_accent() } else { theme::INSET().gamma_multiply(0.8) });
+        p.rect_stroke(rect, rr(10.0), Stroke::new(1.0, surface_edge()));
+        if hit.hovered() { p.rect_filled(if on_arrow { arrow } else { main }, rr(10.0), ink().gamma_multiply(0.07)); }
+        let fg = if on { on_accent() } else { ink() };
+        // a small pyramid metronome with its arm
+        let c = main.center();
+        let body = [c + vec2(-8.0, 10.0), c + vec2(8.0, 10.0), c + vec2(4.0, -10.0), c + vec2(-4.0, -10.0)];
+        p.add(Shape::closed_line(body.to_vec(), Stroke::new(1.6, fg)));
+        p.line_segment([c + vec2(-8.0, 5.0), c + vec2(8.0, 5.0)], Stroke::new(1.2, fg));
+        p.line_segment([c + vec2(0.0, 5.0), c + vec2(6.0, -11.0)], Stroke::new(1.8, fg));
+        p.line_segment([pos2(arrow.left(), arrow.top() + 8.0), pos2(arrow.left(), arrow.bottom() - 8.0)], Stroke::new(1.0, fg.gamma_multiply(0.35)));
+        let a = arrow.center();
+        p.add(Shape::convex_polygon(vec![a + vec2(-4.0, -2.0), a + vec2(4.0, -2.0), a + vec2(0.0, 3.0)], fg, Stroke::NONE));
+        let popup = egui::Id::new("album_metronome_menu");
+        let hint = if on { "Метроном включён · стрелка: громкость, звук, отсчёт" } else { "Метроном · стрелка: громкость, звук, отсчёт" };
+        let hit = hit.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint);
+        if hit.clicked() {
+            if on_arrow { ui.memory_mut(|m| m.toggle_popup(popup)); }
+            else { self.project.metronome = !on; self.publish_edits(); }
+        }
+        if hit.secondary_clicked() { ui.memory_mut(|m| m.toggle_popup(popup)); }
+        let mut changed = false;
+        egui::popup_above_or_below_widget(ui, popup, &hit, egui::AboveOrBelow::Above, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+            mobile_visuals(ui);
+            ui.set_min_width(230.0);
+            ui.label(RichText::new("Метроном").size(fs(14.0)).strong());
+            ui.add_space(4.0);
+            changed |= ui.checkbox(&mut self.project.metronome, "Включён").changed();
+            changed |= ui.checkbox(&mut self.project.metronome_rec_only, "Только во время записи").changed();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Громкость");
+                changed |= ui.add(egui::Slider::new(&mut self.project.metronome_vol, 0.0..=1.0).show_value(false)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Звук");
+                for (k, name) in ["Клик", "Вудблок", "Хэт"].into_iter().enumerate() {
+                    changed |= ui.selectable_value(&mut self.project.metronome_sound, k as u8, name).changed();
+                }
+            });
+            ui.separator();
+            ui.label(RichText::new("Отсчёт перед записью").size(fs(12.0)).color(muted()));
+            ui.horizontal(|ui| {
+                let bars = super::count_in_bars();
+                for (b, name) in [(0u8, "Нет"), (1, "1 такт"), (2, "2 такта")] {
+                    if ui.selectable_label(bars == u32::from(b), name).clicked() { super::set_count_in_bars(b); }
+                }
+            });
+        });
+        if changed { self.publish_edits(); }
+        let _ = ctx;
     }
 
     /// Screen recording, the recordings folder and the notes: one slider pill; its thumb slides to the one that is on.
@@ -132,11 +203,12 @@ impl WinteriaApp {
                 // a count-in from a stop: one bar of metronome, then the recording (at the start of the song the
                 // first bar is the count-in and the notes go from the second)
                 if !self.m_transport_playing(ctx) && super::count_in_on() && self.m_sec == SEC_PLAYLIST {
+                    let count = super::count_in_bars() * TICKS_PER_BAR;
                     let at = self.playhead_tick(ctx);
-                    let target = at.max(TICKS_PER_BAR);
+                    let target = at.max(count);
                     let before = self.project.metronome;
                     self.project.metronome = true;
-                    self.m_seek(ctx, target - TICKS_PER_BAR);
+                    self.m_seek(ctx, target - count);
                     self.m_toggle_play(ctx);
                     ctx.data_mut(|d| d.insert_temp(egui::Id::new(super::COUNT_IN), (target, before)));
                     self.status = "Отсчёт… 4".into();

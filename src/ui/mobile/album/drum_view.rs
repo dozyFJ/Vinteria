@@ -672,8 +672,15 @@ impl WinteriaApp {
                 selected = lane;
                 self.shared.send(Cmd::DrumHit { lane, vel: 112 });
             }
+            let mut own_sound = None;
             body.context_menu(|ui| {
                 selected = lane;
+                // any sound file from the disk, not only the library
+                if ui.button("Загрузить свой звук…").clicked() {
+                    ui.close_menu();
+                    own_sound = rfd::FileDialog::new().set_title("Звук для пэда")
+                        .add_filter("Звук", &crate::project::AUDIO_EXTS).pick_file();
+                }
                 if let Some(op) = self.album_pad_menu(ui, lane, count) { fill = Some((lane, op)); }
                 if lane >= NUM_DRUMS {
                     ui.separator();
@@ -697,6 +704,21 @@ impl WinteriaApp {
                 open = if opened { None } else { Some(lane) };
                 selected = lane;
                 ctx.request_repaint();
+            }
+            // a file dragged from the Windows file manager lands on the pad under the pointer
+            if own_sound.is_none() && ui.rect_contains_pointer(card) {
+                own_sound = browser::dropped_wavs(&ctx).into_iter().next();
+            }
+            if ui.rect_contains_pointer(card) && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+                p.rect_stroke(card, rr(7.0), Stroke::new(2.0, p_accent()));
+            }
+            if let Some(path) = own_sound {
+                selected = lane;
+                if self.lib.assign(&mut self.project, lane, &path) {
+                    self.m_playlist_undo_step();
+                    self.publish_edits();
+                }
+                self.arr.msg.clone_from(&self.lib.message);
             }
             // a sound dragged from the browser lands on the pad
             if body.contains_pointer() || ui.rect_contains_pointer(card) {

@@ -66,15 +66,23 @@ fn esc_now(ctx:&egui::Context)->Option<bool> {
 /// The count-in that is running: (tick where the recording starts, metronome before it).
 pub(super) const COUNT_IN:&str="album_count_in";
 const COUNT_IN_OFF:&str="count_in_off.txt";
-static COUNT_IN_FLAG:std::sync::atomic::AtomicU8=std::sync::atomic::AtomicU8::new(0); // 0 not read, 1 on, 2 off
-pub(super) fn count_in_on()->bool {
+const COUNT_IN_BARS:&str="count_in_bars.txt";
+static COUNT_IN_FLAG:std::sync::atomic::AtomicU8=std::sync::atomic::AtomicU8::new(u8::MAX); // MAX = not read yet
+/// Bars of metronome before a recording from a stop: 0 (none), 1 or 2. Kept beside the program, for every project.
+pub(super) fn count_in_bars()->u32 {
     use std::sync::atomic::Ordering::Relaxed;
-    if COUNT_IN_FLAG.load(Relaxed)==0 {COUNT_IN_FLAG.store(if std::path::Path::new(COUNT_IN_OFF).exists() {2} else {1},Relaxed);}
-    COUNT_IN_FLAG.load(Relaxed)==1
+    if COUNT_IN_FLAG.load(Relaxed)==u8::MAX {
+        let bars=std::fs::read_to_string(COUNT_IN_BARS).ok().and_then(|t|t.trim().parse::<u8>().ok())
+            .unwrap_or(if std::path::Path::new(COUNT_IN_OFF).exists() {0} else {1});
+        COUNT_IN_FLAG.store(bars.min(2),Relaxed);
+    }
+    u32::from(COUNT_IN_FLAG.load(Relaxed))
 }
-fn set_count_in(on:bool) {
-    COUNT_IN_FLAG.store(if on {1} else {2},std::sync::atomic::Ordering::Relaxed);
-    if on {let _=std::fs::remove_file(COUNT_IN_OFF);} else {let _=std::fs::write(COUNT_IN_OFF,"");}
+pub(super) fn count_in_on()->bool {count_in_bars()>0}
+pub(super) fn set_count_in_bars(bars:u8) {
+    COUNT_IN_FLAG.store(bars.min(2),std::sync::atomic::Ordering::Relaxed);
+    let _=std::fs::write(COUNT_IN_BARS,bars.min(2).to_string());
+    let _=std::fs::remove_file(COUNT_IN_OFF);
 }
 
 pub(super) fn esc_layer(ctx:&egui::Context,id:egui::Id)->bool {
@@ -886,15 +894,6 @@ impl WinteriaApp {
         }
         if (self.project.bpm-before).abs()>1e-6 {self.publish_edits();}
         ui.label(RichText::new("4/4").size(fs(12.0)).color(muted())).on_hover_text("Размер такта");
-        // metronome; the count-in is in its right-click menu
-        let on=self.project.metronome;
-        let met=ui.add(state_button("♩",on).min_size(vec2(30.0,26.0)))
-            .on_hover_text(if count_in_on() {"Метроном · правый клик: отсчёт 1 такт перед записью (вкл)"} else {"Метроном · правый клик: отсчёт перед записью (выкл)"});
-        if met.clicked() {self.project.metronome=!on;self.publish_edits();}
-        met.context_menu(|ui| {
-            let mut c=count_in_on();
-            if ui.checkbox(&mut c,"Отсчёт 1 такт перед записью").changed() {set_count_in(c);}
-        });
         // load of the sound: how much of each buffer's time the engine takes
         let load=f32::from_bits(self.shared.cpu.load(Ordering::Relaxed)).clamp(0.0,999.0);
         let (rect,resp)=ui.allocate_exact_size(vec2(40.0,26.0),Sense::hover());

@@ -31,6 +31,8 @@ pub enum Cmd {
     PatternRange(Option<(usize, u32, u32)>),
     /// halt without rewinding: the next Play goes on from the same place
     Pause,
+    /// the program records (MIDI or audio): a metronome set to "only while recording" clicks now
+    Recording(bool),
     /// move the playhead: while playing the song jumps there, when stopped the next Play starts from there
     Seek(u32),
     Stop,
@@ -465,6 +467,12 @@ pub struct Engine {
     click_env: f32,
     click_ph: f32,
     click_hz: f32,
+    /// the click's sound and loudness, taken at each beat (accent on the bar's first beat)
+    click_sound: u8,
+    click_gain: f32,
+    click_noise: u32,
+    /// the program records now (for a metronome heard only then)
+    recording: bool,
     delay: Delay,
     limiter: Limiter,
     punch: crate::effects::Punch,
@@ -545,6 +553,10 @@ impl Engine {
             click_env: 0.0,
             click_ph: 0.0,
             click_hz: 1000.0,
+            click_sound: 0,
+            click_gain: 0.0,
+            click_noise: 0x9E37_79B9,
+            recording: false,
             delay: Delay::new(sr),
             limiter: Limiter::new(),
             punch: crate::effects::Punch::new(),
@@ -591,6 +603,7 @@ impl Engine {
             Cmd::PatternLoop(looping) => self.pattern_loop = looping,
             Cmd::PatternRange(range) => self.pattern_range = range,
             Cmd::Stop => self.stop(),
+            Cmd::Recording(on) => self.recording = on,
             Cmd::Pause => {
                 if self.playing {
                     self.playing = false;
@@ -865,10 +878,19 @@ impl Engine {
     }
 
     fn tick_metronome(&mut self, musical_tick: u32) {
-        if self.project.metronome && musical_tick % PPQ == 0 {
+        let proj = &self.project;
+        if proj.metronome && (!proj.metronome_rec_only || self.recording) && musical_tick % PPQ == 0 {
+            let accent = musical_tick % TICKS_PER_BAR == 0;
             self.click_env = 1.0;
             self.click_ph = 0.0;
-            self.click_hz = if musical_tick % TICKS_PER_BAR == 0 { 1600.0 } else { 1000.0 };
+            self.click_sound = proj.metronome_sound;
+            self.click_gain = proj.metronome_vol.clamp(0.0, 1.0) * if accent { 0.6 } else { 0.42 };
+            self.click_hz = match (proj.metronome_sound, accent) {
+                (1, true) => 1250.0,
+                (1, false) => 880.0,
+                (_, true) => 1600.0,
+                (_, false) => 1000.0,
+            };
         }
     }
 
@@ -1628,11 +1650,24 @@ impl Engine {
                 }
             }
             if self.click_env > 0.001 {
-                let v = (self.click_ph * std::f32::consts::TAU).sin() * self.click_env * 0.35;
+                let tau = std::f32::consts::TAU;
+                let (v, decay) = match self.click_sound {
+                    // woodblock: a short knock with its octave
+                    1 => ((self.click_ph * tau).sin() + 0.35 * (self.click_ph * 2.0 * tau).sin(), 260.0),
+                    // hi-hat: a short burst of noise
+                    2 => {
+                        self.click_noise ^= self.click_noise << 13;
+                        self.click_noise ^= self.click_noise >> 17;
+                        self.click_noise ^= self.click_noise << 5;
+                        (self.click_noise as f32 / u32::MAX as f32 * 2.0 - 1.0, 420.0)
+                    }
+                    _ => ((self.click_ph * tau).sin(), 90.0),
+                };
+                let v = v * self.click_env * self.click_gain;
                 ml += v;
                 mr += v;
                 self.click_ph = (self.click_ph + self.click_hz / sr).fract();
-                self.click_env *= 1.0 - 90.0 / sr;
+                self.click_env *= 1.0 - decay / sr;
             }
             let (dl, dr) = self.delay.process(sl, sr_, delay_samples, proj.delay_feedback);
             self.master_s += (proj.master_volume * self.master_auto - self.master_s) * 0.003;

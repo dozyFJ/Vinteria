@@ -2944,11 +2944,10 @@ pub(super) fn drop_item(project: &mut Project, lib: &mut Library, item: &DragIte
         DragItem::Sample(path) => {
             // a sound dropped on a MIDI track lies on that very track as an audio clip: no sampler, the track's
             // instrument stays; anywhere else it goes to an audio track
-            let lane = if lane < project.arrangement.tracks.len() && project.arrangement.kind(lane) == TrackKind::Midi {
-                lane
-            } else {
-                resolve_lane(project, lane, TrackKind::Audio, &name)?
-            };
+            let midi = lane < project.arrangement.tracks.len() && project.arrangement.kind(lane) == TrackKind::Midi;
+            let lane = if midi { lane } else { resolve_lane(project, lane, TrackKind::Audio, &name)? };
+            // dropped on a MIDI clip: the sound goes right after it (clips never overlap), not nowhere
+            let start = if midi { free_start(project, lane, start) } else { start };
             place_audio(project, lib, path, lane, start, bpm);
             Some(lane)
         }
@@ -3004,6 +3003,16 @@ fn audio_lane_to_midi(project: &mut Project, lane: usize) -> Option<usize> {
         project.song_mode = true;
     }
     first
+}
+
+/// The first tick at or after `start` that no clip of `lane` covers.
+fn free_start(project: &Project, lane: usize, mut start: u32) -> u32 {
+    while let Some(end) = project.arrangement.clips.iter()
+        .filter(|c| c.lane == lane && c.start <= start && start < c.end_tick()).map(|c| c.end_tick()).max()
+    {
+        start = end;
+    }
+    start
 }
 
 /// A sound dropped on a MIDI track anywhere but its timeline (its row, its instrument card, the browser's "to MIDI"):
@@ -3077,6 +3086,17 @@ mod tests {
         let pi = p.patterns.len() - 1;
         p.arrangement.clips.push(Clip::bars(pi, 0, 0, bars, false));
         p
+    }
+
+    #[test]
+    fn sound_dropped_on_a_midi_clip_lands_right_after_it() {
+        let mut project = Project::default();
+        project.arrangement.add_track(TrackKind::Midi);
+        let pattern = project.patterns.len();
+        project.patterns.push(crate::sequencer::Pattern::new("m", 32));
+        project.arrangement.clips.push(Clip::new(pattern, 0, 0, 2 * TICKS_PER_BAR, false));
+        assert_eq!(free_start(&project, 0, TICKS_PER_BAR / 2), 2 * TICKS_PER_BAR);
+        assert_eq!(free_start(&project, 0, 3 * TICKS_PER_BAR), 3 * TICKS_PER_BAR);
     }
 
     #[test]

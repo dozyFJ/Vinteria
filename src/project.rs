@@ -448,6 +448,10 @@ pub struct Project {
     pub bpm: f32,
     pub swing: f32,
     pub metronome: bool,
+    /// metronome: loudness 0..1, sound (0 click, 1 woodblock, 2 hi-hat), heard only while recording
+    pub metronome_vol: f32,
+    pub metronome_sound: u8,
+    pub metronome_rec_only: bool,
     pub master_volume: f32,
     /// master "Punch" (psychoacoustic bass, mono low end, soft clip): 0 = off, 0.6 = on, 1 = max
     pub punch: f32,
@@ -548,6 +552,9 @@ impl Default for Project {
             bpm: 140.0,
             swing: 0.0,
             metronome: false,
+            metronome_vol: 0.7,
+            metronome_sound: 0,
+            metronome_rec_only: false,
             master_volume: 0.65,
             punch: 0.6,
             stickies: Vec::new(),
