@@ -899,6 +899,7 @@ fn hotkey_lines(ui: &mut Ui) {
         "Z S X D C V G B H N J M  piano keys (like FL), Q 2 W 3 E R 5 T 6 Y 7 U  the octave above",
         "- / =  typing piano octave down / up",
         "Tab  place suggested note",
+        "Shift+Tab  continue the last bar to the end",
         "Ctrl+A / C / X / V / D  select, copy, cut, paste, duplicate",
         "Alt+2 / 3 / 4 / 6 / 8  chop the notes into parts - Alt+Shift+2 / 3 / 4  roll with a build-up",
         "Del  delete - Ctrl+Q  quantize",
@@ -1208,6 +1209,14 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut RollState, shared: &Sha
         }
         if esc {
             st.selected.clear();
+        }
+        // Shift+Tab: the last bar with notes continues to the end of the clip (read before plain Tab takes the key)
+        if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab)) {
+            if let Some(done) = crate::continuation::continue_notes(pat) {
+                st.selected.clear();
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("roll_continued"),
+                    format!("Такт {} продолжен ещё на {}{}", done.source_bar + 1, done.bars, if done.grew { " (клип удлинён)" } else { "" })));
+            }
         }
         // tools and note operations on keys that are not piano keys: 1/2/3 tools, M magnet, Tab accepts the suggestion,
         // Ctrl+R reverse, Ctrl+L legato, Ctrl+I flip, Ctrl+B double loop, Ctrl+= / Ctrl+- stretch, Ctrl+H humanize, Ctrl+K strum

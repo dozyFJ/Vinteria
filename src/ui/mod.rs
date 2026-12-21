@@ -370,6 +370,8 @@ pub struct WinteriaApp {
     /// the project as it was last saved / opened (what "unsaved changes" are measured against)
     saved: Arc<Project>,
     last_autosave: web_time::Instant,
+    /// the last restore point (Ctrl+H): a copy of the project kept on disk, so it outlives a restart
+    last_checkpoint: web_time::Instant,
     /// start of the logo splash shown when the program opens
     splash: Option<web_time::Instant>,
     /// phone layout: dock tab (0 Projects, 1 Studio, 2 Settings, 3 Profile) and the section picked in the icon rail
@@ -471,6 +473,7 @@ impl WinteriaApp {
             started: web_time::Instant::now(),
             saved: Arc::clone(&published),
             last_autosave: web_time::Instant::now(),
+            last_checkpoint: web_time::Instant::now(),
             published,
             shared,
             audio,
@@ -803,6 +806,57 @@ impl WinteriaApp {
             }
         }
         Some(path)
+    }
+
+    /// The folder of this project's restore points.
+    fn checkpoint_dir(&self) -> PathBuf {
+        let name: String = self.project.name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
+        backup_dir().join("Points").join(if name.trim().is_empty() { "Без названия".to_owned() } else { name })
+    }
+
+    /// Writes a restore point now (in the background); the 30 newest of this project are kept.
+    pub(crate) fn save_checkpoint(&mut self) -> bool {
+        let dir = self.checkpoint_dir();
+        if std::fs::create_dir_all(&dir).is_err() { return false; }
+        let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        if !self.project.save_in_background(dir.join(format!("{secs}.w3d"))) { return false; }
+        for (_, old) in self.checkpoints().into_iter().skip(30) { let _ = std::fs::remove_file(old); }
+        true
+    }
+
+    /// This project's restore points, newest first: (seconds since it was written, file).
+    pub(crate) fn checkpoints(&self) -> Vec<(u64, PathBuf)> {
+        let now = web_time::SystemTime::now();
+        let mut list: Vec<(u64, PathBuf)> = std::fs::read_dir(self.checkpoint_dir()).into_iter().flatten().flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "w3d"))
+            .filter_map(|e| Some((now.duration_since(e.metadata().ok()?.modified().ok()?).map_or(0, |d| d.as_secs()), e.path())))
+            .collect();
+        list.sort_by_key(|(age, _)| *age);
+        list
+    }
+
+    /// Back to a restore point. The present goes onto the undo list first, so Ctrl+Z brings it back.
+    pub(crate) fn restore_checkpoint(&mut self, path: &std::path::Path) {
+        match Project::load(path) {
+            Ok((mut p, _)) => {
+                self.shared.send(Cmd::Stop);
+                // the point's file lives elsewhere: sounds it could not find are taken from the open project
+                for sample in p.audio_pool.iter_mut().filter(|s| s.data.is_none()) {
+                    if let Some(open) = self.project.audio_pool.iter().find(|o| o.path == sample.path && o.data.is_some()) {
+                        sample.data.clone_from(&open.data);
+                    }
+                }
+                p.name.clone_from(&self.project.name);
+                self.undo.push(Arc::new(self.project.clone()));
+                self.redo.clear();
+                self.project = p;
+                self.undo_skip = true;
+                self.arr.sel_clip = None;
+                self.arr.sel.clear();
+                self.arr.msg = "Проект возвращён к точке. Ctrl+Z — обратно".into();
+            }
+            Err(e) => self.arr.msg = format!("Точка не открылась: {e}"),
+        }
     }
 
     /// Hand edits to the audio thread (lock-free snapshot swap) and keep the undo history.
@@ -2683,11 +2737,23 @@ impl eframe::App for WinteriaApp {
         if self.render_overlay(ctx) {
             return;
         }
+        // Shift+Tab in the Piano Roll continued a bar: say so, and let the clips of that pattern grow with it
+        if let Some(msg) = ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new("roll_continued"))) {
+            let pattern = self.project.current_pattern;
+            self.project.fit_clips_to_pattern(pattern);
+            self.status.clone_from(&msg);
+            self.arr.msg = msg;
+        }
+        // a restore point every 5 minutes of work, written in the background (Ctrl+H lists them)
+        if self.last_checkpoint.elapsed() > std::time::Duration::from_secs(300) && self.dirty() && !self.playing() {
+            if self.save_checkpoint() { self.last_checkpoint = web_time::Instant::now(); }
+        }
         // rolling autosave of unsaved work (not while playing: writing a big file must not touch the audio)
         if self.last_autosave.elapsed() > std::time::Duration::from_secs(90) {
             self.last_autosave = web_time::Instant::now();
             if self.dirty() && !self.playing() {
-                let _ = self.project.save(&backup_dir().join("_autosave.w3d"));
+                // written on a thread of its own: a big project no longer stops the interface while it is saved
+                self.project.save_in_background(backup_dir().join("_autosave.w3d"));
             }
         }
         // MIDI tracks always sit above the audio tracks: follow the selection and the open editor to the new lane numbers

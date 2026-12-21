@@ -585,7 +585,7 @@ pub fn show(ui: &mut Ui, project: &mut Project, st: &mut SeqState, shared: &Shar
                         project.arrangement.tracks[l].instrument = Some(*t);
                     }
                     (DragItem::Sample(path), TrackKind::Midi) => {
-                        lib.assign_track_sampler(project, l, path);
+                        super::arrangement_ui::sound_onto_midi_lane(project, lib, path, l);
                     }
                     (DragItem::Sample(path), TrackKind::Audio) => {
                         if let Ok(data) = lib.get(path) {

@@ -1,6 +1,8 @@
 //! Audio Engine: sample-accurate sequencing + mixing. Independent of any UI or audio device code.
 //! `Engine::render` performs no allocation and takes no locks, so it is safe in an audio callback.
 pub mod device;
+#[cfg(windows)]
+pub mod exclusive;
 pub mod dsp;
 pub mod fastmath;
 pub mod export;

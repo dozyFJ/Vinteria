@@ -73,8 +73,27 @@ impl WinteriaApp {
     pub(in crate::ui::mobile) fn album_history_block(&mut self, ui: &mut Ui) {
         // a click on the title folds the history away and leaves the room to the browser
         let fold_id = egui::Id::new("album_history_folded");
+        // Ctrl+H opens and closes the history with its restore points (in the Piano Roll Ctrl+H stays humanize)
+        if !roll_ui::roll_has_focus(ui.ctx()) && !ui.ctx().wants_keyboard_input()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::H)) {
+            let was = ui.data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(true);
+            ui.data_mut(|d| d.insert_temp(fold_id, !was));
+        }
         let folded = ui.data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(true);
-        let height = if folded { 34.0 } else { (ui.ctx().screen_rect().height() * 0.2).clamp(120.0, 220.0) };
+        // restore points read from disk at most every 2 seconds, and only while the history is open
+        let points_id = egui::Id::new("album_history_points");
+        let now_s = ui.input(|i| i.time);
+        let mut points: Vec<(u64, std::path::PathBuf)> = Vec::new();
+        if !folded {
+            let cached = ui.data(|d| d.get_temp::<(f64, Vec<(u64, std::path::PathBuf)>)>(points_id));
+            points = match cached {
+                Some((at, list)) if now_s - at < 2.0 => list,
+                _ => { let list = self.checkpoints(); ui.data_mut(|d| d.insert_temp(points_id, (now_s, list.clone()))); list }
+            };
+        }
+        let mut restore = None;
+        let mut point_now = false;
+        let height = if folded { 34.0 } else { (ui.ctx().screen_rect().height() * 0.28).clamp(150.0, 300.0) };
         let mut jump = None;
         egui::TopBottomPanel::bottom("album_history").exact_height(height).resizable(false)
             .show_separator_line(false).frame(Frame::none()).show_inside(ui, |ui| {
@@ -101,10 +120,40 @@ impl WinteriaApp {
                     else { &self.redo[done + undone - index] }
                 };
                 let total = done + undone + 1;
+                // below the steps: the restore points kept on disk (they outlive a restart), with a row to make one now
+                let rows_all = total + 2 + points.len();
                 egui::ScrollArea::vertical().id_salt("album_history_rows").auto_shrink([false, false])
-                    .show_rows(ui, 24.0, total, |ui, rows| {
+                    .show_rows(ui, 24.0, rows_all, |ui, rows| {
                         // the newest is on top
                         for row in rows {
+                            if row >= total {
+                                let (rect, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+                                let text = Rect::from_min_max(rect.min + vec2(20.0, 0.0), rect.max - vec2(4.0, 0.0));
+                                if row == total {
+                                    ui.painter().text(rect.left_center() + vec2(4.0, 2.0), Align2::LEFT_CENTER, "Точки возврата · Ctrl+H",
+                                        FontId::proportional(fs(11.0)), muted());
+                                    continue;
+                                }
+                                if hit.hovered() { ui.painter().rect_filled(rect, rr(6.0), card_fill()); }
+                                let dot = pos2(rect.left() + 10.0, rect.center().y);
+                                if row == total + 1 {
+                                    ui.painter().text(dot, Align2::CENTER_CENTER, "+", FontId::proportional(fs(13.0)), p_accent());
+                                    fit_label(ui.painter(), text, rect.center().y, "Сделать точку сейчас", ink(), fs(11.5));
+                                    if hit.clicked() { point_now = true; }
+                                    continue;
+                                }
+                                let (age, path) = &points[row - total - 2];
+                                ui.painter().rect_filled(Rect::from_center_size(dot, vec2(6.0, 6.0)), 1.0, muted());
+                                let when = match *age {
+                                    a if a < 60 => "Только что".to_owned(),
+                                    a if a < 3600 => format!("{} мин назад", a / 60),
+                                    a if a < 86_400 => format!("{} ч {} мин назад", a / 3600, a % 3600 / 60),
+                                    a => format!("{} дн назад", a / 86_400),
+                                };
+                                fit_label(ui.painter(), text, rect.center().y, &when, ink(), fs(11.5));
+                                if hit.on_hover_text("Вернуть проект к этой точке (Ctrl+Z — обратно)").clicked() { restore = Some(path.clone()); }
+                                continue;
+                            }
                             let index = total - 1 - row;
                             let (rect, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
                             let (now, later) = (index == done, index > done);
@@ -121,6 +170,11 @@ impl WinteriaApp {
                         }
                     });
             });
+        if point_now {
+            self.arr.msg = if self.save_checkpoint() { "Точка возврата сохранена".into() } else { "Точка ещё пишется, попробуйте через секунду".into() };
+            ui.data_mut(|d| d.remove::<(f64, Vec<(u64, std::path::PathBuf)>)>(points_id));
+        }
+        if let Some(path) = restore { self.restore_checkpoint(&path); }
         if let Some(index) = jump {
             while self.undo.len() > index { self.undo(); }
             while self.undo.len() < index && !self.redo.is_empty() { self.redo(); }

@@ -3006,6 +3006,17 @@ fn audio_lane_to_midi(project: &mut Project, lane: usize) -> Option<usize> {
     first
 }
 
+/// A sound dropped on a MIDI track anywhere but its timeline (its row, its instrument card, the browser's "to MIDI"):
+/// an audio clip on that very track after its last clip, never a sampler; the track's instrument stays.
+pub(crate) fn sound_onto_midi_lane(project: &mut Project, lib: &mut Library, path: &std::path::Path, lane: usize) {
+    if lane >= project.arrangement.tracks.len() { return; }
+    let end = project.arrangement.clips.iter().filter(|c| c.lane == lane).map(|c| c.end_tick()).max().unwrap_or(0);
+    // on the next bar line
+    let start = end.div_ceil(TICKS_PER_BAR) * TICKS_PER_BAR;
+    let bpm = project.bpm;
+    place_audio(project, lib, path, lane, start, bpm);
+}
+
 fn place_audio(project: &mut Project, lib: &mut Library, path: &std::path::Path, lane: usize, start: u32, bpm: f32) {
     let data = match lib.get(path) {
         Ok(data) => data,

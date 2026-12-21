@@ -7,6 +7,7 @@ pub mod updater;
 #[cfg(target_os = "android")]
 mod android_update;
 pub mod beat_tools;
+pub mod continuation;
 pub mod pack;
 pub mod bounce;
 pub mod effects;
@@ -685,6 +686,23 @@ pub fn desktop_main() -> eframe::Result<()> {
         let _ = std::fs::write("asio_test.txt", &report);
         println!("{report}");
         plugin_host::quit_now();
+    }
+    // opens the first exclusive output for a second of silence and reports what the card gave
+    if std::env::args().any(|a| a == "--exclusive-test") {
+        let p = Arc::new(project::Project::default());
+        let shared = Shared::new(Arc::clone(&p));
+        let mut audio = AudioIo::new(Arc::clone(&shared));
+        let found: Vec<String> = audio.devices.iter().filter(|d| d.starts_with(audio_engine::device::EXCLUSIVE_PREFIX)).cloned().collect();
+        println!("exclusive outputs: {found:?}");
+        if let Some(name) = found.first().cloned() {
+            audio.open_pinned(&name, 0, 128);
+            let before = shared.callbacks.load(std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let after = shared.callbacks.load(std::sync::atomic::Ordering::Relaxed);
+            println!("opened {} @ {} Hz, {} frames ({:.1} ms), blocks in 1 s: {}, error: {:?}", audio.device_name, audio.sample_rate,
+                audio.buffer_frames, audio.buffer_frames as f32 * 1000.0 / audio.sample_rate.max(1) as f32, after - before, audio.error);
+        }
+        std::process::exit(0);
     }
     if std::env::args().any(|a| a == "--play-test") {
         play_test();

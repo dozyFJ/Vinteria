@@ -1203,6 +1203,19 @@ impl Project {
         self.session.sanitize(nt, np, na);
     }
 
+    /// After a pattern grew (Shift+Tab), its Playlist clips grow with it where the next clip leaves room.
+    pub fn fit_clips_to_pattern(&mut self, pattern: usize) {
+        let Some(len) = self.patterns.get(pattern).map(|p| p.len_ticks()) else { return };
+        for index in 0..self.arrangement.clips.len() {
+            let clip = self.arrangement.clips[index];
+            if clip.audio || clip.pattern != pattern || clip.len >= len { continue; }
+            let grown = crate::arrangement::Clip { len, ..clip };
+            if self.arrangement.can_place(&grown, Some(index)) {
+                self.arrangement.clips[index] = grown;
+            }
+        }
+    }
+
     /// Keep every MIDI track above the audio tracks (the Playlist shows them as two groups).
     /// Returns `map[old_lane] = new_lane` when the order had to change; clips of the Playlist and of the
     /// Session move with their tracks.
@@ -1660,15 +1673,52 @@ impl Project {
         self.audio_pool.len() - 1
     }
 
+    /// What goes into the file: a copy of the project with the plugins' newest settings, even when the program
+    /// has not read them yet. Made on the caller's thread (the plugins are asked there).
+    fn file_snapshot(&self) -> Project {
+        #[allow(unused_mut)]
+        let mut project = self.clone();
+        #[cfg(windows)]
+        crate::plugin_host::fresh_states(&mut project);
+        project
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        Self::write_file(self.file_snapshot(), path)
+    }
+
+    /// The autosave: the copy is taken here at once, turning it into text and writing it to disk happen on a
+    /// thread of their own, so a big project never stops the interface. False (nothing done) while the previous
+    /// background save still writes.
+    pub fn save_in_background(&self, path: PathBuf) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        { return self.save(&path).is_ok(); }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static WRITING: AtomicBool = AtomicBool::new(false);
+            if WRITING.swap(true, Ordering::AcqRel) {
+                return false;
+            }
+            let project = self.file_snapshot();
+            let started = std::thread::Builder::new().name("winteria-autosave".into()).spawn(move || {
+                if let Err(e) = Self::write_file(project, &path) {
+                    eprintln!("autosave: {e}");
+                }
+                WRITING.store(false, Ordering::Release);
+            });
+            if started.is_err() {
+                WRITING.store(false, Ordering::Release);
+                return false;
+            }
+            true
+        }
+    }
+
+    fn write_file(project: Project, path: &Path) -> Result<(), String> {
         let legacy_extension = path.extension().is_some_and(|ext|
             ext.eq_ignore_ascii_case("synthesia") || ext.eq_ignore_ascii_case("vpd"));
         let app = if legacy_extension { "SYNTHESIA" } else { "WINTERIA" };
-        #[allow(unused_mut)]
-        let mut project = self.clone();
-        // the plugins' newest settings go into the file, even when the program has not read them yet
-        #[cfg(windows)]
-        crate::plugin_host::fresh_states(&mut project);
         let w = FileWrapper { app: app.into(), version: FILE_VERSION, project };
         let json = serde_json::to_string_pretty(&w).map_err(|e| e.to_string())?;
         #[cfg(target_arch = "wasm32")]
@@ -2247,5 +2297,31 @@ mod format_tests {
                 Err(e) => println!("FAIL {:<16} {e}", path.file_name().unwrap().to_string_lossy()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod background_save_tests {
+    use super::*;
+
+    #[test]
+    fn background_save_writes_a_file_that_opens() {
+        let dir = std::env::temp_dir().join(format!("winteria_bg_save_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bg.w3d");
+        let mut p = Project::default();
+        p.bpm = 133.0;
+        p.arrangement.add_track(crate::arrangement::TrackKind::Midi);
+        assert!(p.save_in_background(path.clone()));
+        // a second call while the first still writes does nothing
+        let waited = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            Project::load(&path).is_ok()
+        });
+        assert!(waited, "the file appears");
+        let (back, _) = Project::load(&path).unwrap();
+        assert_eq!(back.bpm, 133.0);
+        assert_eq!(back.arrangement.tracks.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -124,10 +124,22 @@ mod io {
 
     /// Names of ASIO drivers in the device list start with this.
     pub const ASIO_PREFIX: &str = "ASIO: ";
+    #[cfg(windows)]
+    pub use super::super::exclusive::EXCLUSIVE_PREFIX;
+    /// Off Windows there are no exclusive outputs; the prefix never matches a device.
+    #[cfg(not(windows))]
+    pub const EXCLUSIVE_PREFIX: &str = "\u{0}exclusive: ";
+
+    /// The open output: a cpal stream, or on Windows our own exclusive WASAPI stream.
+    enum Output {
+        Cpal(#[allow(dead_code)] cpal::Stream),
+        #[cfg(windows)]
+        Exclusive(#[allow(dead_code)] super::super::exclusive::ExclusiveStream),
+    }
 
     pub struct AudioIo {
         pub shared: Arc<Shared>,
-        stream: Option<cpal::Stream>,
+        stream: Option<Output>,
         pub devices: Vec<String>,
         pub device_name: String,
         pub sample_rate: u32,
@@ -218,6 +230,9 @@ mod io {
             // whose card is unplugged; a driver is started only when it is opened.
             #[cfg(all(windows, feature = "asio"))]
             self.devices.extend(asio_sys::Asio::new().driver_names().into_iter().map(|n| format!("{ASIO_PREFIX}{n}")));
+            // every Windows output once more, taken for Winteria alone (exclusive WASAPI: ASIO-like delay with any card)
+            #[cfg(windows)]
+            self.devices.extend(super::super::exclusive::outputs().into_iter().map(|n| format!("{EXCLUSIVE_PREFIX}{n}")));
             #[cfg(target_os = "android")]
             if let Some(name) = host.default_output_device().and_then(|device| device.name().ok()) {
                 if !self.devices.contains(&name) {
@@ -384,6 +399,10 @@ mod io {
             self.stream = None;
             self.error = None;
             self.shared.playing.store(false, Ordering::Relaxed);
+            #[cfg(windows)]
+            if let Some(card) = name.strip_prefix(EXCLUSIVE_PREFIX) {
+                return self.open_exclusive(name, card, want_rate, buffer_frames);
+            }
             let Some(device) = Self::find_device(name) else {
                 self.error = Some(format!("Audio device '{name}' not found"));
                 return;
@@ -450,9 +469,33 @@ mod io {
                     }
                     self.sample_rate = rate;
                     self.buffer_frames = if matches!(sc.buffer_size, BufferSize::Fixed(_)) { buffer_frames } else { 0 };
-                    self.stream = Some(stream);
+                    self.stream = Some(Output::Cpal(stream));
                 }
                 Err(e) => self.error = Some(format!("Cannot open device: {e}")),
+            }
+        }
+
+        /// Our own WASAPI output in exclusive mode (the mix is made on its "Pro Audio" thread).
+        #[cfg(windows)]
+        fn open_exclusive(&mut self, name: &str, card: &str, want_rate: u32, buffer_frames: u32) {
+            let shared = Arc::clone(&self.shared);
+            let make: super::super::exclusive::MakeRender = Box::new(move |sr| {
+                let mut core = Renderer::new(CallbackCore::new(shared, sr), false, sr);
+                Box::new(move |out: &mut [f32], channels| core.fill(out, channels, |x| x))
+            });
+            match super::super::exclusive::ExclusiveStream::open(card, want_rate, buffer_frames, make, Arc::clone(&self.err_flag)) {
+                Ok((stream, opened)) => {
+                    self.device_name = name.to_string();
+                    self.sample_rate = opened.rate;
+                    self.rates = opened.rates;
+                    self.buffer_frames = opened.frames;
+                    self.stream = Some(Output::Exclusive(stream));
+                    crate::boot_log(&format!("exclusive output '{card}' {} Hz, {} frames", opened.rate, opened.frames));
+                }
+                Err(e) => {
+                    self.device_name = name.to_string();
+                    self.error = Some(format!("Эксклюзив: {e}"));
+                }
             }
         }
 
@@ -815,4 +858,4 @@ mod io {
     }
 
 }
-pub use io::{AudioIo, ASIO_PREFIX, DRIVER_MXCSR};
+pub use io::{AudioIo, ASIO_PREFIX, DRIVER_MXCSR, EXCLUSIVE_PREFIX};

@@ -595,6 +595,17 @@ impl WinteriaApp {
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::A),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Delete) | i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)));
             if !sel.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) { sel.clear(); }
+            // Shift+Tab: the last bar with hits repeats to the end, with a soft pickup on the last sixteenth
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
+                if let Some(done) = self.project.patterns.get_mut(pi).and_then(crate::continuation::continue_drums) {
+                    self.project.fit_clips_to_pattern(pi);
+                    self.m_playlist_undo_step();
+                    self.arr.msg = format!("Такт {} продолжен ещё на {} со сбивкой{}", done.source_bar + 1, done.bars,
+                        if done.grew { " (паттерн удлинён)" } else { "" });
+                } else {
+                    self.arr.msg = "Нечего продолжать: в рэке нет ударов".into();
+                }
+            }
             let values = |app: &Self, cells: &[(usize, usize)]| -> Vec<(usize, usize, Step)> {
                 cells.iter().map(|&(lane, step)| (lane, step, app.project.patterns[pi].drums[lane][step])).collect()
             };

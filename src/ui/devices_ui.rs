@@ -200,7 +200,7 @@ fn show(ui: &mut Ui, p: &mut Project, st: &mut ArrState, dc: &mut DetailCtx, plu
                 if let Some(payload) = response.dnd_release_payload::<DragItem>() {
                     match &*payload {
                         DragItem::Instrument(t) => assign(p, lane, *t, dc),
-                        DragItem::Sample(path) => { lib.assign_track_sampler(p, lane, path); assign(p, lane, Track::Sampler, dc); }
+                        DragItem::Sample(path) => super::arrangement_ui::sound_onto_midi_lane(p, lib, path, lane),
                         _ => {}
                     }
                 }
@@ -242,7 +242,7 @@ fn show(ui: &mut Ui, p: &mut Project, st: &mut ArrState, dc: &mut DetailCtx, plu
                 if let Some(payload) = response.dnd_release_payload::<DragItem>() {
                     match &*payload {
                         DragItem::Instrument(t) => assign(p, lane, *t, dc),
-                        DragItem::Sample(path) => { lib.assign_track_sampler(p, lane, path); assign(p, lane, Track::Sampler, dc); }
+                        DragItem::Sample(path) => super::arrangement_ui::sound_onto_midi_lane(p, lib, path, lane),
                         _ => {}
                     }
                 }

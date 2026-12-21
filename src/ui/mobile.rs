@@ -3998,6 +3998,17 @@ impl WinteriaApp {
     }
 
     fn m_piano_editor(&mut self, ui: &mut Ui, pi: usize, drawer: Option<(egui::Id, bool)>) -> bool {
+        // Shift+Tab: the last bar with notes continues to the end of the clip (its clips grow when the pattern does)
+        if !ui.ctx().wants_keyboard_input() && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
+            if let Some(done) = self.project.patterns.get_mut(pi).and_then(crate::continuation::continue_notes) {
+                self.project.fit_clips_to_pattern(pi);
+                self.m_playlist_undo_step();
+                self.arr.msg = format!("Такт {} продолжен ещё на {}{}", done.source_bar + 1, done.bars,
+                    if done.grew { " (клип удлинён)" } else { "" });
+            } else {
+                self.arr.msg = "Нечего продолжать: в клипе нет нот".into();
+            }
+        }
         let selected_clip = self.arr.sel_clip.filter(|&index| {
             self.project.arrangement.clips.get(index).is_some_and(|clip| !clip.audio && clip.pattern == pi)
         });
@@ -7048,7 +7059,8 @@ impl WinteriaApp {
         });
         if let Some((lane, path)) = drum {
             if lane == midi_destination {
-                self.m_assign_midi_sample(&path, self.arr.sel_lane, None);
+                arrangement_ui::sound_onto_midi_lane(&mut self.project, &mut self.lib, &path, self.arr.sel_lane);
+                self.arr.msg.clone_from(&self.lib.message);
                 if self.arr.msg.is_empty() {
                     ui.data_mut(|d| d.insert_temp(egui::Id::new("m_browser_open"), false));
                 }

@@ -272,6 +272,13 @@ impl FxSlot {
 
 // ------------------------------------------------------------------ runtime state
 
+/// Zero for denormal-sized, NaN or infinite values in a feedback path; the value itself otherwise.
+#[inline]
+fn flush(x: f32) -> f32 {
+    let a = x.abs();
+    if a > 1.0e-20 && a < f32::INFINITY { x } else { 0.0 }
+}
+
 struct Comb {
     buf: Vec<f32>,
     idx: usize,
@@ -285,7 +292,9 @@ impl Comb {
     #[inline]
     fn run(&mut self, x: f32, fb: f32, damp: f32) -> f32 {
         let out = self.buf[self.idx];
-        self.store = out * (1.0 - damp) + self.store * damp;
+        // the tail decays toward zero: tiny values (slow to compute) and NaN or infinity (a blown-up filter)
+        // become silence, so the reverb never sticks at full load or full scale
+        self.store = flush(out * (1.0 - damp) + self.store * damp);
         self.buf[self.idx] = x + self.store * fb;
         self.idx += 1;
         if self.idx >= self.buf.len() {
